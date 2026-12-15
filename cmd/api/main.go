@@ -1,27 +1,95 @@
-﻿package main
+package main
 
 import (
-"encoding/json"
-"log"
-"net/http"
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-"github.com/go-chi/chi/v5"
-"github.com/go-chi/chi/v5/middleware"
+	"github.com/joho/godotenv"
+
+	"github.com/aytan04/studya/internal/config"
+	"github.com/aytan04/studya/internal/database"
+	"github.com/aytan04/studya/internal/health"
+	"github.com/aytan04/studya/internal/server"
 )
 
 func main() {
-r := chi.NewRouter()
-r.Use(middleware.Logger)
-r.Use(middleware.Recoverer)
+	if err := run(); err != nil {
+		slog.Error("server stopped with error", "error", err)
+		os.Exit(1)
+	}
+}
 
-r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-w.Header().Set("Content-Type", "application/json")
-json.NewEncoder(w).Encode(map[string]any{
-"success": true,
-"data":    map[string]string{"status": "ok"},
-})
-})
+func run() error {
+	// .env is for local development. In production the variables come from the host.
+	_ = godotenv.Load()
 
-log.Println("server listening on :3000")
-log.Fatal(http.ListenAndServe(":3000", r))
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	logger := newLogger(cfg)
+	slog.SetDefault(logger)
+
+	// ctx is cancelled when you press Ctrl+C or the host sends SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	db, err := database.NewPostgres(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	logger.Info("connected to postgres")
+
+	rdb, err := database.NewRedis(ctx, cfg.RedisURL)
+	if err != nil {
+		return err
+	}
+	defer rdb.Close()
+	logger.Info("connected to redis")
+
+	router := server.NewRouter(server.Deps{
+		Config: cfg,
+		Logger: logger,
+		DB:     db,
+		Redis:  rdb,
+		HealthChecks: map[string]health.Checker{
+			"database": db.Ping,
+			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
+		},
+	})
+	srv := server.NewHTTPServer(cfg.Port, router)
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("server started", "port", cfg.Port, "env", cfg.AppEnv)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+
+	logger.Info("shutting down, waiting up to 10s for open requests")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
+}
+
+func newLogger(cfg *config.Config) *slog.Logger {
+	if cfg.IsProduction() {
+		return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
