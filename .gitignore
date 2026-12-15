@@ -1,9 +1,7 @@
+
 .env
-.env.*
-!.env.example
+bin/
+uploads/
 *.exe
-*.test
-vendor/
-.idea/
-.vscode/
-.DS_Store
+coverage.out
+ 

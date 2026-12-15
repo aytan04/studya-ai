@@ -1,0 +1,61 @@
+// Package response writes every reply in the same shape,
+// like Nextudy's TransformInterceptor and HttpExceptionFilter:
+//
+//	success: { "success": true,  "data": ... }
+//	error:   { "success": false, "statusCode": 404, "message": "...", ... }
+package response
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+// RequestIDKey is where the request-id middleware stores the id in gin.Context.
+const RequestIDKey = "request_id"
+
+type Envelope struct {
+	Success bool `json:"success"`
+	Data    any  `json:"data"`
+}
+
+type Failure struct {
+	Success    bool         `json:"success"`
+	StatusCode int          `json:"statusCode"`
+	Message    string       `json:"message"`
+	Errors     []FieldError `json:"errors,omitempty"`
+	Path       string       `json:"path"`
+	RequestID  string       `json:"requestId,omitempty"`
+	Timestamp  time.Time    `json:"timestamp"`
+}
+
+// OK sends 200 with data.
+func OK(c *gin.Context, data any) {
+	c.JSON(http.StatusOK, Envelope{Success: true, Data: data})
+}
+
+// Created sends 201 with data.
+func Created(c *gin.Context, data any) {
+	c.JSON(http.StatusCreated, Envelope{Success: true, Data: data})
+}
+
+// Error hands err to the error middleware, which turns it into a Failure.
+// Call it in a handler and then return.
+func Error(c *gin.Context, err error) {
+	_ = c.Error(err)
+	c.Abort()
+}
+
+// Abort writes an AppError as a Failure body right now.
+func Abort(c *gin.Context, e *AppError) {
+	c.AbortWithStatusJSON(e.Status, Failure{
+		Success:    false,
+		StatusCode: e.Status,
+		Message:    e.Message,
+		Errors:     e.Fields,
+		Path:       c.Request.URL.Path,
+		RequestID:  c.GetString(RequestIDKey),
+		Timestamp:  time.Now().UTC(),
+	})
+}

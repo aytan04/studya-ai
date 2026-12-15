@@ -1,0 +1,47 @@
+package server
+
+import (
+	"log/slog"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/aytan04/studya/internal/config"
+	"github.com/aytan04/studya/internal/health"
+	"github.com/aytan04/studya/internal/middleware"
+	"github.com/aytan04/studya/internal/response"
+)
+
+// Deps is everything the HTTP layer needs. main builds it once at startup.
+type Deps struct {
+	Config       *config.Config
+	Logger       *slog.Logger
+	DB           *pgxpool.Pool
+	Redis        *redis.Client
+	HealthChecks map[string]health.Checker
+}
+
+// NewRouter registers the middleware and every route.
+func NewRouter(d Deps) *gin.Engine {
+	if d.Config.IsProduction() {
+		gin.SetMode(gin.ReleaseMode)
+	}
+
+	r := gin.New()
+	// Order matters: Recovery turns a panic into an error, ErrorHandler turns
+	// that (or a handler's response.Error) into a Failure body, Logger logs the result.
+	r.Use(
+		middleware.RequestID(),
+		middleware.Logger(d.Logger),
+		middleware.ErrorHandler(),
+		middleware.Recovery(d.Logger),
+	)
+	r.NoRoute(func(c *gin.Context) {
+		response.Abort(c, response.NotFound("Route not found"))
+	})
+
+	r.GET("/health", health.Handler(d.HealthChecks))
+
+	return r
+}

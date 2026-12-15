@@ -1,0 +1,115 @@
+package response
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+
+	"github.com/go-playground/validator/v10"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// AppError is an error that knows its HTTP status.
+// Services return these; handlers pass them to response.Error.
+type AppError struct {
+	Status  int
+	Message string
+	Fields  []FieldError
+	Err     error // the real cause, logged but never sent to the client
+}
+
+type FieldError struct {
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+func (e *AppError) Error() string {
+	if e.Err != nil {
+		return e.Message + ": " + e.Err.Error()
+	}
+	return e.Message
+}
+
+func (e *AppError) Unwrap() error { return e.Err }
+
+func New(status int, message string) *AppError {
+	return &AppError{Status: status, Message: message}
+}
+
+func BadRequest(message string) *AppError   { return New(http.StatusBadRequest, message) }
+func Unauthorized(message string) *AppError { return New(http.StatusUnauthorized, message) }
+func Forbidden(message string) *AppError    { return New(http.StatusForbidden, message) }
+func NotFound(message string) *AppError     { return New(http.StatusNotFound, message) }
+func Conflict(message string) *AppError     { return New(http.StatusConflict, message) }
+func TooManyRequests() *AppError {
+	return New(http.StatusTooManyRequests, "Too many requests, try again later")
+}
+
+func Internal(err error) *AppError {
+	return &AppError{Status: http.StatusInternalServerError, Message: "Internal server error", Err: err}
+}
+
+// FromError turns any error into an AppError.
+// It does the job of Nextudy's HttpExceptionFilter + PrismaClientExceptionFilter.
+func FromError(err error) *AppError {
+	var appErr *AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+
+	// Request body problems (gin binding).
+	var ve validator.ValidationErrors
+	if errors.As(err, &ve) {
+		fields := make([]FieldError, 0, len(ve))
+		for _, fe := range ve {
+			fields = append(fields, FieldError{Field: fe.Field(), Message: fieldMessage(fe)})
+		}
+		return &AppError{Status: http.StatusBadRequest, Message: "Validation failed", Fields: fields}
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return BadRequest("Invalid JSON body")
+	}
+	if errors.Is(err, io.EOF) {
+		return BadRequest("Request body is empty")
+	}
+
+	// Database problems (the Prisma filter in Nextudy).
+	if errors.Is(err, pgx.ErrNoRows) {
+		return NotFound("Resource not found")
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505": // unique_violation (Prisma P2002)
+			return &AppError{Status: http.StatusConflict, Message: "Resource already exists", Err: err}
+		case "23503": // foreign_key_violation (Prisma P2003)
+			return &AppError{Status: http.StatusBadRequest, Message: "Related resource does not exist", Err: err}
+		case "23502", "22P02", "23514": // not null, bad input syntax, check constraint
+			return &AppError{Status: http.StatusBadRequest, Message: "Invalid data", Err: err}
+		}
+	}
+
+	return Internal(err)
+}
+
+func fieldMessage(fe validator.FieldError) string {
+	switch fe.Tag() {
+	case "required":
+		return "is required"
+	case "email":
+		return "must be a valid email"
+	case "min":
+		return fmt.Sprintf("must be at least %s", fe.Param())
+	case "max":
+		return fmt.Sprintf("must be at most %s", fe.Param())
+	case "oneof":
+		return fmt.Sprintf("must be one of: %s", fe.Param())
+	default:
+		return "is invalid"
+	}
+}
