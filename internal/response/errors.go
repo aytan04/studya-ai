@@ -71,7 +71,8 @@ func FromError(err error) *AppError {
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+	// A body cut off mid-JSON comes back from the decoder as io.ErrUnexpectedEOF.
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return BadRequest("Invalid JSON body")
 	}
 	if errors.Is(err, io.EOF) {

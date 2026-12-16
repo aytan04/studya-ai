@@ -1,6 +1,7 @@
 package config
  
 import (
+	"errors"
 	"fmt"
 	"time"
  
@@ -14,9 +15,9 @@ type Config struct {
 	DatabaseURL string `env:"DATABASE_URL,required,notEmpty"`
 	RedisURL    string `env:"REDIS_URL,required,notEmpty"`
  
-	// Auth (used from Day 3). Make the secrets required on Day 3.
-	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET"`
-	JWTRefreshSecret string        `env:"JWT_REFRESH_SECRET"`
+	// Auth. Load also checks that the two secrets are long enough and different.
+	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET,required,notEmpty"`
+	JWTRefreshSecret string        `env:"JWT_REFRESH_SECRET,required,notEmpty"`
 	JWTAccessTTL     time.Duration `env:"JWT_ACCESS_TTL" envDefault:"15m"`
 	JWTRefreshTTL    time.Duration `env:"JWT_REFRESH_TTL" envDefault:"168h"`
  
@@ -40,7 +41,25 @@ func Load() (*Config, error) {
 	if err := env.Parse(cfg); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
 	return cfg, nil
+}
+
+// minSecretLength keeps the HS256 secrets out of brute-force reach.
+const minSecretLength = 32
+
+// validate checks what the env tags cannot express.
+func (c *Config) validate() error {
+	if len(c.JWTAccessSecret) < minSecretLength || len(c.JWTRefreshSecret) < minSecretLength {
+		return fmt.Errorf("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be at least %d characters", minSecretLength)
+	}
+	// With one shared secret, a refresh token (valid for days) would pass as an access token.
+	if c.JWTAccessSecret == c.JWTRefreshSecret {
+		return errors.New("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different")
+	}
+	return nil
 }
  
 func (c *Config) IsProduction() bool {

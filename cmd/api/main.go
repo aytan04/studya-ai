@@ -14,6 +14,7 @@ import (
 
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
+	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/server"
 )
@@ -41,11 +42,11 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := database.NewPostgres(ctx, cfg.DatabaseURL)
+	pool, err := database.NewPostgres(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer pool.Close()
 	logger.Info("connected to postgres")
 
 	rdb, err := database.NewRedis(ctx, cfg.RedisURL)
@@ -56,12 +57,13 @@ func run() error {
 	logger.Info("connected to redis")
 
 	router := server.NewRouter(server.Deps{
-		Config: cfg,
-		Logger: logger,
-		DB:     db,
-		Redis:  rdb,
+		Config:  cfg,
+		Logger:  logger,
+		DB:      pool,
+		Queries: db.New(pool),
+		Redis:   rdb,
 		HealthChecks: map[string]health.Checker{
-			"database": db.Ping,
+			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
 	})
