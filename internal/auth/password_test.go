@@ -1,46 +1,89 @@
 package auth
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
-	"golang.org/x/crypto/bcrypt"
+	"github.com/alexedwards/argon2id"
 )
 
-func TestBcryptHasher(t *testing.T) {
-	h := NewBcryptHasher(bcrypt.MinCost)
-
-	hash, err := h.Hash("password123")
+func mustHashPassword(t *testing.T, plain string) string {
+	t.Helper()
+	hash, err := HashPassword(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Compare(hash, "password123"); err != nil {
-		t.Errorf("right password: %v", err)
-	}
-	if err := h.Compare(hash, "password124"); err == nil {
-		t.Error("wrong password matched")
+	return hash
+}
+
+func TestHashPasswordUsesOWASPParams(t *testing.T) {
+	hash := mustHashPassword(t, "password123")
+	if want := "$argon2id$v=19$m=19456,t=2,p=1$"; !strings.HasPrefix(hash, want) {
+		t.Errorf("hash %q does not start with %q", hash, want)
 	}
 }
 
-func TestBcryptHasherRefusesPasswordsOver72Bytes(t *testing.T) {
-	h := NewBcryptHasher(bcrypt.MinCost)
-	longest := strings.Repeat("a", 72)
+// A random salt gives two accounts with the same password different hashes,
+// and each hash still matches the password.
+func TestHashPasswordUsesARandomSalt(t *testing.T) {
+	first, second := mustHashPassword(t, "password123"), mustHashPassword(t, "password123")
+	if first == second {
+		t.Error("the same password hashed twice gave the same hash")
+	}
+	for _, hash := range []string{first, second} {
+		if ok, err := CheckPassword("password123", hash); !ok || err != nil {
+			t.Errorf("CheckPassword(%q) = %v, %v; want true, nil", hash, ok, err)
+		}
+	}
+}
 
-	hash, err := h.Hash(longest)
+func TestCheckPassword(t *testing.T) {
+	// Longer than the 72 bytes bcrypt reads: argon2id must use all of it.
+	password := strings.Repeat("a", 100)
+	hash := mustHashPassword(t, password)
+
+	tests := []struct {
+		name, plain string
+		want        bool
+	}{
+		{"right password", password, true},
+		{"wrong password", "password123", false},
+		{"first 72 bytes only", password[:72], false},
+		{"one byte more", password + "a", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, err := CheckPassword(tt.plain, hash); got != tt.want || err != nil {
+				t.Errorf("CheckPassword = %v, %v; want %v, nil", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckPasswordRejectsOtherHashes(t *testing.T) {
+	bcryptHash := "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	for _, hash := range []string{"", "not-a-hash", bcryptHash} {
+		if ok, err := CheckPassword("password123", hash); ok || err == nil {
+			t.Errorf("CheckPassword(%q) = %v, %v; want false and an error", hash, ok, err)
+		}
+	}
+}
+
+// The dummy hash only hides whether an email has an account if checking a
+// password against it costs as much as checking against a user's hash.
+func TestDummyHashCostsTheSameAsAUserHash(t *testing.T) {
+	userParams, _, _, err := argon2id.DecodeHash(mustHashPassword(t, "password123"))
 	if err != nil {
-		t.Fatalf("72 bytes must be allowed: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := h.Hash(longest + "a"); !errors.Is(err, ErrPasswordTooLong) {
-		t.Errorf("Hash(73 bytes) = %v, want ErrPasswordTooLong", err)
+	dummyParams, _, _, err := argon2id.DecodeHash(dummyHash())
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// bcrypt alone accepts extra bytes past the 72nd...
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(longest+"anything")) != nil {
-		t.Fatal("bcrypt now rejects long passwords itself; this guard may be unneeded")
+	if *dummyParams != *userParams {
+		t.Errorf("dummy hash params %+v, user hash params %+v", *dummyParams, *userParams)
 	}
-	// ...the hasher must not.
-	if err := h.Compare(hash, longest+"anything"); err == nil {
-		t.Error("the 72-byte password followed by extra bytes matched")
+	if dummyHash() != dummyHash() {
+		t.Error("dummyHash made a new hash on a later call")
 	}
 }

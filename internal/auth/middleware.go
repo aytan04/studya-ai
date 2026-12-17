@@ -21,7 +21,7 @@ func RequireAuth(tokens *TokenManager) gin.HandlerFunc {
 			response.Error(c, response.Unauthorized("Missing bearer token"))
 			return
 		}
-		userID, err := tokens.ParseAccessToken(token)
+		userID, err := tokens.parseUserID(token, TokenAccess)
 		if err != nil {
 			response.Error(c, &response.AppError{
 				Status:  http.StatusUnauthorized,

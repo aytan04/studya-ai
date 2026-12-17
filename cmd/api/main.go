@@ -12,6 +12,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
@@ -61,6 +62,7 @@ func run() error {
 		Logger:  logger,
 		DB:      pool,
 		Queries: db.New(pool),
+		Tokens:  auth.NewTokenManager(cfg),
 		Redis:   rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,

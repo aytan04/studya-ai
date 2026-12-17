@@ -13,8 +13,11 @@ import (
 
 func TestRequireAuth(t *testing.T) {
 	tokens := newTestTokens()
-	access, _ := tokens.NewAccessToken(42)
-	refresh, _ := tokens.NewRefreshToken(42)
+	pair, err := tokens.Issue(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, refresh := pair.AccessToken, pair.RefreshToken
 
 	r := gin.New()
 	r.Use(middleware.ErrorHandler())
