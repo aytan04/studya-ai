@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 
+	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -113,4 +116,23 @@ func fieldMessage(fe validator.FieldError) string {
 	default:
 		return "is invalid"
 	}
+}
+
+// UseJSONFieldNames makes validation errors name a field the way the JSON body
+// does ("email", not "Email"). Call it before any request is bound: the
+// validator keeps a struct's field names from the first time it checks one.
+// server.NewRouter calls it, and so must a test that builds its own engine.
+func UseJSONFieldNames() {
+	if v, ok := binding.Validator.Engine().(*validator.Validate); ok {
+		v.RegisterTagNameFunc(jsonFieldName)
+	}
+}
+
+// jsonFieldName names a struct field by its json tag.
+func jsonFieldName(f reflect.StructField) string {
+	name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+	if name == "-" {
+		return ""
+	}
+	return name
 }

@@ -8,52 +8,50 @@ package auth
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
-	"github.com/aytan04/studya/internal/user"
 )
 
-// UserRepository is the storage the service needs. *user.Repository implements it.
-type UserRepository interface {
-	Create(ctx context.Context, p db.CreateUserParams) (db.User, error)
-	GetByID(ctx context.Context, id int64) (db.User, error)
-	GetByEmail(ctx context.Context, email string) (db.User, error)
-	SetRefreshTokenHash(ctx context.Context, id int64, hash *string) error
-	RotateRefreshTokenHash(ctx context.Context, id int64, oldHash, newHash string) (db.User, error)
+// UserStore is the part of the sqlc queries the service uses, so tests can pass
+// a fake. A missing row comes back as pgx.ErrNoRows.
+type UserStore interface {
+	EmailExists(ctx context.Context, email string) (bool, error)
+	CreateUser(ctx context.Context, arg db.CreateUserParams) (db.User, error)
+	GetUserByEmail(ctx context.Context, email string) (db.User, error)
+	GetUserByID(ctx context.Context, id int64) (db.User, error)
+	SetRefreshTokenHash(ctx context.Context, arg db.SetRefreshTokenHashParams) error
+	RotateRefreshTokenHash(ctx context.Context, arg db.RotateRefreshTokenHashParams) (db.User, error)
 }
 
-// PasswordHasher hashes and checks passwords. *BcryptHasher implements it.
-type PasswordHasher interface {
-	Hash(password string) (string, error)
-	Compare(hash, password string) error
-}
-
-// Session is what a successful register, login or refresh returns.
-type Session struct {
-	User         db.User
-	AccessToken  string
-	RefreshToken string
-}
+var _ UserStore = (*db.Queries)(nil)
 
 type Service struct {
-	users     UserRepository
-	passwords PasswordHasher
-	tokens    *TokenManager
+	users  UserStore
+	tokens *TokenManager
+	logger *slog.Logger
 }
 
-func NewService(users UserRepository, passwords PasswordHasher, tokens *TokenManager) *Service {
-	return &Service{users: users, passwords: passwords, tokens: tokens}
+func NewService(users UserStore, tokens *TokenManager, logger *slog.Logger) *Service {
+	// Make the dummy hash now, so the first login with an unknown email does not
+	// also pay for creating it and take longer than a wrong password.
+	dummyHash()
+	return &Service{users: users, tokens: tokens, logger: logger}
 }
 
 var (
-	errNoPassword   = errors.New("account has no password, it signs in with Google")
-	errTokenRevoked = errors.New("refresh token was already used, or the session ended")
+	errUnknownEmail  = errors.New("no account has this email")
+	errNoPassword    = errors.New("account has no password, it signs in with Google")
+	errWrongPassword = errors.New("wrong password")
+	errUserGone      = errors.New("the token's user no longer exists")
+	errTokenRevoked  = errors.New("refresh token was already used, or the session ended")
 )
 
 // invalidCredentials is the one answer every failed login gets, so the client
@@ -66,118 +64,153 @@ func invalidRefreshToken(cause error) *response.AppError {
 	return &response.AppError{Status: http.StatusUnauthorized, Message: "Invalid or expired refresh token", Err: cause}
 }
 
-// Register creates an account with email and password and signs it in.
-// The email is stored as typed; uniqueness and login ignore letter case.
-func (s *Service) Register(ctx context.Context, email, password, name string) (Session, error) {
-	hash, err := s.passwords.Hash(password)
-	if errors.Is(err, ErrPasswordTooLong) {
-		return Session{}, response.BadRequest("Password must be at most 72 bytes")
-	}
-	if err != nil {
-		return Session{}, err
-	}
-
-	u, err := s.users.Create(ctx, db.CreateUserParams{
-		Email:        strings.TrimSpace(email),
-		Name:         strings.TrimSpace(name),
-		PasswordHash: &hash,
-	})
-	if errors.Is(err, user.ErrEmailTaken) {
-		return Session{}, response.Conflict("Email is already registered")
-	}
-	if err != nil {
-		return Session{}, err
-	}
-	return s.startSession(ctx, u)
+// normalizeEmail is how emails are stored and looked up: trimmed, in lower case.
+func normalizeEmail(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// Login checks email and password and starts a new session.
-func (s *Service) Login(ctx context.Context, email, password string) (Session, error) {
-	u, err := s.users.GetByEmail(ctx, strings.TrimSpace(email))
-	if errors.Is(err, user.ErrNotFound) {
-		return Session{}, invalidCredentials(err)
+// Register creates an account with email and password and signs it in.
+func (s *Service) Register(ctx context.Context, req RegisterRequest) (AuthResponse, error) {
+	email, name := normalizeEmail(req.Email), strings.TrimSpace(req.Name)
+
+	exists, err := s.users.EmailExists(ctx, email)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("check email: %w", err)
+	}
+	if exists {
+		return AuthResponse{}, response.Conflict("Email is already registered")
+	}
+	hash, err := HashPassword(req.Password)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("hash password: %w", err)
+	}
+	u, err := s.users.CreateUser(ctx, db.CreateUserParams{Email: email, Name: name, PasswordHash: &hash})
+	if err != nil {
+		// Two registrations can both pass EmailExists. The unique index then
+		// refuses the second (23505), which response.FromError turns into 409.
+		return AuthResponse{}, fmt.Errorf("create user: %w", err)
+	}
+	s.logger.InfoContext(ctx, "user registered", "user_id", u.ID)
+	return s.issueAndStore(ctx, u)
+}
+
+// Login checks email and password and signs the user in. Every failure gets the
+// same answer and takes about as long as a wrong password (see
+// fakeCheckPassword), so neither tells whether an email has an account.
+func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthResponse, error) {
+	u, err := s.users.GetUserByEmail(ctx, normalizeEmail(req.Email))
+	if errors.Is(err, pgx.ErrNoRows) {
+		fakeCheckPassword(req.Password)
+		return AuthResponse{}, invalidCredentials(errUnknownEmail)
 	}
 	if err != nil {
-		return Session{}, err
+		return AuthResponse{}, fmt.Errorf("get user by email: %w", err)
 	}
 	if u.PasswordHash == nil {
-		return Session{}, invalidCredentials(errNoPassword)
+		fakeCheckPassword(req.Password)
+		return AuthResponse{}, invalidCredentials(errNoPassword)
 	}
-	if err := s.passwords.Compare(*u.PasswordHash, password); err != nil {
-		return Session{}, invalidCredentials(err)
+	ok, err := CheckPassword(req.Password, *u.PasswordHash)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("check password of user %d: %w", u.ID, err)
 	}
-	return s.startSession(ctx, u)
+	if !ok {
+		return AuthResponse{}, invalidCredentials(errWrongPassword)
+	}
+	s.logger.InfoContext(ctx, "user signed in", "user_id", u.ID)
+	return s.issueAndStore(ctx, u)
 }
 
-// Refresh trades a refresh token for a new session. Each refresh token works
-// once: it is replaced by the new one, and logout or a newer login revoke it too.
-func (s *Service) Refresh(ctx context.Context, refreshToken string) (Session, error) {
-	userID, err := s.tokens.ParseRefreshToken(refreshToken)
+// Refresh trades a refresh token for a new pair. Each refresh token works once:
+// it is replaced by the new one, and logout or a newer login revoke it too.
+func (s *Service) Refresh(ctx context.Context, refreshToken string) (AuthResponse, error) {
+	userID, err := s.tokens.parseUserID(refreshToken, TokenRefresh)
 	if err != nil {
-		return Session{}, invalidRefreshToken(err)
+		return AuthResponse{}, invalidRefreshToken(err)
 	}
-	access, refresh, err := s.newTokens(userID)
+	u, err := s.users.GetUserByID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AuthResponse{}, invalidRefreshToken(errUserGone)
+	}
 	if err != nil {
-		return Session{}, err
+		return AuthResponse{}, fmt.Errorf("get user %d: %w", userID, err)
+	}
+	if u.RefreshTokenHash == nil {
+		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
+	}
+	storedHash := *u.RefreshTokenHash
+	ok, err := CheckToken(refreshToken, storedHash)
+	if err != nil {
+		// Not an argon2id hash, like the SHA-256 ones stored before. Unlike a bad
+		// password hash this needs no fixing: signing in again replaces it.
+		return AuthResponse{}, invalidRefreshToken(err)
+	}
+	if !ok {
+		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
 	}
 
-	u, err := s.users.RotateRefreshTokenHash(ctx, userID, hashToken(refreshToken), hashToken(refresh))
-	if errors.Is(err, user.ErrNotFound) {
-		return Session{}, invalidRefreshToken(errTokenRevoked)
+	pair, err := s.tokens.Issue(userID)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("issue tokens: %w", err)
+	}
+	newHash, err := HashToken(pair.RefreshToken)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("hash refresh token: %w", err)
+	}
+	// The swap only happens while the checked hash is still stored: of two
+	// requests racing with the same token, only the first gets a new pair.
+	u, err = s.users.RotateRefreshTokenHash(ctx, db.RotateRefreshTokenHashParams{ID: userID, OldHash: storedHash, NewHash: newHash})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
 	}
 	if err != nil {
-		return Session{}, err
+		return AuthResponse{}, fmt.Errorf("rotate refresh token of user %d: %w", userID, err)
 	}
-	return Session{User: u, AccessToken: access, RefreshToken: refresh}, nil
+	return AuthResponse{User: toUserResponse(u), Tokens: pair}, nil
 }
 
 // Logout ends the session of the user refreshToken was issued to. A missing,
 // invalid or expired token is not an error: there is no session to end.
 func (s *Service) Logout(ctx context.Context, refreshToken string) error {
-	userID, err := s.tokens.ParseRefreshToken(refreshToken)
+	userID, err := s.tokens.parseUserID(refreshToken, TokenRefresh)
 	if err != nil {
 		return nil
 	}
-	return s.users.SetRefreshTokenHash(ctx, userID, nil)
+	err = s.users.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: userID, RefreshTokenHash: nil})
+	if err != nil {
+		return fmt.Errorf("end session of user %d: %w", userID, err)
+	}
+	return nil
 }
 
 // CurrentUser returns the user an access token was issued to.
-func (s *Service) CurrentUser(ctx context.Context, userID int64) (db.User, error) {
-	u, err := s.users.GetByID(ctx, userID)
-	if errors.Is(err, user.ErrNotFound) {
-		return db.User{}, response.Unauthorized("User no longer exists")
+func (s *Service) CurrentUser(ctx context.Context, userID int64) (UserResponse, error) {
+	u, err := s.users.GetUserByID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserResponse{}, response.Unauthorized("User no longer exists")
 	}
-	return u, err
-}
-
-// startSession issues a token pair and stores the refresh token's hash,
-// which replaces (and so revokes) the user's previous session.
-func (s *Service) startSession(ctx context.Context, u db.User) (Session, error) {
-	access, refresh, err := s.newTokens(u.ID)
 	if err != nil {
-		return Session{}, err
+		return UserResponse{}, fmt.Errorf("get user %d: %w", userID, err)
 	}
-	hash := hashToken(refresh)
-	if err := s.users.SetRefreshTokenHash(ctx, u.ID, &hash); err != nil {
-		return Session{}, err
-	}
-	return Session{User: u, AccessToken: access, RefreshToken: refresh}, nil
+	return toUserResponse(u), nil
 }
 
-func (s *Service) newTokens(userID int64) (access, refresh string, err error) {
-	if access, err = s.tokens.NewAccessToken(userID); err != nil {
-		return "", "", err
+// issueAndStore signs a new token pair for the user and stores the refresh
+// token's hash in place of the previous one. There is one refresh token per
+// user for now, like in Nextudy: signing in on a second device logs the first
+// one out.
+func (s *Service) issueAndStore(ctx context.Context, u db.User) (AuthResponse, error) {
+	pair, err := s.tokens.Issue(u.ID)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("issue tokens: %w", err)
 	}
-	if refresh, err = s.tokens.NewRefreshToken(userID); err != nil {
-		return "", "", err
+	hash, err := HashToken(pair.RefreshToken)
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("hash refresh token: %w", err)
 	}
-	return access, refresh, nil
-}
-
-// hashToken is what the database stores instead of the refresh token, so a
-// leaked database holds no usable sessions. Unlike a password the token is long
-// and random, so plain SHA-256 is enough (bcrypt would also only read 72 bytes of it).
-func hashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
+	err = s.users.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: u.ID, RefreshTokenHash: &hash})
+	if err != nil {
+		return AuthResponse{}, fmt.Errorf("store refresh token of user %d: %w", u.ID, err)
+	}
+	return AuthResponse{User: toUserResponse(u), Tokens: pair}, nil
 }
