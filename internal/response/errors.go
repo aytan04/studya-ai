@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
 
+	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -71,7 +74,8 @@ func FromError(err error) *AppError {
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+	// A body cut off mid-JSON comes back from the decoder as io.ErrUnexpectedEOF.
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return BadRequest("Invalid JSON body")
 	}
 	if errors.Is(err, io.EOF) {
@@ -112,4 +116,23 @@ func fieldMessage(fe validator.FieldError) string {
 	default:
 		return "is invalid"
 	}
+}
+
+// UseJSONFieldNames makes validation errors name a field the way the JSON body
+// does ("email", not "Email"). Call it before any request is bound: the
+// validator keeps a struct's field names from the first time it checks one.
+// server.NewRouter calls it, and so must a test that builds its own engine.
+func UseJSONFieldNames() {
+	if v, ok := binding.Validator.Engine().(*validator.Validate); ok {
+		v.RegisterTagNameFunc(jsonFieldName)
+	}
+}
+
+// jsonFieldName names a struct field by its json tag.
+func jsonFieldName(f reflect.StructField) string {
+	name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+	if name == "-" {
+		return ""
+	}
+	return name
 }
