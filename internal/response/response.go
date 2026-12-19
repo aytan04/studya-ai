@@ -6,6 +6,7 @@
 package response
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -14,6 +15,21 @@ import (
 
 // RequestIDKey is where the request-id middleware stores the id in gin.Context.
 const RequestIDKey = "request_id"
+
+// requestIDContextKey is where the request-id middleware also stores the id in
+// the request's context.Context, for code that gets no gin.Context, like a service.
+type requestIDContextKey struct{}
+
+// WithRequestID returns a copy of ctx that carries the request id.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, id)
+}
+
+// RequestIDFrom returns the request id ctx carries, or "" if it carries none.
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDContextKey{}).(string)
+	return id
+}
 
 type Envelope struct {
 	Success bool `json:"success"`

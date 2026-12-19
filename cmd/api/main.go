@@ -20,6 +20,10 @@ import (
 	"github.com/aytan04/studya/internal/server"
 )
 
+// Day 19 adds Swagger, whose general API info goes in this comment. It must
+// declare the BearerAuth security definition that the handlers' @Security
+// BearerAuth refers to: an API key named Authorization, sent in the header as
+// "Bearer <access token>".
 func main() {
 	if err := run(); err != nil {
 		slog.Error("server stopped with error", "error", err)
@@ -58,12 +62,13 @@ func run() error {
 	logger.Info("connected to redis")
 
 	router := server.NewRouter(server.Deps{
-		Config:  cfg,
-		Logger:  logger,
-		DB:      pool,
-		Queries: db.New(pool),
-		Tokens:  auth.NewTokenManager(cfg),
-		Redis:   rdb,
+		Config:    cfg,
+		Logger:    logger,
+		DB:        pool,
+		Queries:   db.New(pool),
+		Tokens:    auth.NewTokenManager(cfg),
+		Blocklist: auth.NewRedisBlocklist(rdb),
+		Redis:     rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },

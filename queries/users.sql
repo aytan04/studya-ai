@@ -42,13 +42,13 @@ RETURNING *;
 UPDATE users SET refresh_token_hash = sqlc.narg(refresh_token_hash)
 WHERE id = sqlc.arg(id);
 
--- name: RotateRefreshTokenHash :one
+-- name: RotateRefreshTokenHash :execrows
 -- RotateRefreshTokenHash replaces old_hash with new_hash only while old_hash is
--- still the stored one, so a refresh token works once even when two requests
--- race. No row means the token was already used or the session ended.
+-- still the stored one (compare-and-swap), so a refresh token works once even
+-- when two requests race. 0 rows changed means the token was already used or
+-- the session ended.
 UPDATE users SET refresh_token_hash = sqlc.arg(new_hash)::text
-WHERE id = sqlc.arg(id) AND refresh_token_hash = sqlc.arg(old_hash)::text
-RETURNING *;
+WHERE id = sqlc.arg(id) AND refresh_token_hash = sqlc.arg(old_hash)::text;
 
 -- name: UpdatePassword :exec
 -- UpdatePassword also clears refresh_token_hash: a new password logs out everywhere.

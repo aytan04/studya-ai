@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 
+	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/response"
 )
@@ -22,13 +25,24 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newTestRouter mounts the routes the way server.NewRouter does, on a fake store.
-func newTestRouter() *gin.Engine {
-	svc, _ := newTestService()
+// newTestRouter mounts the routes the way server.NewRouter does, on a fake
+// store and a blocklist on miniredis.
+func newTestRouter(t *testing.T) *gin.Engine {
+	t.Helper()
+	r, _ := newTestRouterWithRedis(t)
+	return r
+}
+
+// newTestRouterWithRedis is newTestRouter, and the in-memory Redis behind its
+// blocklist, for tests that look inside.
+func newTestRouterWithRedis(t *testing.T) (*gin.Engine, *miniredis.Miniredis) {
+	t.Helper()
+	blocklist, mr := newTestBlocklist(t)
+	svc := NewService(newFakeStore(), newTestTokens(), blocklist, testLogger)
 	r := gin.New()
 	r.Use(middleware.ErrorHandler())
-	RegisterRoutes(r, NewHandler(svc, CookieConfig{MaxAge: time.Hour}))
-	return r
+	RegisterRoutes(r, NewHandler(svc, &config.Config{}), NewAuthenticator(svc.tokens, blocklist, testLogger))
+	return r, mr
 }
 
 // serve sends one request through r. opts can add headers or cookies.
@@ -58,20 +72,16 @@ func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, status int) {
 	}
 }
 
-// wantNoSecrets fails the test if the body holds a password or token hash, or
-// the refresh token, which travels only in the cookie.
+// wantNoSecrets fails the test if the body holds a password hash or a refresh
+// token hash. The refresh token itself may be there: clients without cookies
+// need it.
 func wantNoSecrets(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
-	body := rec.Body.String()
 	// In lower case, so passwordHash, PasswordHash and password_hash all count.
-	for _, s := range []string{"passwordhash", "password_hash", "refreshtoken", "refresh_token", "$argon2id$"} {
-		if strings.Contains(strings.ToLower(body), s) {
-			t.Errorf("the body holds %q: %s", s, body)
-		}
-	}
-	for _, c := range rec.Result().Cookies() {
-		if c.Value != "" && strings.Contains(body, c.Value) {
-			t.Errorf("the body holds the value of the %s cookie: %s", c.Name, body)
+	body := strings.ToLower(rec.Body.String())
+	for _, s := range []string{"passwordhash", "password_hash", "refreshtokenhash", "refresh_token_hash", "$argon2id$"} {
+		if strings.Contains(body, s) {
+			t.Errorf("the body holds %q: %s", s, rec.Body)
 		}
 	}
 }
@@ -99,6 +109,7 @@ type sessionBody struct {
 		} `json:"user"`
 		Tokens struct {
 			AccessToken      string    `json:"accessToken"`
+			RefreshToken     string    `json:"refreshToken"`
 			AccessExpiresAt  time.Time `json:"accessExpiresAt"`
 			RefreshExpiresAt time.Time `json:"refreshExpiresAt"`
 		} `json:"tokens"`
@@ -115,23 +126,31 @@ func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 }
 
 func TestSessionFlow(t *testing.T) {
-	r := newTestRouter()
+	r := newTestRouter(t)
 
-	// Register: user and access token in the body, refresh token only in the cookie.
+	// Register: user and both tokens in the body, the refresh token in the cookie too.
 	rec := serve(r, http.MethodPost, "/auth/register", `{"email":"ann@example.com","password":"password123","name":"Ann"}`)
 	wantStatus(t, rec, http.StatusCreated)
 	wantNoSecrets(t, rec)
 	registered := decode[sessionBody](t, rec)
 	user, tokens := registered.Data.User, registered.Data.Tokens
-	if !registered.Success || user.Email != "ann@example.com" || user.Name != "Ann" || !user.HasPassword || tokens.AccessToken == "" {
+	if !registered.Success || user.Email != "ann@example.com" || user.Name != "Ann" || !user.HasPassword || tokens.AccessToken == "" || tokens.RefreshToken == "" {
 		t.Fatalf("unexpected body: %s", rec.Body)
 	}
 	if !tokens.AccessExpiresAt.After(time.Now()) || !tokens.RefreshExpiresAt.After(tokens.AccessExpiresAt) {
 		t.Errorf("unexpected expiry times: %s", rec.Body)
 	}
 	cookie := refreshCookie(t, rec)
-	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/auth" || cookie.MaxAge != 3600 {
+	if cookie.Value != tokens.RefreshToken {
+		t.Error("the body and the cookie hold different refresh tokens")
+	}
+	if !cookie.HttpOnly || cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/auth" {
 		t.Errorf("unexpected cookie attributes: %+v", cookie)
+	}
+	// The cookie expires with the refresh token, an hour after its issue.
+	// Max-Age counts from a moment later, so it may come out a second short.
+	if !cookie.Expires.Equal(tokens.RefreshExpiresAt) || cookie.MaxAge < 3599 || cookie.MaxAge > 3600 {
+		t.Errorf("cookie expires at %v (Max-Age %d), want %v (an hour)", cookie.Expires, cookie.MaxAge, tokens.RefreshExpiresAt)
 	}
 
 	// The access token opens /me.
@@ -147,31 +166,52 @@ func TestSessionFlow(t *testing.T) {
 	wantStatus(t, rec, http.StatusOK)
 	wantNoSecrets(t, rec)
 	loginCookie := refreshCookie(t, rec)
+	if !loginCookie.HttpOnly || loginCookie.SameSite != http.SameSiteLaxMode || loginCookie.Path != "/auth" {
+		t.Errorf("unexpected login cookie attributes: %+v", loginCookie)
+	}
 
-	// Refresh swaps the cookie for a new one, and the old one stops working.
+	// Refresh with the cookie and no body swaps it for a new one.
 	rec = serve(r, http.MethodPost, "/auth/refresh", "", withCookie(loginCookie))
 	wantStatus(t, rec, http.StatusOK)
 	wantNoSecrets(t, rec)
-	if decode[sessionBody](t, rec).Data.Tokens.AccessToken == "" {
+	access := decode[sessionBody](t, rec).Data.Tokens.AccessToken
+	if access == "" {
 		t.Errorf("refresh returned no access token: %s", rec.Body)
 	}
 	refreshed := refreshCookie(t, rec)
 	if refreshed.Value == loginCookie.Value {
 		t.Error("refresh returned the same refresh token")
 	}
-	wantStatus(t, serve(r, http.MethodPost, "/auth/refresh", "", withCookie(loginCookie)), http.StatusUnauthorized)
 
-	// Logout deletes the cookie and ends the session.
-	rec = serve(r, http.MethodPost, "/auth/logout", "", withCookie(refreshed))
+	// Logout, with the access token, deletes the cookie, ends the session and
+	// revokes both tokens.
+	rec = serve(r, http.MethodPost, "/auth/logout", "", withBearer(access), withCookie(refreshed))
 	wantStatus(t, rec, http.StatusOK)
+	if !strings.Contains(rec.Body.String(), `"message":"Logged out"`) {
+		t.Errorf("unexpected logout body: %s", rec.Body)
+	}
 	if c := refreshCookie(t, rec); c.MaxAge >= 0 || c.Value != "" {
 		t.Errorf("logout did not delete the cookie: %+v", c)
 	}
 	wantStatus(t, serve(r, http.MethodPost, "/auth/refresh", "", withCookie(refreshed)), http.StatusUnauthorized)
+	wantStatus(t, serve(r, http.MethodGet, "/auth/me", "", withBearer(access)), http.StatusUnauthorized)
+
+	// The access token is on the blocklist: it cannot even log out again.
+	rec = serve(r, http.MethodPost, "/auth/logout", "", withBearer(access))
+	wantStatus(t, rec, http.StatusUnauthorized)
+	if got := decode[response.Failure](t, rec).Message; got != "Token has been revoked" {
+		t.Errorf("got message %q, want %q", got, "Token has been revoked")
+	}
 }
 
+// Logout needs the access token, but not the refresh cookie.
 func TestLogoutWithoutCookie(t *testing.T) {
-	rec := serve(newTestRouter(), http.MethodPost, "/auth/logout", "")
+	r := newTestRouter(t)
+	rec := serve(r, http.MethodPost, "/auth/register", `{"email":"ann@example.com","password":"password123","name":"Ann"}`)
+	wantStatus(t, rec, http.StatusCreated)
+	access := decode[sessionBody](t, rec).Data.Tokens.AccessToken
+
+	rec = serve(r, http.MethodPost, "/auth/logout", "", withBearer(access))
 	wantStatus(t, rec, http.StatusOK)
 	if c := refreshCookie(t, rec); c.MaxAge >= 0 {
 		t.Errorf("logout did not delete the cookie: %+v", c)
@@ -181,7 +221,7 @@ func TestLogoutWithoutCookie(t *testing.T) {
 // A body that fails validation gets 400, and errors names every bad field the
 // way the JSON body does.
 func TestValidationErrors(t *testing.T) {
-	r := newTestRouter()
+	r := newTestRouter(t)
 	longPassword := strings.Repeat("a", 129)
 
 	tests := []struct {
@@ -214,7 +254,7 @@ func TestValidationErrors(t *testing.T) {
 }
 
 func TestHandlerErrors(t *testing.T) {
-	r := newTestRouter()
+	r := newTestRouter(t)
 	wantStatus(t, serve(r, http.MethodPost, "/auth/register", `{"email":"ann@example.com","password":"password123","name":"Ann"}`), http.StatusCreated)
 
 	tests := []struct {
@@ -227,8 +267,10 @@ func TestHandlerErrors(t *testing.T) {
 		{"register: taken email", http.MethodPost, "/auth/register", `{"email":"Ann@Example.com","password":"password123","name":"Ann"}`, http.StatusConflict, "Email is already registered"},
 		{"login: wrong password", http.MethodPost, "/auth/login", `{"email":"ann@example.com","password":"password124"}`, http.StatusUnauthorized, "Invalid email or password"},
 		{"login: unknown email", http.MethodPost, "/auth/login", `{"email":"bob@example.com","password":"password123"}`, http.StatusUnauthorized, "Invalid email or password"},
-		{"refresh: no cookie", http.MethodPost, "/auth/refresh", "", http.StatusUnauthorized, "Refresh token is missing"},
-		{"me: no token", http.MethodGet, "/auth/me", "", http.StatusUnauthorized, "Missing bearer token"},
+		{"refresh: no cookie", http.MethodPost, "/auth/refresh", "", http.StatusUnauthorized, "Refresh token missing"},
+		{"refresh: no cookie, body not JSON", http.MethodPost, "/auth/refresh", `{"refreshToken":`, http.StatusBadRequest, "Invalid JSON body"},
+		{"logout: no token", http.MethodPost, "/auth/logout", "", http.StatusUnauthorized, "Missing or invalid Authorization header"},
+		{"me: no token", http.MethodGet, "/auth/me", "", http.StatusUnauthorized, "Missing or invalid Authorization header"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -239,4 +281,95 @@ func TestHandlerErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mustRegisterVia registers Ann through r and returns her access token and the
+// refresh cookie.
+func mustRegisterVia(t *testing.T, r http.Handler) (string, *http.Cookie) {
+	t.Helper()
+	rec := serve(r, http.MethodPost, "/auth/register", `{"email":"ann@example.com","password":"password123","name":"Ann"}`)
+	wantStatus(t, rec, http.StatusCreated)
+	return decode[sessionBody](t, rec).Data.Tokens.AccessToken, refreshCookie(t, rec)
+}
+
+// refreshBody is the JSON body that carries a refresh token.
+func refreshBody(token string) string {
+	return `{"refreshToken":"` + token + `"}`
+}
+
+// A client without cookies sends the refresh token in the body, where register
+// and login hand it out too. When the request has the cookie, the body is not read.
+func TestRefreshTokenFromCookieOrBody(t *testing.T) {
+	r := newTestRouter(t)
+	_, cookie := mustRegisterVia(t, r)
+
+	rec := serve(r, http.MethodPost, "/auth/refresh", refreshBody(cookie.Value))
+	wantStatus(t, rec, http.StatusOK)
+	cookie = refreshCookie(t, rec)
+
+	rec = serve(r, http.MethodPost, "/auth/refresh", `{"refreshToken":`, withCookie(cookie))
+	wantStatus(t, rec, http.StatusOK)
+}
+
+// A refused refresh token is dead, so the 401 deletes the cookie too. Using an
+// old token again is reuse: that ends the session, the newer cookie's included.
+func TestRefreshFailureClearsTheCookie(t *testing.T) {
+	r := newTestRouter(t)
+	_, old := mustRegisterVia(t, r)
+	rec := serve(r, http.MethodPost, "/auth/refresh", "", withCookie(old))
+	wantStatus(t, rec, http.StatusOK)
+	newer := refreshCookie(t, rec)
+
+	refused := map[string]*http.Cookie{
+		"not a JWT":  {Name: refreshCookieName, Value: "not-a-jwt"},
+		"used again": old,
+	}
+	for name, c := range refused {
+		rec := serve(r, http.MethodPost, "/auth/refresh", "", withCookie(c))
+		wantStatus(t, rec, http.StatusUnauthorized)
+		if c := refreshCookie(t, rec); c.MaxAge >= 0 || c.Value != "" {
+			t.Errorf("%s: the 401 did not delete the cookie: %+v", name, c)
+		}
+	}
+	wantStatus(t, serve(r, http.MethodPost, "/auth/refresh", "", withCookie(newer)), http.StatusUnauthorized)
+}
+
+func TestRefreshCookieIsDead(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"invalid token", invalidRefreshToken(errors.New("token is malformed")), true},
+		{"no session", invalidRefreshToken(errNoSession), true},
+		{"reuse detected", invalidRefreshToken(errTokenReused), true},
+		{"lost the swap to another request", invalidRefreshToken(ErrRefreshTokenChanged), false},
+		{"Redis down", response.New(http.StatusServiceUnavailable, "Service temporarily unavailable"), false},
+		{"database error", errors.New("connection reset by peer"), false},
+	}
+	for _, tt := range tests {
+		if got := refreshCookieIsDead(tt.err); got != tt.want {
+			t.Errorf("%s: refreshCookieIsDead = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// Logout revokes a refresh token sent in the body too. A body that is not JSON
+// only means there is no refresh token: the logout still succeeds.
+func TestLogoutTakesTheRefreshTokenFromTheBody(t *testing.T) {
+	r, mr := newTestRouterWithRedis(t)
+	access, cookie := mustRegisterVia(t, r)
+	wantStatus(t, serve(r, http.MethodPost, "/auth/logout", refreshBody(cookie.Value), withBearer(access)), http.StatusOK)
+	claims, err := newTestTokens().Parse(cookie.Value, TokenRefresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mr.Exists("auth:blocklist:" + claims.ID) {
+		t.Error("the refresh token from the body is not on the blocklist")
+	}
+
+	rec := serve(r, http.MethodPost, "/auth/login", `{"email":"ann@example.com","password":"password123"}`)
+	wantStatus(t, rec, http.StatusOK)
+	access = decode[sessionBody](t, rec).Data.Tokens.AccessToken
+	wantStatus(t, serve(r, http.MethodPost, "/auth/logout", "{", withBearer(access)), http.StatusOK)
 }

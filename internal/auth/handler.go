@@ -1,40 +1,31 @@
 package auth
 
 import (
+	"errors"
+	"io"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/response"
 )
-
-const refreshCookieName = "refresh_token"
-
-// CookieConfig shapes the cookie that carries the refresh token. The cookie is
-// HttpOnly (page scripts cannot read it), SameSite=Strict, and only sent to
-// the auth routes: RegisterRoutes sets its path.
-type CookieConfig struct {
-	Domain string        // empty: only the API's own host gets it
-	Secure bool          // HTTPS only; true in production
-	MaxAge time.Duration // the refresh token TTL
-}
 
 // Handler serves the auth endpoints. Mount it with RegisterRoutes.
 type Handler struct {
 	svc        *Service
-	cookie     CookieConfig
-	cookiePath string // the auth routes' prefix, set by RegisterRoutes
+	cfg        *config.Config // shapes the refresh cookie (see setRefreshCookie)
+	cookiePath string         // the auth routes' prefix, set by RegisterRoutes
 }
 
-func NewHandler(svc *Service, cookie CookieConfig) *Handler {
-	return &Handler{svc: svc, cookie: cookie}
+func NewHandler(svc *Service, cfg *config.Config) *Handler {
+	return &Handler{svc: svc, cfg: cfg}
 }
 
 // Register handles POST /auth/register.
 //
 //	@Summary		Create an account
-//	@Description	Creates an account with email and password and signs it in. The refresh token is not in the body: it comes in the HttpOnly refresh_token cookie.
+//	@Description	Creates an account with email and password and signs it in. The refresh token comes in the HttpOnly refresh_token cookie, and in the body for clients without cookies.
 //	@Tags			auth
 //	@Accept			json
 //	@Produce		json
@@ -56,14 +47,14 @@ func (h *Handler) Register(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	h.setRefreshCookie(c, resp.Tokens.RefreshToken)
+	setRefreshCookie(c.Writer, h.cfg, h.cookiePath, resp.Tokens.RefreshToken, resp.Tokens.RefreshExpiresAt)
 	response.Created(c, resp)
 }
 
 // Login handles POST /auth/login.
 //
 //	@Summary		Sign in
-//	@Description	Checks email and password and starts a new session, which ends the previous one. Every failed sign-in gets the same 401, so it does not tell whether an email has an account. The refresh token comes in the HttpOnly refresh_token cookie.
+//	@Description	Checks email and password and starts a new session, which ends the previous one. Every failed sign-in gets the same 401, so it does not tell whether an email has an account. The refresh token comes in the HttpOnly refresh_token cookie, and in the body for clients without cookies.
 //	@Tags			auth
 //	@Accept			json
 //	@Produce		json
@@ -85,55 +76,98 @@ func (h *Handler) Login(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	h.setRefreshCookie(c, resp.Tokens.RefreshToken)
+	setRefreshCookie(c.Writer, h.cfg, h.cookiePath, resp.Tokens.RefreshToken, resp.Tokens.RefreshExpiresAt)
 	response.OK(c, resp)
 }
 
-// Refresh handles POST /auth/refresh: refresh cookie in,
-// new access token and new refresh cookie out.
+// Refresh handles POST /auth/refresh: refresh token in, new access token and
+// new refresh cookie out. It needs no access token: that is what it hands out.
 //
 //	@Summary		Get a new access token
-//	@Description	Trades the refresh_token cookie for a new access token and a new cookie. Each refresh token works once.
+//	@Description	Trades the refresh token for a new access token and a new refresh_token cookie. The token comes from the cookie or, for a client without cookies, from the body. Each refresh token works once.
 //	@Tags			auth
+//	@Accept			json
 //	@Produce		json
-//	@Success		200	{object}	response.Envelope{data=AuthResponse}
-//	@Header			200	{string}	Set-Cookie	"refresh_token (HttpOnly)"
-//	@Failure		401	{object}	response.Failure	"The cookie is missing, invalid, expired or already used"
-//	@Failure		500	{object}	response.Failure
+//	@Param			body	body		RefreshRequest	false	"Only read when there is no refresh_token cookie"
+//	@Success		200		{object}	response.Envelope{data=AuthResponse}
+//	@Header			200		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Failure		400		{object}	response.Failure	"No cookie, and the body is not valid JSON"
+//	@Failure		401		{object}	response.Failure	"The token is missing, invalid, expired or already used"
+//	@Failure		500		{object}	response.Failure
+//	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
 //	@Router			/auth/refresh [post]
 func (h *Handler) Refresh(c *gin.Context) {
-	token, err := c.Cookie(refreshCookieName)
+	token, err := refreshTokenFrom(c)
 	if err != nil {
-		response.Error(c, response.Unauthorized("Refresh token is missing"))
+		response.Error(c, err)
 		return
 	}
 	resp, err := h.svc.Refresh(c.Request.Context(), token)
 	if err != nil {
+		if refreshCookieIsDead(err) {
+			clearRefreshCookie(c.Writer, h.cfg, h.cookiePath)
+		}
 		response.Error(c, err)
 		return
 	}
-	h.setRefreshCookie(c, resp.Tokens.RefreshToken)
+	setRefreshCookie(c.Writer, h.cfg, h.cookiePath, resp.Tokens.RefreshToken, resp.Tokens.RefreshExpiresAt)
 	response.OK(c, resp)
 }
 
-// Logout handles POST /auth/logout. It ends the session and deletes the cookie,
-// and succeeds without a valid cookie too, so a client can always call it.
+// Logout handles POST /auth/logout. It must run behind RequireAuth. It ends the
+// session and deletes the cookie, with or without a refresh token.
 //
 //	@Summary		Sign out
-//	@Description	Ends the session and deletes the refresh_token cookie. Succeeds without a valid cookie too.
+//	@Description	Revokes the access token and the refresh token, ends the session and deletes the refresh_token cookie. The refresh token comes from the cookie or, for a client without cookies, from the body, and may be missing. Answers data.message "Logged out". The user's other devices keep their access token until it expires.
 //	@Tags			auth
+//	@Accept			json
 //	@Produce		json
-//	@Success		200	{object}	response.Envelope
-//	@Failure		500	{object}	response.Failure
+//	@Security		BearerAuth
+//	@Param			body	body		RefreshRequest	false	"Only read when there is no refresh_token cookie"
+//	@Success		200		{object}	response.Envelope{data=object}
+//	@Failure		401		{object}	response.Failure	"Missing, invalid, expired or revoked access token"
+//	@Failure		500		{object}	response.Failure
+//	@Failure		503		{object}	response.Failure	"Redis is down: the session ended, but the tokens could not be revoked"
 //	@Router			/auth/logout [post]
 func (h *Handler) Logout(c *gin.Context) {
-	token, _ := c.Cookie(refreshCookieName)
-	h.setRefreshCookie(c, "")
-	if err := h.svc.Logout(c.Request.Context(), token); err != nil {
+	p := MustCurrentUser(c)
+	// A body that is not JSON only means there is no refresh token to revoke:
+	// it is no reason to fail the logout.
+	token, _ := refreshTokenFrom(c)
+	// Deleted even if the logout fails below: the user asked to sign out.
+	clearRefreshCookie(c.Writer, h.cfg, h.cookiePath)
+	if err := h.svc.Logout(c.Request.Context(), p, token); err != nil {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, nil)
+	response.OK(c, gin.H{"message": "Logged out"})
+}
+
+// refreshTokenFrom returns the refresh token a request carries: the cookie's or,
+// for a client without cookies, the body's (see RefreshRequest). The body is
+// only read without a cookie, and may be empty: that is a missing token, which
+// the service answers with 401, not a 400 "Request body is empty".
+func refreshTokenFrom(c *gin.Context) (string, error) {
+	if token, err := c.Cookie(refreshCookieName); err == nil && token != "" {
+		return token, nil
+	}
+	var req RefreshRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return req.RefreshToken, nil
+}
+
+// refreshCookieIsDead reports whether a failed refresh should delete the
+// refresh cookie too. It should after a 401, but not when another request with
+// the same token won the swap (ErrRefreshTokenChanged): the session lives on,
+// that request's response may have set a newer cookie already, and deleting it
+// would sign out every tab. A 503 or 500 says nothing about the token.
+func refreshCookieIsDead(err error) bool {
+	if response.FromError(err).Status != http.StatusUnauthorized {
+		return false
+	}
+	return !errors.Is(err, ErrRefreshTokenChanged)
 }
 
 // Me handles GET /auth/me. It must run behind RequireAuth.
@@ -143,32 +177,15 @@ func (h *Handler) Logout(c *gin.Context) {
 //	@Produce	json
 //	@Security	BearerAuth
 //	@Success	200	{object}	response.Envelope{data=UserResponse}
-//	@Failure	401	{object}	response.Failure	"Missing, invalid or expired access token, or the user no longer exists"
+//	@Failure	401	{object}	response.Failure	"Missing, invalid, expired or revoked access token, or the user no longer exists"
 //	@Failure	500	{object}	response.Failure
+//	@Failure	503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
 //	@Router		/auth/me [get]
 func (h *Handler) Me(c *gin.Context) {
-	u, err := h.svc.CurrentUser(c.Request.Context(), UserID(c))
+	u, err := h.svc.CurrentUser(c.Request.Context(), MustCurrentUser(c).UserID)
 	if err != nil {
 		response.Error(c, err)
 		return
 	}
 	response.OK(c, u)
-}
-
-// setRefreshCookie puts token in the refresh cookie. An empty token deletes the cookie.
-func (h *Handler) setRefreshCookie(c *gin.Context, token string) {
-	maxAge := int(h.cookie.MaxAge.Seconds())
-	if token == "" {
-		maxAge = -1 // sent as Max-Age=0: the browser drops the cookie now
-	}
-	c.SetCookieData(&http.Cookie{
-		Name:     refreshCookieName,
-		Value:    token,
-		Path:     h.cookiePath,
-		Domain:   h.cookie.Domain,
-		MaxAge:   maxAge,
-		Secure:   h.cookie.Secure,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
 }

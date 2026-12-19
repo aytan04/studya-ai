@@ -23,6 +23,13 @@ type LoginRequest struct {
 	Password string `json:"password" binding:"required,max=128"`
 }
 
+// RefreshRequest is the optional body of POST /auth/refresh and /auth/logout,
+// for a client that keeps no cookies. The refresh_token cookie wins when the
+// request has one.
+type RefreshRequest struct {
+	RefreshToken string `json:"refreshToken"`
+}
+
 type UserResponse struct {
 	ID          int64     `json:"id"`
 	Email       string    `json:"email"`
@@ -42,8 +49,9 @@ func toUserResponse(u db.User) UserResponse {
 	}
 }
 
-// AuthResponse is the body of register, login and refresh. Its tokens leave
-// out the refresh token, which travels only in the cookie (see TokenPair).
+// AuthResponse is the body of register, login and refresh. Its tokens hold the
+// refresh token as well as the access token; the cookie carries it too (see
+// TokenPair).
 type AuthResponse struct {
 	User   UserResponse `json:"user"`
 	Tokens TokenPair    `json:"tokens"`

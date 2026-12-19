@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -9,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
@@ -27,7 +30,8 @@ func testConfig() *config.Config {
 }
 
 // newTestRouter builds the real router. The requests below are rejected before
-// anything reaches the database, so Queries needs no connection behind it.
+// anything reaches the database or the blocklist, so Queries needs no
+// connection behind it and Blocklist can be nil.
 func newTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	cfg := testConfig()
@@ -87,5 +91,42 @@ func TestMeRequiresAccessToken(t *testing.T) {
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("got status %d, want 401: %s", rec.Code, rec.Body)
+	}
+}
+
+// The router hands Deps.Blocklist to RequireAuth: a revoked access token is
+// refused before any handler runs, so Queries needs no connection behind it.
+func TestRouterChecksTheBlocklist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig()
+	tokens := auth.NewTokenManager(cfg)
+	pair, err := tokens.Issue(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := tokens.Parse(pair.AccessToken, auth.TokenAccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	blocklist := auth.NewRedisBlocklist(rdb)
+	if err := blocklist.Revoke(context.Background(), claims.ID, claims.ExpiresAt.Time); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRouter(Deps{
+		Config:    cfg,
+		Logger:    slog.New(slog.DiscardHandler),
+		Queries:   db.New(nil),
+		Tokens:    tokens,
+		Blocklist: blocklist,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "Token has been revoked") {
+		t.Errorf("got status %d, want 401 Token has been revoked: %s", rec.Code, rec.Body)
 	}
 }

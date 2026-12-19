@@ -174,10 +174,9 @@ func (q *Queries) LinkGoogleAccount(ctx context.Context, arg LinkGoogleAccountPa
 	return i, err
 }
 
-const rotateRefreshTokenHash = `-- name: RotateRefreshTokenHash :one
+const rotateRefreshTokenHash = `-- name: RotateRefreshTokenHash :execrows
 UPDATE users SET refresh_token_hash = $1::text
 WHERE id = $2 AND refresh_token_hash = $3::text
-RETURNING id, email, password_hash, name, google_id, refresh_token_hash, created_at, updated_at
 `
 
 type RotateRefreshTokenHashParams struct {
@@ -187,22 +186,15 @@ type RotateRefreshTokenHashParams struct {
 }
 
 // RotateRefreshTokenHash replaces old_hash with new_hash only while old_hash is
-// still the stored one, so a refresh token works once even when two requests
-// race. No row means the token was already used or the session ended.
-func (q *Queries) RotateRefreshTokenHash(ctx context.Context, arg RotateRefreshTokenHashParams) (User, error) {
-	row := q.db.QueryRow(ctx, rotateRefreshTokenHash, arg.NewHash, arg.ID, arg.OldHash)
-	var i User
-	err := row.Scan(
-		&i.ID,
-		&i.Email,
-		&i.PasswordHash,
-		&i.Name,
-		&i.GoogleID,
-		&i.RefreshTokenHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+// still the stored one (compare-and-swap), so a refresh token works once even
+// when two requests race. 0 rows changed means the token was already used or
+// the session ended.
+func (q *Queries) RotateRefreshTokenHash(ctx context.Context, arg RotateRefreshTokenHashParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rotateRefreshTokenHash, arg.NewHash, arg.ID, arg.OldHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setRefreshTokenHash = `-- name: SetRefreshTokenHash :exec
