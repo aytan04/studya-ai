@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -126,5 +129,40 @@ func TestWithTxRollsBackOnErrorAndCommitsOnSuccess(t *testing.T) {
 	}
 	if !saved() {
 		t.Fatal("the insert was not committed")
+	}
+}
+
+// Of many rotations from the same hash at the same moment, exactly one changes
+// the row, so two refreshes with one token cannot both succeed. The racers need
+// their own connections and a committed row, so the test deletes the row after.
+func TestRotateRefreshTokenHashIsACompareAndSwap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	email := "rotate-" + rand.Text() + "@example.com"
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE email = $1", email) })
+	u, err := q.CreateUser(ctx, db.CreateUserParams{Email: email})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	old := "hash-0"
+	if err := q.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: u.ID, RefreshTokenHash: &old}); err != nil {
+		t.Fatalf("SetRefreshTokenHash: %v", err)
+	}
+
+	var changed atomic.Int64
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			n, err := q.RotateRefreshTokenHash(ctx, db.RotateRefreshTokenHashParams{ID: u.ID, OldHash: old, NewHash: fmt.Sprintf("hash-%d", i+1)})
+			if err != nil {
+				t.Errorf("RotateRefreshTokenHash: %v", err)
+			}
+			changed.Add(n)
+		})
+	}
+	wg.Wait()
+	if n := changed.Load(); n != 1 {
+		t.Errorf("%d of 10 rotations from the same hash changed the row, want 1", n)
 	}
 }

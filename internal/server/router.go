@@ -22,6 +22,7 @@ type Deps struct {
 	DB           *pgxpool.Pool // for transactions: database.WithTx
 	Queries      *db.Queries   // everything else
 	Tokens       *auth.TokenManager
+	Blocklist    auth.Blocklist // revoked tokens; an interface, so tests can pass a fake or miniredis
 	Redis        *redis.Client
 	HealthChecks map[string]health.Checker
 }
@@ -51,16 +52,14 @@ func NewRouter(d Deps) *gin.Engine {
 
 	api := r.Group("/api/v1")
 
+	// authn guards every route that needs a signed-in user. Each feature's
+	// RegisterRoutes gets it and puts authn.RequireAuth() on its routes. It
+	// shares d.Blocklist with the auth service: what Logout revokes, it refuses.
+	authn := auth.NewAuthenticator(d.Tokens, d.Blocklist, d.Logger)
+
 	if d.Queries != nil {
-		authHandler := auth.NewHandler(
-			auth.NewService(d.Queries, d.Tokens, d.Logger),
-			auth.CookieConfig{
-				Domain: d.Config.CookieDomain,
-				Secure: d.Config.IsProduction(),
-				MaxAge: d.Config.JWTRefreshTTL,
-			},
-		)
-		auth.RegisterRoutes(api, authHandler)
+		authHandler := auth.NewHandler(auth.NewService(d.Queries, d.Tokens, d.Blocklist, d.Logger), d.Config)
+		auth.RegisterRoutes(api, authHandler, authn)
 	}
 
 	return r

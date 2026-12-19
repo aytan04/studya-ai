@@ -49,11 +49,13 @@ func NewTokenManager(cfg *config.Config) *TokenManager {
 }
 
 // TokenPair is what Issue returns. The expiry times match the tokens' "exp"
-// claims, which hold whole seconds. RefreshToken is never written to JSON: it
-// travels only in the HttpOnly cookie, where page scripts cannot read it.
+// claims, which hold whole seconds. The refresh token travels in the HttpOnly
+// cookie, and in the JSON body too, for clients without cookies (curl, Swagger,
+// mobile apps). Page scripts can read the body, so a browser frontend should
+// rely on the cookie and never store this copy.
 type TokenPair struct {
 	AccessToken      string    `json:"accessToken"`
-	RefreshToken     string    `json:"-"`
+	RefreshToken     string    `json:"refreshToken"`
 	AccessExpiresAt  time.Time `json:"accessExpiresAt"`
 	RefreshExpiresAt time.Time `json:"refreshExpiresAt"`
 }
@@ -133,15 +135,6 @@ func UserIDFromClaims(c *Claims) (int64, error) {
 		return 0, fmt.Errorf("token subject %q is not a user id", c.Subject)
 	}
 	return id, nil
-}
-
-// parseUserID is Parse followed by UserIDFromClaims.
-func (m *TokenManager) parseUserID(token string, want TokenType) (int64, error) {
-	claims, err := m.Parse(token, want)
-	if err != nil {
-		return 0, err
-	}
-	return UserIDFromClaims(claims)
 }
 
 // secretAndTTL returns what tokens of type t are signed with and how long they live.

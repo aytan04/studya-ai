@@ -23,16 +23,17 @@ func TestToUserResponse(t *testing.T) {
 	}
 }
 
-func TestAuthResponseLeavesOutTheRefreshToken(t *testing.T) {
+// Clients without cookies (curl, Swagger, mobile apps) take both tokens from
+// the body.
+func TestAuthResponseHoldsBothTokens(t *testing.T) {
 	body, err := json.Marshal(AuthResponse{Tokens: TokenPair{AccessToken: "the-access-token", RefreshToken: "the-refresh-token"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(body)
-	if strings.Contains(s, "the-refresh-token") || strings.Contains(s, `"refreshToken"`) {
-		t.Errorf("the refresh token is in the JSON: %s", s)
-	}
-	if !strings.Contains(s, `"accessToken":"the-access-token"`) {
-		t.Errorf("the access token is not in the JSON: %s", s)
+	for _, want := range []string{`"accessToken":"the-access-token"`, `"refreshToken":"the-refresh-token"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("the JSON does not hold %s: %s", want, s)
+		}
 	}
 }

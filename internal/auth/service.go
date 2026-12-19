@@ -1,9 +1,15 @@
 // Package auth signs users up and in with email and password, and keeps their
 // session: a short-lived JWT access token sent in the Authorization header and a
-// long-lived refresh token in an HttpOnly cookie.
+// long-lived refresh token in an HttpOnly cookie (and in the JSON body, for
+// clients without cookies).
 //
 // A user has one session at a time: users.refresh_token_hash holds one token,
 // so signing in again revokes the previous refresh token.
+//
+// Tokens retired before they expire, by logout or rotation, go on a Redis
+// blocklist (see Blocklist). A refresh token that is valid but not the current
+// one, retired or replaced by a newer login, counts as reused and ends the
+// session: see Refresh.
 package auth
 
 import (
@@ -28,22 +34,23 @@ type UserStore interface {
 	GetUserByEmail(ctx context.Context, email string) (db.User, error)
 	GetUserByID(ctx context.Context, id int64) (db.User, error)
 	SetRefreshTokenHash(ctx context.Context, arg db.SetRefreshTokenHashParams) error
-	RotateRefreshTokenHash(ctx context.Context, arg db.RotateRefreshTokenHashParams) (db.User, error)
+	RotateRefreshTokenHash(ctx context.Context, arg db.RotateRefreshTokenHashParams) (int64, error)
 }
 
 var _ UserStore = (*db.Queries)(nil)
 
 type Service struct {
-	users  UserStore
-	tokens *TokenManager
-	logger *slog.Logger
+	users     UserStore
+	tokens    *TokenManager
+	blocklist Blocklist
+	logger    *slog.Logger
 }
 
-func NewService(users UserStore, tokens *TokenManager, logger *slog.Logger) *Service {
+func NewService(users UserStore, tokens *TokenManager, blocklist Blocklist, logger *slog.Logger) *Service {
 	// Make the dummy hash now, so the first login with an unknown email does not
 	// also pay for creating it and take longer than a wrong password.
 	dummyHash()
-	return &Service{users: users, tokens: tokens, logger: logger}
+	return &Service{users: users, tokens: tokens, blocklist: blocklist, logger: logger}
 }
 
 var (
@@ -51,8 +58,14 @@ var (
 	errNoPassword    = errors.New("account has no password, it signs in with Google")
 	errWrongPassword = errors.New("wrong password")
 	errUserGone      = errors.New("the token's user no longer exists")
-	errTokenRevoked  = errors.New("refresh token was already used, or the session ended")
+	errNoSession     = errors.New("the user has no session: logged out, or it ended after reuse")
+	errTokenReused   = errors.New("refresh token reuse: valid, but not the current one")
 )
+
+// ErrRefreshTokenChanged is why Refresh fails when the stored hash changed
+// between checking the token and swapping in the new one: another refresh with
+// the same token got there first, or the session ended meanwhile.
+var ErrRefreshTokenChanged = errors.New("refresh token hash changed before it could be rotated")
 
 // invalidCredentials is the one answer every failed login gets, so the client
 // cannot tell an unknown email from a wrong password. cause only goes to the log.
@@ -122,11 +135,28 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthResponse, er
 }
 
 // Refresh trades a refresh token for a new pair. Each refresh token works once:
-// it is replaced by the new one, and logout or a newer login revoke it too.
-func (s *Service) Refresh(ctx context.Context, refreshToken string) (AuthResponse, error) {
-	userID, err := s.tokens.parseUserID(refreshToken, TokenRefresh)
+// the new one's hash replaces its own, and it goes on the blocklist. Every
+// refusal of a token the client did send gets the same 401, so the client
+// cannot learn why.
+func (s *Service) Refresh(ctx context.Context, rawRefresh string) (AuthResponse, error) {
+	if rawRefresh == "" {
+		return AuthResponse{}, response.Unauthorized("Refresh token missing")
+	}
+	claims, err := s.tokens.Parse(rawRefresh, TokenRefresh)
 	if err != nil {
 		return AuthResponse{}, invalidRefreshToken(err)
+	}
+	userID, err := UserIDFromClaims(claims)
+	if err != nil {
+		return AuthResponse{}, invalidRefreshToken(err)
+	}
+	revoked, err := s.blocklist.IsRevoked(ctx, claims.ID)
+	if err != nil {
+		return AuthResponse{}, blocklistDown(ctx, s.logger, userID, err)
+	}
+	if revoked {
+		// Retired by a rotation or a logout, and here again: reuse, as below.
+		return AuthResponse{}, s.endReusedSession(ctx, userID)
 	}
 	u, err := s.users.GetUserByID(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -136,17 +166,17 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (AuthRespons
 		return AuthResponse{}, fmt.Errorf("get user %d: %w", userID, err)
 	}
 	if u.RefreshTokenHash == nil {
-		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
+		return AuthResponse{}, invalidRefreshToken(errNoSession)
 	}
 	storedHash := *u.RefreshTokenHash
-	ok, err := CheckToken(refreshToken, storedHash)
+	ok, err := CheckToken(rawRefresh, storedHash)
 	if err != nil {
 		// Not an argon2id hash, like the SHA-256 ones stored before. Unlike a bad
 		// password hash this needs no fixing: signing in again replaces it.
 		return AuthResponse{}, invalidRefreshToken(err)
 	}
 	if !ok {
-		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
+		return AuthResponse{}, s.endReusedSession(ctx, userID)
 	}
 
 	pair, err := s.tokens.Issue(userID)
@@ -159,26 +189,64 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (AuthRespons
 	}
 	// The swap only happens while the checked hash is still stored: of two
 	// requests racing with the same token, only the first gets a new pair.
-	u, err = s.users.RotateRefreshTokenHash(ctx, db.RotateRefreshTokenHashParams{ID: userID, OldHash: storedHash, NewHash: newHash})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return AuthResponse{}, invalidRefreshToken(errTokenRevoked)
-	}
+	rotated, err := s.users.RotateRefreshTokenHash(ctx, db.RotateRefreshTokenHashParams{ID: userID, OldHash: storedHash, NewHash: newHash})
 	if err != nil {
 		return AuthResponse{}, fmt.Errorf("rotate refresh token of user %d: %w", userID, err)
+	}
+	if rotated == 0 {
+		return AuthResponse{}, invalidRefreshToken(ErrRefreshTokenChanged)
+	}
+	// Retire the used-up token: if it comes back, that is reuse, caught before
+	// any hash is checked.
+	if err := s.blocklist.Revoke(ctx, claims.ID, claims.ExpiresAt.Time); err != nil {
+		// The new pair is stored already, so failing now would cost the client
+		// its session. Without the entry the old token is still caught, by its hash.
+		s.logger.ErrorContext(ctx, "cannot put the rotated refresh token on the blocklist",
+			"user_id", userID, "request_id", response.RequestIDFrom(ctx), "error", err)
 	}
 	return AuthResponse{User: toUserResponse(u), Tokens: pair}, nil
 }
 
-// Logout ends the session of the user refreshToken was issued to. A missing,
-// invalid or expired token is not an error: there is no session to end.
-func (s *Service) Logout(ctx context.Context, refreshToken string) error {
-	userID, err := s.tokens.parseUserID(refreshToken, TokenRefresh)
+// endReusedSession answers a refresh token that is valid but not the current
+// one: retired by a rotation or a logout, or replaced by a newer login. It was
+// probably copied and used elsewhere, and there is no telling whether the thief
+// or the owner holds the current token, so the session ends for both. A tab
+// that refreshes with a token another tab has just rotated looks the same: the
+// frontend should let one refresh run at a time.
+func (s *Service) endReusedSession(ctx context.Context, userID int64) error {
+	// The user id and request id say enough: the token itself is never logged.
+	s.logger.WarnContext(ctx, "refresh token reuse detected, ending the session",
+		"user_id", userID, "request_id", response.RequestIDFrom(ctx))
+	err := s.users.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: userID, RefreshTokenHash: nil})
 	if err != nil {
-		return nil
+		return fmt.Errorf("end session of user %d after refresh token reuse: %w", userID, err)
 	}
-	err = s.users.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: userID, RefreshTokenHash: nil})
+	return invalidRefreshToken(errTokenReused)
+}
+
+// Logout ends the session of the user p proves: it revokes the access token
+// the request came with, clears the refresh token's hash, and revokes rawRefresh
+// too if it is p's refresh token. A missing or invalid rawRefresh is ignored,
+// and clearing an empty hash is fine, so logging out twice is too.
+//
+// The user's other devices keep a valid access token until it expires
+// (JWT_ACCESS_TTL, 15 minutes by default): only this request's access token is
+// known here. That is the accepted trade-off of short-lived JWTs.
+func (s *Service) Logout(ctx context.Context, p Principal, rawRefresh string) error {
+	// A blocklist error does not stop the logout: the rest is still done, and the
+	// client gets 503 at the end, so it knows the logout did not fully work.
+	blocklistErr := s.blocklist.Revoke(ctx, p.JTI, p.ExpiresAt)
+	err := s.users.SetRefreshTokenHash(ctx, db.SetRefreshTokenHashParams{ID: p.UserID, RefreshTokenHash: nil})
 	if err != nil {
-		return fmt.Errorf("end session of user %d: %w", userID, err)
+		return fmt.Errorf("end session of user %d: %w", p.UserID, err)
+	}
+	if claims, err := s.tokens.Parse(rawRefresh, TokenRefresh); err == nil {
+		if userID, err := UserIDFromClaims(claims); err == nil && userID == p.UserID {
+			blocklistErr = errors.Join(blocklistErr, s.blocklist.Revoke(ctx, claims.ID, claims.ExpiresAt.Time))
+		}
+	}
+	if blocklistErr != nil {
+		return blocklistDown(ctx, s.logger, p.UserID, blocklistErr)
 	}
 	return nil
 }
@@ -198,7 +266,8 @@ func (s *Service) CurrentUser(ctx context.Context, userID int64) (UserResponse, 
 // issueAndStore signs a new token pair for the user and stores the refresh
 // token's hash in place of the previous one. There is one refresh token per
 // user for now, like in Nextudy: signing in on a second device logs the first
-// one out.
+// one out, and the first one's next refresh counts as reuse, which logs the
+// second one out too (see endReusedSession).
 func (s *Service) issueAndStore(ctx context.Context, u db.User) (AuthResponse, error) {
 	pair, err := s.tokens.Issue(u.ID)
 	if err != nil {

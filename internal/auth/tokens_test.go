@@ -201,3 +201,13 @@ func TestUserIDFromClaims(t *testing.T) {
 		}
 	}
 }
+
+// parseUserID is Parse followed by UserIDFromClaims, for tests that only need
+// to know whose token it is.
+func (m *TokenManager) parseUserID(token string, want TokenType) (int64, error) {
+	claims, err := m.Parse(token, want)
+	if err != nil {
+		return 0, err
+	}
+	return UserIDFromClaims(claims)
+}
