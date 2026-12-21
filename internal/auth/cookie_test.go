@@ -69,7 +69,8 @@ func TestClearRefreshCookie(t *testing.T) {
 func TestRefreshCookiePathFollowsTheRoutes(t *testing.T) {
 	svc, _ := newTestService(t)
 	r := gin.New()
-	RegisterRoutes(r.Group("/api/v1"), NewHandler(svc, &config.Config{}), NewAuthenticator(svc.tokens, svc.blocklist, testLogger))
+	authn := NewAuthenticator(svc.tokens, svc.blocklist, testLogger)
+	RegisterRoutes(r.Group("/api/v1"), NewHandler(svc, &config.Config{}), gin.HandlersChain{authn.RequireAuth()}, RouteLimits{})
 
 	rec := serve(r, http.MethodPost, "/api/v1/auth/register", `{"email":"ann@example.com","password":"password123","name":"Ann"}`)
 	wantStatus(t, rec, http.StatusCreated)

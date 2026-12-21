@@ -64,7 +64,8 @@ func newTestAPI(t *testing.T) testAPI {
 	svc.runAsync = func(work func()) { work() }
 	api.r = gin.New()
 	api.r.Use(middleware.ErrorHandler())
-	RegisterRoutes(api.r, NewHandler(svc, &config.Config{}), NewAuthenticator(svc.tokens, blocklist, testLogger))
+	authn := NewAuthenticator(svc.tokens, blocklist, testLogger)
+	RegisterRoutes(api.r, NewHandler(svc, &config.Config{}), gin.HandlersChain{authn.RequireAuth()}, RouteLimits{})
 	return api
 }
 

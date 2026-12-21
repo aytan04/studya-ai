@@ -207,7 +207,7 @@ func refreshCookieIsDead(err error) bool {
 //	@Tags		auth
 //	@Produce	json
 //	@Security	BearerAuth
-//	@Success	200	{object}	response.Envelope{data=UserResponse}
+//	@Success	200	{object}	response.Envelope{data=user.Response}
 //	@Failure	401	{object}	response.Failure	"Missing, invalid, expired or revoked access token, or the user no longer exists"
 //	@Failure	500	{object}	response.Failure
 //	@Failure	503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"

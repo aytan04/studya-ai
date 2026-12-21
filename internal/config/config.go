@@ -1,21 +1,23 @@
 package config
- 
+
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
- 
+
 	"github.com/caarlos0/env/v11"
 )
- 
+
 type Config struct {
 	AppEnv string `env:"APP_ENV" envDefault:"development"`
 	Port   string `env:"PORT" envDefault:"3000"`
- 
+
 	DatabaseURL string `env:"DATABASE_URL,required,notEmpty"`
 	RedisURL    string `env:"REDIS_URL,required,notEmpty"`
- 
+
 	// Auth. Load also checks that the two secrets are long enough and different.
 	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET,required,notEmpty"`
 	JWTRefreshSecret string        `env:"JWT_REFRESH_SECRET,required,notEmpty"`
@@ -25,15 +27,25 @@ type Config struct {
 
 	// Google sign-in (OAuth client ID). Load requires it in production.
 	GoogleClientID string `env:"GOOGLE_CLIENT_ID"`
- 
+
+	// Frontend. Load checks that each of AllowedOrigins is exactly
+	// scheme://host[:port] (no "*", no path or trailing "/"), and https in production.
 	FrontendURL    string   `env:"FRONTEND_URL" envDefault:"http://localhost:5173"`
 	AllowedOrigins []string `env:"ALLOWED_ORIGINS" envSeparator:"," envDefault:"http://localhost:5173"`
 	CookieDomain   string   `env:"COOKIE_DOMAIN"`
- 
+
+	// Rate limiting (internal/ratelimit) counts requests per client IP, and per
+	// user on signed-in routes. gin takes the client IP from X-Forwarded-For
+	// only on requests from TrustedProxies: IPs or CIDR ranges, which Load
+	// checks. Empty trusts none, so behind a proxy (Render, Railway, Nginx)
+	// every user would have the proxy's IP: set its ranges in production.
+	TrustedProxies   []string `env:"TRUSTED_PROXIES" envSeparator:","`
+	RateLimitEnabled bool     `env:"RATE_LIMIT_ENABLED" envDefault:"true"`
+
 	// AI (used from Day 11).
 	GeminiAPIKey string `env:"GEMINI_API_KEY"`
 	GeminiModel  string `env:"GEMINI_MODEL" envDefault:"gemini-3.1-flash-lite-preview"`
- 
+
 	// Mail (Day 5). Load requires the API key and the sender in production.
 	BrevoAPIKey   string `env:"BREVO_API_KEY"`
 	MailFromEmail string `env:"MAIL_FROM_EMAIL"` // must be a sender verified in Brevo
@@ -43,7 +55,7 @@ type Config struct {
 	SentryDSN string `env:"SENTRY_DSN"`
 	UploadDir string `env:"UPLOAD_DIR" envDefault:"./uploads"`
 }
- 
+
 // Load reads the environment. It fails if a required variable is missing.
 func Load() (*Config, error) {
 	cfg := &Config{}
@@ -85,10 +97,47 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s must be set when APP_ENV=production", strings.Join(missing, ", "))
 		}
 	}
+	if err := validateAllowedOrigins(c.AllowedOrigins, c.IsProduction()); err != nil {
+		return err
+	}
+	return validateTrustedProxies(c.TrustedProxies)
+}
+
+// validateAllowedOrigins checks that each origin is written exactly as a browser
+// sends it in the Origin header, so the two can be compared as strings.
+func validateAllowedOrigins(origins []string, production bool) error {
+	for _, origin := range origins {
+		// These origins may send credentials (the refresh cookie). A wildcard would
+		// let any site send signed-in requests, and browsers refuse "*" with
+		// credentials anyway.
+		if strings.Contains(origin, "*") {
+			return errors.New(`ALLOWED_ORIGINS must not contain "*": requests carry credentials, so list each origin`)
+		}
+		// Rebuilt from its scheme and host, an origin with anything more (a path,
+		// a trailing "/", a query) comes out different.
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.Scheme+"://"+u.Host != origin {
+			return fmt.Errorf(`ALLOWED_ORIGINS: %q must be scheme://host[:port] with scheme http or https, and no path or trailing "/"`, origin)
+		}
+		if production && u.Scheme != "https" {
+			return fmt.Errorf("ALLOWED_ORIGINS: %q must be https when APP_ENV=production", origin)
+		}
+	}
 	return nil
 }
- 
+
+// validateTrustedProxies checks each proxy as gin's SetTrustedProxies parses
+// it, an IP address or a CIDR range, so that NewRouter cannot fail on it.
+func validateTrustedProxies(proxies []string) error {
+	for _, proxy := range proxies {
+		if _, _, err := net.ParseCIDR(proxy); err != nil && net.ParseIP(proxy) == nil {
+			return fmt.Errorf("TRUSTED_PROXIES: %q must be an IP address or a CIDR range such as 10.0.0.0/8", proxy)
+		}
+	}
+	return nil
+}
+
 func (c *Config) IsProduction() bool {
 	return c.AppEnv == "production"
 }
- 
