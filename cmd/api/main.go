@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-redis/redis_rate/v10"
 	"github.com/joho/godotenv"
 
 	"github.com/aytan04/studya/internal/auth"
@@ -70,6 +71,7 @@ func run() error {
 		Tokens:     auth.NewTokenManager(cfg),
 		Blocklist:  auth.NewRedisBlocklist(rdb),
 		ResetStore: auth.NewRedisResetStore(rdb),
+		Limiter:    redis_rate.NewLimiter(rdb),
 		Mailer:     mail.NewSender(cfg, logger),
 		Google:     auth.NewHTTPGoogleVerifier(cfg.GoogleClientID),
 		Redis:      rdb,

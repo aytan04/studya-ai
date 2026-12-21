@@ -2,6 +2,7 @@ package server
 
 import (
 	"log/slog"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,7 +14,9 @@ import (
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
+	"github.com/aytan04/studya/internal/ratelimit"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/settings"
 )
 
 // Deps is everything the HTTP layer needs. main builds it once at startup.
@@ -25,6 +28,7 @@ type Deps struct {
 	Tokens       *auth.TokenManager
 	Blocklist    auth.Blocklist      // revoked tokens; an interface, so tests can pass a fake or miniredis
 	ResetStore   auth.ResetStore     // password reset tokens; an interface for the same reason
+	Limiter      ratelimit.Limiter   // rate limit counts; an interface for the same reason
 	Mailer       mail.Sender         // a mail.LogSender in development without a Brevo key
 	Google       auth.GoogleVerifier // checks the access tokens of Google sign-in
 	Redis        *redis.Client
@@ -40,13 +44,36 @@ func NewRouter(d Deps) *gin.Engine {
 	response.UseJSONFieldNames()
 
 	r := gin.New()
-	// Order matters: Recovery turns a panic into an error, ErrorHandler turns
-	// that (or a handler's response.Error) into a Failure body, Logger logs the result.
+	// gin.New believes X-Forwarded-For from any address, so a client could pick
+	// its own ClientIP. Believe it only from TRUSTED_PROXIES; when that is empty
+	// the list is nil, which trusts no proxy. config.Load refuses entries gin
+	// cannot parse, so an error here means a Config that skipped that check.
+	if err := r.SetTrustedProxies(d.Config.TrustedProxies); err != nil {
+		panic("server.NewRouter: TRUSTED_PROXIES: " + err.Error() + ", which config.Load refuses")
+	}
+
+	// limit builds the middleware for one rate limit (see ratelimit/limits.go).
+	// With RATE_LIMIT_ENABLED=false it only calls c.Next.
+	limit := ratelimit.Builder{Limiter: d.Limiter, Logger: d.Logger, Enabled: d.Config.RateLimitEnabled}.For
+
+	// Order matters. CORS comes right after RequestID, so every answer carries
+	// its headers, even a 401, 429 or 500: without them the browser hides the
+	// real error from the frontend. It answers preflights itself, so no rate
+	// limit counts them. Recovery turns a panic into an error, ErrorHandler turns
+	// that (or a handler's response.Error) into a Failure body, Logger logs the
+	// result. So ErrorHandler must come before Recovery: Recovery only records
+	// the panic, and ErrorHandler writes the 500 once Recovery returns to it. The
+	// other way round, a panic would go out as an empty 200. BodyLimit and the
+	// global rate limit come last, right before the routes.
 	r.Use(
 		middleware.RequestID(),
+		middleware.CORS(d.Config.AllowedOrigins),
+		middleware.SecurityHeaders(d.Config.IsProduction()),
 		middleware.Logger(d.Logger),
 		middleware.ErrorHandler(),
 		middleware.Recovery(d.Logger),
+		middleware.BodyLimit(middleware.DefaultBodyLimit),
+		exceptHealth(limit(ratelimit.Global)),
 	)
 	r.NoRoute(func(c *gin.Context) {
 		response.Abort(c, response.NotFound("Route not found"))
@@ -56,10 +83,12 @@ func NewRouter(d Deps) *gin.Engine {
 
 	api := r.Group("/api/v1")
 
-	// authn guards every route that needs a signed-in user. Each feature's
-	// RegisterRoutes gets it and puts authn.RequireAuth() on its routes. It
-	// shares d.Blocklist with the auth service: what Logout revokes, it refuses.
+	// protected guards every route that needs a signed-in user: each feature's
+	// RegisterRoutes gets it and puts it on those routes. RequireAuth comes
+	// first, since the user limit counts by the user it finds. authn shares
+	// d.Blocklist with the auth service: what Logout revokes, it refuses.
 	authn := auth.NewAuthenticator(d.Tokens, d.Blocklist, d.Logger)
+	protected := gin.HandlersChain{authn.RequireAuth(), limit(ratelimit.User)}
 
 	if d.Queries != nil {
 		authService := auth.NewService(d.Queries, d.Tokens, d.Blocklist, auth.PasswordReset{
@@ -68,8 +97,27 @@ func NewRouter(d Deps) *gin.Engine {
 			TTL:         d.Config.PasswordResetTTL,
 			FrontendURL: d.Config.FrontendURL,
 		}, d.Google, d.Logger)
-		auth.RegisterRoutes(api, auth.NewHandler(authService, d.Config), authn)
+		auth.RegisterRoutes(api, auth.NewHandler(authService, d.Config), protected, auth.RouteLimits{
+			Register:       limit(ratelimit.Register),
+			Login:          limit(ratelimit.Login),
+			Google:         limit(ratelimit.Google),
+			Refresh:        limit(ratelimit.Refresh),
+			ForgotPassword: limit(ratelimit.ForgotPassword),
+			ResetPassword:  limit(ratelimit.ResetPassword),
+		})
+		settings.RegisterRoutes(api, settings.NewHandler(settings.NewService(settings.NewRepository(d.Queries))), protected)
 	}
 
 	return r
+}
+
+// exceptHealth runs h on every request but GET /health, which uptime checkers
+// call often.
+func exceptHealth(h gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet && c.FullPath() == "/health" {
+			return
+		}
+		h(c)
+	}
 }

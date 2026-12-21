@@ -1,0 +1,35 @@
+package ratelimit
+
+import (
+	"time"
+
+	"github.com/go-redis/redis_rate/v10"
+)
+
+// Rule is one rate limit: its name, which is part of the Redis key, how many
+// requests it allows, and what it counts them by.
+type Rule struct {
+	Name  string
+	Limit redis_rate.Limit
+	Key   KeyFunc
+}
+
+// Every rate limit, in one place. No two may share a name, or they share their
+// counts. Later days add the AI limits here too (question and flashcard
+// generation, chat).
+var (
+	Global         = Rule{"global", redis_rate.PerMinute(100), ByIP} // every route but GET /health
+	Login          = Rule{"login", redis_rate.PerMinute(5), ByIP}    // POST /auth/login
+	Register       = Rule{"register", redis_rate.PerHour(10), ByIP}  // POST /auth/register
+	Google         = Rule{"google", redis_rate.PerMinute(10), ByIP}  // POST /auth/google
+	Refresh        = Rule{"refresh", redis_rate.PerMinute(30), ByIP} // POST /auth/refresh
+	ForgotPassword = Rule{"forgot-password", per15Minutes(3), ByIP}  // POST /auth/forgot-password
+	ResetPassword  = Rule{"reset-password", per15Minutes(10), ByIP}  // POST /auth/reset-password
+	User           = Rule{"user", redis_rate.PerMinute(300), ByUser} // every route behind RequireAuth
+)
+
+// per15Minutes allows rate requests per 15 minutes, all at once if they come
+// together, the way redis_rate.PerMinute does per minute.
+func per15Minutes(rate int) redis_rate.Limit {
+	return redis_rate.Limit{Rate: rate, Burst: rate, Period: 15 * time.Minute}
+}

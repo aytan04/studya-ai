@@ -1,13 +1,10 @@
 package auth
 
-import (
-	"time"
+import "github.com/aytan04/studya/internal/user"
 
-	"github.com/aytan04/studya/internal/db"
-)
-
-// The request and response bodies of the auth endpoints. A handler never sends
-// a db.User: it holds the password and refresh token hashes.
+// The request and response bodies of the auth endpoints. A user goes out as
+// user.Response, never as a db.User: that holds the password and refresh token
+// hashes.
 
 // RegisterRequest is the body of POST /auth/register. The password's max=128
 // keeps anyone from sending a huge password for the server to hash.
@@ -49,29 +46,10 @@ type RefreshRequest struct {
 	RefreshToken string `json:"refreshToken"`
 }
 
-type UserResponse struct {
-	ID          int64     `json:"id"`
-	Email       string    `json:"email"`
-	Name        string    `json:"name"`
-	HasPassword bool      `json:"hasPassword"` // false for accounts that sign in with Google only
-	CreatedAt   time.Time `json:"createdAt"`
-}
-
-// toUserResponse sends times in UTC, like the timestamp in error bodies.
-func toUserResponse(u db.User) UserResponse {
-	return UserResponse{
-		ID:          u.ID,
-		Email:       u.Email,
-		Name:        u.Name,
-		HasPassword: u.PasswordHash != nil,
-		CreatedAt:   u.CreatedAt.UTC(),
-	}
-}
-
 // AuthResponse is the body of register, login and refresh. Its tokens hold the
 // refresh token as well as the access token; the cookie carries it too (see
 // TokenPair).
 type AuthResponse struct {
-	User   UserResponse `json:"user"`
-	Tokens TokenPair    `json:"tokens"`
+	User   user.Response `json:"user"`
+	Tokens TokenPair     `json:"tokens"`
 }

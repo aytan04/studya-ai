@@ -6,26 +6,36 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis_rate/v10"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/middleware"
+	"github.com/aytan04/studya/internal/ratelimit"
 	"github.com/aytan04/studya/internal/response"
 )
 
+// testOrigin is the frontend the test config lets in.
+const testOrigin = "http://localhost:5173"
+
+// testConfig leaves rate limiting off (RateLimitEnabled is false).
 func testConfig() *config.Config {
 	return &config.Config{
 		JWTAccessSecret:  "test-access-secret-at-least-32-chars",
 		JWTRefreshSecret: "test-refresh-secret-at-least-32-chars",
 		JWTAccessTTL:     time.Minute,
 		JWTRefreshTTL:    time.Hour,
+		AllowedOrigins:   []string{testOrigin},
 	}
 }
 
@@ -61,6 +71,38 @@ func TestRouterWithoutDatabase(t *testing.T) {
 		if rec.Code != tt.wantStatus {
 			t.Errorf("%s %s: got status %d, want %d: %s", tt.method, tt.path, rec.Code, tt.wantStatus, rec.Body)
 		}
+	}
+}
+
+// NewRouter believes X-Forwarded-For only from Config.TrustedProxies, so a
+// client cannot pick its own IP. httptest.NewRequest comes from 192.0.2.1.
+func TestClientIPTrustsOnlyTrustedProxies(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name    string
+		proxies []string
+		want    string
+	}{
+		{"no trusted proxies", nil, "192.0.2.1"},
+		{"from a trusted proxy", []string{"192.0.2.0/24"}, "203.0.113.7"},
+		{"from an untrusted address", []string{"10.0.0.0/8"}, "192.0.2.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.TrustedProxies = tt.proxies
+			r := NewRouter(Deps{Config: cfg, Logger: slog.New(slog.DiscardHandler)})
+			r.GET("/ip", func(c *gin.Context) { c.String(http.StatusOK, c.ClientIP()) })
+
+			req := httptest.NewRequest(http.MethodGet, "/ip", nil)
+			req.Header.Set("X-Forwarded-For", "203.0.113.7")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if got := rec.Body.String(); got != tt.want {
+				t.Errorf("ClientIP() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -128,5 +170,231 @@ func TestRouterChecksTheBlocklist(t *testing.T) {
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "Token has been revoked") {
 		t.Errorf("got status %d, want 401 Token has been revoked: %s", rec.Code, rec.Body)
+	}
+}
+
+// fakeLimiter records every key it is asked to count, and refuses the keys
+// that start with deny.
+type fakeLimiter struct {
+	deny string // "" refuses none
+	keys []string
+}
+
+func (f *fakeLimiter) Allow(_ context.Context, key string, limit redis_rate.Limit) (*redis_rate.Result, error) {
+	f.keys = append(f.keys, key)
+	if f.deny != "" && strings.HasPrefix(key, f.deny) {
+		return &redis_rate.Result{Limit: limit, Allowed: 0, Remaining: 0, RetryAfter: 30 * time.Second}, nil
+	}
+	return &redis_rate.Result{Limit: limit, Allowed: 1, Remaining: limit.Burst - 1, RetryAfter: -1}, nil
+}
+
+// limitedRouter is the real router with rate limiting on, counted by l, and an
+// access token for user 42. Requests come from 192.0.2.1 (httptest.NewRequest).
+func limitedRouter(t *testing.T, l ratelimit.Limiter) (*gin.Engine, string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig()
+	cfg.RateLimitEnabled = true
+	tokens := auth.NewTokenManager(cfg)
+	pair, err := tokens.Issue(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return NewRouter(Deps{
+		Config:    cfg,
+		Logger:    slog.New(slog.DiscardHandler),
+		Queries:   db.New(nil),
+		Tokens:    tokens,
+		Blocklist: auth.NewRedisBlocklist(rdb),
+		Limiter:   l,
+	}), pair.AccessToken
+}
+
+// Every request counts against the global limit first, then its route's own.
+// The fake refuses the route's limit, so no handler runs (and Queries needs no
+// connection): the 429 shows which limit the route has, and carries CORS
+// headers. A signed-in route counts by the user, which RequireAuth finds first.
+func TestRoutesAreRateLimited(t *testing.T) {
+	const ip = "192.0.2.1"
+	tests := []struct {
+		method, path string
+		signedIn     bool
+		rule         ratelimit.Rule
+		key          string
+	}{
+		{http.MethodPost, "/api/v1/auth/register", false, ratelimit.Register, ip},
+		{http.MethodPost, "/api/v1/auth/login", false, ratelimit.Login, ip},
+		{http.MethodPost, "/api/v1/auth/google", false, ratelimit.Google, ip},
+		{http.MethodPost, "/api/v1/auth/refresh", false, ratelimit.Refresh, ip},
+		{http.MethodPost, "/api/v1/auth/forgot-password", false, ratelimit.ForgotPassword, ip},
+		{http.MethodPost, "/api/v1/auth/reset-password", false, ratelimit.ResetPassword, ip},
+		{http.MethodPost, "/api/v1/auth/logout", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/auth/me", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/settings/profile", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/settings/profile", true, ratelimit.User, "42"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			l := &fakeLimiter{deny: "rl:" + tt.rule.Name + ":"}
+			r, token := limitedRouter(t, l)
+			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(`{}`))
+			req.Header.Set("Origin", testOrigin)
+			if tt.signedIn {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+
+			if want := []string{"rl:global:" + ip, "rl:" + tt.rule.Name + ":" + tt.key}; !slices.Equal(l.keys, want) {
+				t.Errorf("counted %q, want %q", l.keys, want)
+			}
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("got status %d, want 429: %s", rec.Code, rec.Body)
+			}
+			for header, want := range map[string]string{
+				"X-RateLimit-Limit":           strconv.Itoa(tt.rule.Limit.Rate),
+				"Retry-After":                 "30",
+				"Access-Control-Allow-Origin": testOrigin,
+			} {
+				if got := rec.Header().Get(header); got != want {
+					t.Errorf("%s: %q, want %q", header, got, want)
+				}
+			}
+		})
+	}
+}
+
+// Uptime checkers call GET /health often: no limit counts it. (Nor a
+// preflight: see cors_test.go.)
+func TestHealthIsNotRateLimited(t *testing.T) {
+	l := &fakeLimiter{}
+	r, _ := limitedRouter(t, l)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+	if rec.Code != http.StatusOK || len(l.keys) > 0 {
+		t.Errorf("got status %d, counted %q; want 200, nothing counted", rec.Code, l.keys)
+	}
+}
+
+// redisRouter is the real router with the real limiter, redis_rate on
+// miniredis, trusting the given proxies.
+func redisRouter(t *testing.T, trustedProxies []string) *gin.Engine {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig()
+	cfg.RateLimitEnabled = true
+	cfg.TrustedProxies = trustedProxies
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return NewRouter(Deps{
+		Config:    cfg,
+		Logger:    slog.New(slog.DiscardHandler),
+		Queries:   db.New(nil),
+		Tokens:    auth.NewTokenManager(cfg),
+		Blocklist: auth.NewRedisBlocklist(rdb),
+		Limiter:   redis_rate.NewLimiter(rdb),
+	})
+}
+
+// Six logins from one client, in the real middleware order with the real
+// limiter: the first five reach the handler (which refuses the empty body), the
+// sixth gets 429. Another client still gets through, unless all it changed is
+// an X-Forwarded-For that no trusted proxy vouches for.
+func TestLoginIsLimitedPerIP(t *testing.T) {
+	// from makes a request arrive from remoteAddr, with forwardedFor in
+	// X-Forwarded-For if it is not "".
+	from := func(remoteAddr, forwardedFor string) func(*http.Request) {
+		return func(req *http.Request) {
+			req.RemoteAddr = remoteAddr
+			if forwardedFor != "" {
+				req.Header.Set("X-Forwarded-For", forwardedFor)
+			}
+		}
+	}
+	const proxy = "192.0.2.1:1234"
+	tests := []struct {
+		name           string
+		trustedProxies []string
+		client, other  func(*http.Request)
+		wantOther      int
+	}{
+		{"another IP", nil,
+			from("203.0.113.5:1234", ""), from("203.0.113.6:1234", ""), http.StatusBadRequest},
+		{"another IP through a trusted proxy", []string{"192.0.2.0/24"},
+			from(proxy, "203.0.113.5"), from(proxy, "203.0.113.6"), http.StatusBadRequest},
+		{"X-Forwarded-For without a trusted proxy", nil,
+			from(proxy, "203.0.113.5"), from(proxy, "203.0.113.6"), http.StatusTooManyRequests},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := redisRouter(t, tt.trustedProxies)
+			login := func(arrive func(*http.Request)) int {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{}`))
+				arrive(req)
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, req)
+				return rec.Code
+			}
+
+			for i := 1; i <= 6; i++ {
+				want := http.StatusBadRequest
+				if i == 6 {
+					want = http.StatusTooManyRequests
+				}
+				if got := login(tt.client); got != want {
+					t.Fatalf("request %d: got status %d, want %d", i, got, want)
+				}
+			}
+			if got := login(tt.other); got != tt.wantOther {
+				t.Errorf("the other client: got status %d, want %d", got, tt.wantOther)
+			}
+		})
+	}
+}
+
+// RATE_LIMIT_ENABLED=false: nothing is counted, so nothing is refused.
+func TestRateLimitingCanBeTurnedOff(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	l := &fakeLimiter{deny: "rl:"}
+	cfg := testConfig()
+	cfg.RateLimitEnabled = false
+	r := NewRouter(Deps{
+		Config:  cfg,
+		Logger:  slog.New(slog.DiscardHandler),
+		Queries: db.New(nil),
+		Tokens:  auth.NewTokenManager(cfg),
+		Limiter: l,
+	})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{}`)))
+	// The handler ran and refused the empty body.
+	if rec.Code != http.StatusBadRequest || len(l.keys) > 0 {
+		t.Errorf("got status %d, counted %q; want 400, nothing counted", rec.Code, l.keys)
+	}
+}
+
+// The global chain puts the security headers on every answer, a 404 too (and
+// no HSTS outside production), and refuses a body over 1 MB on any JSON route.
+func TestSecurityHeadersAndBodyLimit(t *testing.T) {
+	r := newTestRouter()
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nowhere", nil))
+	if rec.Code != http.StatusNotFound || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("got status %d, X-Content-Type-Options %q; want 404 with nosniff", rec.Code, rec.Header().Get("X-Content-Type-Options"))
+	}
+	if hsts := rec.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Errorf("got Strict-Transport-Security %q outside production", hsts)
+	}
+
+	body := `{"email":"` + strings.Repeat("a", int(middleware.DefaultBodyLimit)) + `"}`
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body)))
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "Request body is too large") {
+		t.Errorf("got status %d, want 413 Request body is too large: %.200s", rec.Code, rec.Body)
 	}
 }

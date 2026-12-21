@@ -29,6 +29,7 @@ import (
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/user"
 )
 
 // UserStore is the part of the sqlc queries the service uses, so tests can pass
@@ -256,7 +257,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefresh string) (AuthResponse,
 		s.logger.ErrorContext(ctx, "cannot put the rotated refresh token on the blocklist",
 			"user_id", userID, "request_id", response.RequestIDFrom(ctx), "error", err)
 	}
-	return AuthResponse{User: toUserResponse(u), Tokens: pair}, nil
+	return AuthResponse{User: user.ToResponse(u), Tokens: pair}, nil
 }
 
 // endReusedSession answers a refresh token that is valid but not the current
@@ -304,15 +305,15 @@ func (s *Service) Logout(ctx context.Context, p Principal, rawRefresh string) er
 }
 
 // CurrentUser returns the user an access token was issued to.
-func (s *Service) CurrentUser(ctx context.Context, userID int64) (UserResponse, error) {
+func (s *Service) CurrentUser(ctx context.Context, userID int64) (user.Response, error) {
 	u, err := s.users.GetUserByID(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return UserResponse{}, response.Unauthorized("User no longer exists")
+		return user.Response{}, response.Unauthorized("User no longer exists")
 	}
 	if err != nil {
-		return UserResponse{}, fmt.Errorf("get user %d: %w", userID, err)
+		return user.Response{}, fmt.Errorf("get user %d: %w", userID, err)
 	}
-	return toUserResponse(u), nil
+	return user.ToResponse(u), nil
 }
 
 // issueAndStore signs a new token pair for the user and stores the refresh
@@ -333,5 +334,5 @@ func (s *Service) issueAndStore(ctx context.Context, u db.User) (AuthResponse, e
 	if err != nil {
 		return AuthResponse{}, fmt.Errorf("store refresh token of user %d: %w", u.ID, err)
 	}
-	return AuthResponse{User: toUserResponse(u), Tokens: pair}, nil
+	return AuthResponse{User: user.ToResponse(u), Tokens: pair}, nil
 }

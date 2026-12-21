@@ -64,6 +64,12 @@ func FromError(err error) *AppError {
 	}
 
 	// Request body problems (gin binding).
+	// The JSON decoder hands up the reader's error as it is: past
+	// middleware.BodyLimit, that is a *http.MaxBytesError.
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return New(http.StatusRequestEntityTooLarge, "Request body is too large")
+	}
 	var ve validator.ValidationErrors
 	if errors.As(err, &ve) {
 		fields := make([]FieldError, 0, len(ve))
