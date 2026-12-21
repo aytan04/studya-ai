@@ -10,6 +10,9 @@
 // blocklist (see Blocklist). A refresh token that is valid but not the current
 // one, retired or replaced by a newer login, counts as reused and ends the
 // session: see Refresh.
+//
+// A forgotten password is reset through a link sent by email, which works
+// once: see ForgotPassword and ResetPassword.
 package auth
 
 import (
@@ -18,7 +21,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -33,8 +38,12 @@ type UserStore interface {
 	CreateUser(ctx context.Context, arg db.CreateUserParams) (db.User, error)
 	GetUserByEmail(ctx context.Context, email string) (db.User, error)
 	GetUserByID(ctx context.Context, id int64) (db.User, error)
+	GetUserByGoogleID(ctx context.Context, googleID string) (db.User, error)
+	CreateGoogleUser(ctx context.Context, arg db.CreateGoogleUserParams) (db.User, error)
+	LinkGoogleAccount(ctx context.Context, arg db.LinkGoogleAccountParams) (db.User, error)
 	SetRefreshTokenHash(ctx context.Context, arg db.SetRefreshTokenHashParams) error
 	RotateRefreshTokenHash(ctx context.Context, arg db.RotateRefreshTokenHashParams) (int64, error)
+	UpdatePassword(ctx context.Context, arg db.UpdatePasswordParams) (db.User, error)
 }
 
 var _ UserStore = (*db.Queries)(nil)
@@ -43,14 +52,57 @@ type Service struct {
 	users     UserStore
 	tokens    *TokenManager
 	blocklist Blocklist
+	reset     PasswordReset
+	google    GoogleVerifier
 	logger    *slog.Logger
+	// runAsync runs work the response does not wait for, such as sending an
+	// email: in a goroutine of its own. Tests replace it to run the work at
+	// once. See inBackground.
+	runAsync func(func())
 }
 
-func NewService(users UserStore, tokens *TokenManager, blocklist Blocklist, logger *slog.Logger) *Service {
+func NewService(users UserStore, tokens *TokenManager, blocklist Blocklist, reset PasswordReset, google GoogleVerifier, logger *slog.Logger) *Service {
 	// Make the dummy hash now, so the first login with an unknown email does not
 	// also pay for creating it and take longer than a wrong password.
 	dummyHash()
-	return &Service{users: users, tokens: tokens, blocklist: blocklist, logger: logger}
+	// One slash before /reset-password, even if FRONTEND_URL ends in one.
+	reset.FrontendURL = strings.TrimRight(reset.FrontendURL, "/")
+	return &Service{
+		users:     users,
+		tokens:    tokens,
+		blocklist: blocklist,
+		reset:     reset,
+		google:    google,
+		logger:    logger,
+		runAsync:  func(work func()) { go work() },
+	}
+}
+
+// backgroundTimeout bounds the work inBackground runs.
+const backgroundTimeout = 30 * time.Second
+
+// inBackground runs job through s.runAsync. The request's ctx ends when the
+// response is sent, so job gets one that keeps its values (the request id) but
+// not its end, with 30 seconds of its own. A panic in job is logged: no
+// Recovery middleware is around it, and it would crash the server. name says
+// in the log which job it was.
+func (s *Service) inBackground(ctx context.Context, name string, job func(ctx context.Context)) {
+	ctx = context.WithoutCancel(ctx)
+	s.runAsync(func() {
+		ctx, cancel := context.WithTimeout(ctx, backgroundTimeout)
+		defer cancel()
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.ErrorContext(ctx, "panic recovered in background job",
+					"job", name,
+					"panic", rec,
+					"request_id", response.RequestIDFrom(ctx),
+					"stack", string(debug.Stack()),
+				)
+			}
+		}()
+		job(ctx)
+	})
 }
 
 var (

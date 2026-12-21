@@ -26,23 +26,46 @@ func TestMain(m *testing.M) {
 }
 
 // newTestRouter mounts the routes the way server.NewRouter does, on a fake
-// store and a blocklist on miniredis.
+// store, Redis on miniredis, a fakeMailer and a fake Google (see newTestAPI).
 func newTestRouter(t *testing.T) *gin.Engine {
 	t.Helper()
-	r, _ := newTestRouterWithRedis(t)
-	return r
+	return newTestAPI(t).r
 }
 
 // newTestRouterWithRedis is newTestRouter, and the in-memory Redis behind its
 // blocklist, for tests that look inside.
 func newTestRouterWithRedis(t *testing.T) (*gin.Engine, *miniredis.Miniredis) {
 	t.Helper()
-	blocklist, mr := newTestBlocklist(t)
-	svc := NewService(newFakeStore(), newTestTokens(), blocklist, testLogger)
-	r := gin.New()
-	r.Use(middleware.ErrorHandler())
-	RegisterRoutes(r, NewHandler(svc, &config.Config{}), NewAuthenticator(svc.tokens, blocklist, testLogger))
-	return r, mr
+	api := newTestAPI(t)
+	return api.r, api.mr
+}
+
+// testAPI is newTestRouter's router and what is behind it, for tests that look
+// inside, or set what Google answers. Background work, like sending an email,
+// runs at once, before the response is written.
+type testAPI struct {
+	r      *gin.Engine
+	mr     *miniredis.Miniredis
+	mailer *fakeMailer
+	google *fakeVerifier
+}
+
+func newTestAPI(t *testing.T) testAPI {
+	t.Helper()
+	rdb, mr := newTestRedis(t)
+	blocklist := NewRedisBlocklist(rdb)
+	api := testAPI{mr: mr, mailer: &fakeMailer{}, google: &fakeVerifier{}}
+	svc := NewService(newFakeStore(), newTestTokens(), blocklist, PasswordReset{
+		Store:       NewRedisResetStore(rdb),
+		Mailer:      api.mailer,
+		TTL:         30 * time.Minute,
+		FrontendURL: testFrontendURL,
+	}, api.google, testLogger)
+	svc.runAsync = func(work func()) { work() }
+	api.r = gin.New()
+	api.r.Use(middleware.ErrorHandler())
+	RegisterRoutes(api.r, NewHandler(svc, &config.Config{}), NewAuthenticator(svc.tokens, blocklist, testLogger))
+	return api
 }
 
 // serve sends one request through r. opts can add headers or cookies.
@@ -236,6 +259,14 @@ func TestValidationErrors(t *testing.T) {
 		{"login: invalid email", "/auth/login", `{"email":"not-an-email","password":"password123"}`, []string{"email must be a valid email"}},
 		{"login: no password", "/auth/login", `{"email":"ann@example.com"}`, []string{"password is required"}},
 		{"login: password over 128", "/auth/login", `{"email":"ann@example.com","password":"` + longPassword + `"}`, []string{"password must be at most 128"}},
+		{"forgot-password: invalid email", "/auth/forgot-password", `{"email":"not-an-email"}`, []string{"email must be a valid email"}},
+		{"forgot-password: no email", "/auth/forgot-password", `{}`, []string{"email is required"}},
+		{"reset-password: nothing", "/auth/reset-password", `{}`, []string{"token is required", "newPassword is required"}},
+		{"reset-password: password 123", "/auth/reset-password", `{"token":"1.abc","newPassword":"123"}`, []string{"newPassword must be at least 8"}},
+		{"reset-password: password over 128", "/auth/reset-password", `{"token":"1.abc","newPassword":"` + longPassword + `"}`, []string{"newPassword must be at most 128"}},
+		{"reset-password: token over 200", "/auth/reset-password", `{"token":"` + strings.Repeat("a", 201) + `","newPassword":"password123"}`, []string{"token must be at most 200"}},
+		{"google: no token", "/auth/google", `{}`, []string{"accessToken is required"}},
+		{"google: token over 4096", "/auth/google", `{"accessToken":"` + strings.Repeat("a", 4097) + `"}`, []string{"accessToken must be at most 4096"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -271,6 +302,7 @@ func TestHandlerErrors(t *testing.T) {
 		{"refresh: no cookie, body not JSON", http.MethodPost, "/auth/refresh", `{"refreshToken":`, http.StatusBadRequest, "Invalid JSON body"},
 		{"logout: no token", http.MethodPost, "/auth/logout", "", http.StatusUnauthorized, "Missing or invalid Authorization header"},
 		{"me: no token", http.MethodGet, "/auth/me", "", http.StatusUnauthorized, "Missing or invalid Authorization header"},
+		{"reset-password: bad token", http.MethodPost, "/auth/reset-password", `{"token":"abc","newPassword":"password123"}`, http.StatusBadRequest, "Invalid or expired reset token"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -372,4 +404,112 @@ func TestLogoutTakesTheRefreshTokenFromTheBody(t *testing.T) {
 	wantStatus(t, rec, http.StatusOK)
 	access = decode[sessionBody](t, rec).Data.Tokens.AccessToken
 	wantStatus(t, serve(r, http.MethodPost, "/auth/logout", "{", withBearer(access)), http.StatusOK)
+}
+
+// messageBody is the JSON of a response whose data is only a message.
+type messageBody struct {
+	Data struct {
+		Message string `json:"message"`
+	} `json:"data"`
+}
+
+// Forgot-password answers an unknown email exactly as it answers Ann's, for
+// which the link goes out.
+func TestForgotPasswordHandler(t *testing.T) {
+	api := newTestAPI(t)
+	mustRegisterVia(t, api.r)
+
+	known := serve(api.r, http.MethodPost, "/auth/forgot-password", `{"email":"Ann@Example.com"}`)
+	wantStatus(t, known, http.StatusOK)
+	if got := decode[messageBody](t, known).Data.Message; got != "If an account with that email exists, we sent a reset link." {
+		t.Errorf("got message %q", got)
+	}
+	if sent := api.mailer.emails(); len(sent) != 1 || sent[0].ToEmail != "ann@example.com" {
+		t.Fatalf("sent %d emails, want the link to ann@example.com", len(sent))
+	}
+
+	unknown := serve(api.r, http.MethodPost, "/auth/forgot-password", `{"email":"bob@example.com"}`)
+	wantStatus(t, unknown, http.StatusOK)
+	if unknown.Body.String() != known.Body.String() {
+		t.Errorf("unknown email: %s, want the answer Ann's email got: %s", unknown.Body, known.Body)
+	}
+	if sent := api.mailer.emails(); len(sent) != 1 {
+		t.Errorf("sent %d emails, want still only Ann's", len(sent))
+	}
+}
+
+// The token from the link sets a new password. That ends the session, so the
+// response deletes the refresh cookie, and the old cookie no longer refreshes.
+func TestResetPasswordHandler(t *testing.T) {
+	api := newTestAPI(t)
+	_, cookie := mustRegisterVia(t, api.r)
+	wantStatus(t, serve(api.r, http.MethodPost, "/auth/forgot-password", `{"email":"ann@example.com"}`), http.StatusOK)
+	token := resetTokenIn(t, api.mailer.last(t))
+
+	rec := serve(api.r, http.MethodPost, "/auth/reset-password", `{"token":"`+token+`","newPassword":"new password 456"}`, withCookie(cookie))
+	wantStatus(t, rec, http.StatusOK)
+	if got := decode[messageBody](t, rec).Data.Message; got != "Password updated. Please log in again." {
+		t.Errorf("got message %q", got)
+	}
+	if c := refreshCookie(t, rec); c.MaxAge >= 0 || c.Value != "" {
+		t.Errorf("the reset did not delete the cookie: %+v", c)
+	}
+	wantStatus(t, serve(api.r, http.MethodPost, "/auth/refresh", "", withCookie(cookie)), http.StatusUnauthorized)
+	wantStatus(t, serve(api.r, http.MethodPost, "/auth/login", `{"email":"ann@example.com","password":"new password 456"}`), http.StatusOK)
+
+	// The link works once. A refused token leaves the cookie alone.
+	rec = serve(api.r, http.MethodPost, "/auth/reset-password", `{"token":"`+token+`","newPassword":"third password 789"}`)
+	wantStatus(t, rec, http.StatusBadRequest)
+	if got := decode[response.Failure](t, rec).Message; got != "Invalid or expired reset token" {
+		t.Errorf("got message %q, want %q", got, "Invalid or expired reset token")
+	}
+	if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+		t.Errorf("a refused reset set cookies: %v", cookies)
+	}
+}
+
+// Google sign-in answers as login does: the user and tokens in the body, and
+// the refresh token in the cookie too, which then refreshes like any other.
+func TestLoginWithGoogleHandler(t *testing.T) {
+	api := newTestAPI(t)
+	api.google.user = annOnGoogle
+
+	rec := serve(api.r, http.MethodPost, "/auth/google", `{"accessToken":"ya29.a-google-access-token"}`)
+	wantStatus(t, rec, http.StatusOK)
+	wantNoSecrets(t, rec)
+	body := decode[sessionBody](t, rec)
+	if user := body.Data.User; !body.Success || user.Email != "ann@gmail.com" || user.Name != "Ann Lee" || user.HasPassword || body.Data.Tokens.AccessToken == "" {
+		t.Fatalf("unexpected body: %s", rec.Body)
+	}
+	cookie := refreshCookie(t, rec)
+	if cookie.Value != body.Data.Tokens.RefreshToken || !cookie.HttpOnly || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/auth" {
+		t.Errorf("unexpected cookie: %+v", cookie)
+	}
+	wantStatus(t, serve(api.r, http.MethodPost, "/auth/refresh", "", withCookie(cookie)), http.StatusOK)
+}
+
+// A Google sign-in that fails gets the service's status and message, and no cookie.
+func TestLoginWithGoogleHandlerErrors(t *testing.T) {
+	for name, tt := range map[string]struct {
+		verifier fakeVerifier
+		status   int
+		message  string
+	}{
+		"invalid token": {fakeVerifier{err: ErrInvalidGoogleToken}, http.StatusUnauthorized, "Invalid Google token"},
+		"google down":   {fakeVerifier{err: ErrGoogleUnavailable}, http.StatusBadGateway, "Google sign-in is unavailable, try again later"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newTestAPI(t)
+			*api.google = tt.verifier
+
+			rec := serve(api.r, http.MethodPost, "/auth/google", `{"accessToken":"ya29.a-google-access-token"}`)
+			wantStatus(t, rec, tt.status)
+			if got := decode[response.Failure](t, rec).Message; got != tt.message {
+				t.Errorf("got message %q, want %q", got, tt.message)
+			}
+			if cookies := rec.Result().Cookies(); len(cookies) != 0 {
+				t.Errorf("a failed sign-in set cookies: %v", cookies)
+			}
+		})
+	}
 }

@@ -23,6 +23,25 @@ type LoginRequest struct {
 	Password string `json:"password" binding:"required,max=128"`
 }
 
+// GoogleLoginRequest is the body of POST /auth/google: the OAuth access token
+// the frontend got from Google for this app. Not an ID token, the "credential"
+// the Sign In With Google button gives: that gets 401 Invalid Google token.
+type GoogleLoginRequest struct {
+	AccessToken string `json:"accessToken" binding:"required,max=4096"`
+}
+
+// ForgotPasswordRequest is the body of POST /auth/forgot-password.
+type ForgotPasswordRequest struct {
+	Email string `json:"email" binding:"required,email,max=254"`
+}
+
+// ResetPasswordRequest is the body of POST /auth/reset-password: the token from
+// the emailed link, and the new password, with register's limits.
+type ResetPasswordRequest struct {
+	Token       string `json:"token" binding:"required,max=200"`
+	NewPassword string `json:"newPassword" binding:"required,min=8,max=128"`
+}
+
 // RefreshRequest is the optional body of POST /auth/refresh and /auth/logout,
 // for a client that keeps no cookies. The refresh_token cookie wins when the
 // request has one.
