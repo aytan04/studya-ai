@@ -11,6 +11,7 @@ import (
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
+	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/response"
 )
@@ -22,7 +23,10 @@ type Deps struct {
 	DB           *pgxpool.Pool // for transactions: database.WithTx
 	Queries      *db.Queries   // everything else
 	Tokens       *auth.TokenManager
-	Blocklist    auth.Blocklist // revoked tokens; an interface, so tests can pass a fake or miniredis
+	Blocklist    auth.Blocklist      // revoked tokens; an interface, so tests can pass a fake or miniredis
+	ResetStore   auth.ResetStore     // password reset tokens; an interface for the same reason
+	Mailer       mail.Sender         // a mail.LogSender in development without a Brevo key
+	Google       auth.GoogleVerifier // checks the access tokens of Google sign-in
 	Redis        *redis.Client
 	HealthChecks map[string]health.Checker
 }
@@ -58,8 +62,13 @@ func NewRouter(d Deps) *gin.Engine {
 	authn := auth.NewAuthenticator(d.Tokens, d.Blocklist, d.Logger)
 
 	if d.Queries != nil {
-		authHandler := auth.NewHandler(auth.NewService(d.Queries, d.Tokens, d.Blocklist, d.Logger), d.Config)
-		auth.RegisterRoutes(api, authHandler, authn)
+		authService := auth.NewService(d.Queries, d.Tokens, d.Blocklist, auth.PasswordReset{
+			Store:       d.ResetStore,
+			Mailer:      d.Mailer,
+			TTL:         d.Config.PasswordResetTTL,
+			FrontendURL: d.Config.FrontendURL,
+		}, d.Google, d.Logger)
+		auth.RegisterRoutes(api, auth.NewHandler(authService, d.Config), authn)
 	}
 
 	return r

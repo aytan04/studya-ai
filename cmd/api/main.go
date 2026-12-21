@@ -17,6 +17,7 @@ import (
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
+	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/server"
 )
 
@@ -62,13 +63,16 @@ func run() error {
 	logger.Info("connected to redis")
 
 	router := server.NewRouter(server.Deps{
-		Config:    cfg,
-		Logger:    logger,
-		DB:        pool,
-		Queries:   db.New(pool),
-		Tokens:    auth.NewTokenManager(cfg),
-		Blocklist: auth.NewRedisBlocklist(rdb),
-		Redis:     rdb,
+		Config:     cfg,
+		Logger:     logger,
+		DB:         pool,
+		Queries:    db.New(pool),
+		Tokens:     auth.NewTokenManager(cfg),
+		Blocklist:  auth.NewRedisBlocklist(rdb),
+		ResetStore: auth.NewRedisResetStore(rdb),
+		Mailer:     mail.NewSender(cfg, logger),
+		Google:     auth.NewHTTPGoogleVerifier(cfg.GoogleClientID),
+		Redis:      rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },

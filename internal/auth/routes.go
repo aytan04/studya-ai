@@ -11,7 +11,10 @@ func RegisterRoutes(r gin.IRouter, h *Handler, authn *Authenticator) {
 
 	g.POST("/register", h.Register)
 	g.POST("/login", h.Login)
+	g.POST("/google", h.LoginWithGoogle)
 	g.POST("/refresh", h.Refresh)
 	g.POST("/logout", authn.RequireAuth(), h.Logout)
+	g.POST("/forgot-password", h.ForgotPassword)
+	g.POST("/reset-password", h.ResetPassword)
 	g.GET("/me", authn.RequireAuth(), h.Me)
 }

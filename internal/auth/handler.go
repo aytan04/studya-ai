@@ -80,6 +80,37 @@ func (h *Handler) Login(c *gin.Context) {
 	response.OK(c, resp)
 }
 
+// LoginWithGoogle handles POST /auth/google.
+//
+//	@Summary		Sign in with Google
+//	@Description	Signs in with a Google OAuth access token that the frontend got for this app (GOOGLE_CLIENT_ID): a token made for another app is refused, and so is a Google account whose email Google has not verified. It signs in to the account linked to that Google account, or else links the Google account to the account with the same email, or else creates an account. Starts a new session, which ends the previous one. The refresh token comes in the HttpOnly refresh_token cookie, and in the body for clients without cookies.
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		GoogleLoginRequest	true	"The Google access token"
+//	@Success		200		{object}	response.Envelope{data=AuthResponse}
+//	@Header			200		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
+//	@Failure		401		{object}	response.Failure	"Invalid Google token, or the Google email is not verified"
+//	@Failure		409		{object}	response.Failure	"This email is linked to another Google account"
+//	@Failure		500		{object}	response.Failure
+//	@Failure		502		{object}	response.Failure	"Google cannot be reached, or GOOGLE_CLIENT_ID is not set"
+//	@Router			/auth/google [post]
+func (h *Handler) LoginWithGoogle(c *gin.Context) {
+	var req GoogleLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, err)
+		return
+	}
+	resp, err := h.svc.LoginWithGoogle(c.Request.Context(), req.AccessToken)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	setRefreshCookie(c.Writer, h.cfg, h.cookiePath, resp.Tokens.RefreshToken, resp.Tokens.RefreshExpiresAt)
+	response.OK(c, resp)
+}
+
 // Refresh handles POST /auth/refresh: refresh token in, new access token and
 // new refresh cookie out. It needs no access token: that is what it hands out.
 //
@@ -188,4 +219,60 @@ func (h *Handler) Me(c *gin.Context) {
 		return
 	}
 	response.OK(c, u)
+}
+
+// forgotPasswordMessage is the answer to every valid forgot-password request,
+// so the answer does not tell whether the email has an account.
+const forgotPasswordMessage = "If an account with that email exists, we sent a reset link."
+
+// ForgotPassword handles POST /auth/forgot-password.
+//
+//	@Summary		Ask for a password reset link
+//	@Description	Emails a link to reset the password, if an account has this email. The link works once, for PASSWORD_RESET_TTL (30 minutes by default). The answer is the same either way, and comes as fast, so it does not tell whether the email has an account: data.message "If an account with that email exists, we sent a reset link.". An account that signs in with Google only can add a password this way.
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		ForgotPasswordRequest	true	"The account's email"
+//	@Success		200		{object}	response.Envelope{data=object}
+//	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
+//	@Router			/auth/forgot-password [post]
+func (h *Handler) ForgotPassword(c *gin.Context) {
+	var req ForgotPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, err)
+		return
+	}
+	if err := h.svc.ForgotPassword(c.Request.Context(), req.Email); err != nil {
+		response.Error(c, err)
+		return
+	}
+	response.OK(c, gin.H{"message": forgotPasswordMessage})
+}
+
+// ResetPassword handles POST /auth/reset-password. The new password ends every
+// session, so it deletes the refresh cookie too.
+//
+//	@Summary		Set a new password
+//	@Description	Sets newPassword for the account the token, from the emailed link, was issued to. The token works once. Every session ends and the refresh_token cookie is deleted: answers data.message "Password updated. Please log in again.". Access tokens issued before stay valid until they expire. The account gets an email saying its password was changed.
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		ResetPasswordRequest	true	"The token from the link, and the new password"
+//	@Success		200		{object}	response.Envelope{data=object}
+//	@Failure		400		{object}	response.Failure	"Validation failed, the body is not valid JSON, or the token is invalid, expired or used"
+//	@Failure		500		{object}	response.Failure
+//	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked"
+//	@Router			/auth/reset-password [post]
+func (h *Handler) ResetPassword(c *gin.Context) {
+	var req ResetPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, err)
+		return
+	}
+	if err := h.svc.ResetPassword(c.Request.Context(), req.Token, req.NewPassword); err != nil {
+		response.Error(c, err)
+		return
+	}
+	clearRefreshCookie(c.Writer, h.cfg, h.cookiePath)
+	response.OK(c, gin.H{"message": "Password updated. Please log in again."})
 }

@@ -9,16 +9,23 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// newTestBlocklist returns a RedisBlocklist on a fresh in-memory Redis
-// (miniredis), and that Redis, so a test can read its keys, move its clock or
-// close it. Both go away when the test ends.
-func newTestBlocklist(t *testing.T) (*RedisBlocklist, *miniredis.Miniredis) {
+// newTestRedis returns a client on a fresh in-memory Redis (miniredis), and
+// that Redis, so a test can read its keys, move its clock or close it. Both go
+// away when the test ends.
+func newTestRedis(t *testing.T) (*redis.Client, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	// One attempt per command: with Redis closed, a test fails at once instead
 	// of waiting out retries and backoff.
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1, DialerRetries: 1})
 	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb, mr
+}
+
+// newTestBlocklist returns a RedisBlocklist on newTestRedis, and that Redis.
+func newTestBlocklist(t *testing.T) (*RedisBlocklist, *miniredis.Miniredis) {
+	t.Helper()
+	rdb, mr := newTestRedis(t)
 	return NewRedisBlocklist(rdb), mr
 }
 

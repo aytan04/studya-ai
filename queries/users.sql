@@ -50,10 +50,12 @@ WHERE id = sqlc.arg(id);
 UPDATE users SET refresh_token_hash = sqlc.arg(new_hash)::text
 WHERE id = sqlc.arg(id) AND refresh_token_hash = sqlc.arg(old_hash)::text;
 
--- name: UpdatePassword :exec
--- UpdatePassword also clears refresh_token_hash: a new password logs out everywhere.
+-- name: UpdatePassword :one
+-- UpdatePassword also clears refresh_token_hash: a new password logs out
+-- everywhere. It returns the user, or pgx.ErrNoRows if there is none.
 UPDATE users SET password_hash = sqlc.arg(password_hash)::text, refresh_token_hash = NULL
-WHERE id = sqlc.arg(id);
+WHERE id = sqlc.arg(id)
+RETURNING *;
 
 -- name: UpdateUserName :one
 UPDATE users SET name = sqlc.arg(name)

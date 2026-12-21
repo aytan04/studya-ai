@@ -214,9 +214,10 @@ func (q *Queries) SetRefreshTokenHash(ctx context.Context, arg SetRefreshTokenHa
 	return err
 }
 
-const updatePassword = `-- name: UpdatePassword :exec
+const updatePassword = `-- name: UpdatePassword :one
 UPDATE users SET password_hash = $1::text, refresh_token_hash = NULL
 WHERE id = $2
+RETURNING id, email, password_hash, name, google_id, refresh_token_hash, created_at, updated_at
 `
 
 type UpdatePasswordParams struct {
@@ -224,10 +225,22 @@ type UpdatePasswordParams struct {
 	ID           int64  `json:"id"`
 }
 
-// UpdatePassword also clears refresh_token_hash: a new password logs out everywhere.
-func (q *Queries) UpdatePassword(ctx context.Context, arg UpdatePasswordParams) error {
-	_, err := q.db.Exec(ctx, updatePassword, arg.PasswordHash, arg.ID)
-	return err
+// UpdatePassword also clears refresh_token_hash: a new password logs out
+// everywhere. It returns the user, or pgx.ErrNoRows if there is none.
+func (q *Queries) UpdatePassword(ctx context.Context, arg UpdatePasswordParams) (User, error) {
+	row := q.db.QueryRow(ctx, updatePassword, arg.PasswordHash, arg.ID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.PasswordHash,
+		&i.Name,
+		&i.GoogleID,
+		&i.RefreshTokenHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const updateUserName = `-- name: UpdateUserName :one

@@ -90,6 +90,59 @@ func (f *fakeStore) RotateRefreshTokenHash(_ context.Context, arg db.RotateRefre
 	return 1, nil
 }
 
+// UpdatePassword clears the refresh token hash too, like the SQL, and answers
+// pgx.ErrNoRows for a missing user.
+func (f *fakeStore) UpdatePassword(_ context.Context, arg db.UpdatePasswordParams) (db.User, error) {
+	u, ok := f.rows[arg.ID]
+	if !ok {
+		return db.User{}, pgx.ErrNoRows
+	}
+	u.PasswordHash = &arg.PasswordHash
+	u.RefreshTokenHash = nil
+	return *u, nil
+}
+
+func (f *fakeStore) GetUserByGoogleID(_ context.Context, googleID string) (db.User, error) {
+	for _, u := range f.rows {
+		if u.GoogleID != nil && *u.GoogleID == googleID {
+			return *u, nil
+		}
+	}
+	return db.User{}, pgx.ErrNoRows
+}
+
+// CreateGoogleUser refuses a taken email or Google id, as the unique indexes
+// users_email_lower_idx and users_google_id_key do.
+func (f *fakeStore) CreateGoogleUser(ctx context.Context, arg db.CreateGoogleUserParams) (db.User, error) {
+	if _, err := f.GetUserByEmail(ctx, arg.Email); err == nil {
+		return db.User{}, &pgconn.PgError{Code: "23505", ConstraintName: "users_email_lower_idx"}
+	}
+	if _, err := f.GetUserByGoogleID(ctx, arg.GoogleID); err == nil {
+		return db.User{}, &pgconn.PgError{Code: "23505", ConstraintName: "users_google_id_key"}
+	}
+	f.lastID++
+	now := time.Now()
+	googleID := arg.GoogleID
+	u := &db.User{ID: f.lastID, Email: arg.Email, Name: arg.Name, GoogleID: &googleID, CreatedAt: now, UpdatedAt: now}
+	f.rows[u.ID] = u
+	return *u, nil
+}
+
+// LinkGoogleAccount refuses a Google id another account has, as
+// users_google_id_key does, and answers pgx.ErrNoRows for a missing user.
+func (f *fakeStore) LinkGoogleAccount(ctx context.Context, arg db.LinkGoogleAccountParams) (db.User, error) {
+	if other, err := f.GetUserByGoogleID(ctx, arg.GoogleID); err == nil && other.ID != arg.ID {
+		return db.User{}, &pgconn.PgError{Code: "23505", ConstraintName: "users_google_id_key"}
+	}
+	u, ok := f.rows[arg.ID]
+	if !ok {
+		return db.User{}, pgx.ErrNoRows
+	}
+	googleID := arg.GoogleID
+	u.GoogleID = &googleID
+	return *u, nil
+}
+
 var testLogger = slog.New(slog.DiscardHandler)
 
 func newTestTokens() *TokenManager {
@@ -106,7 +159,7 @@ func newTestService(t *testing.T) (*Service, *fakeStore) {
 	t.Helper()
 	users := newFakeStore()
 	blocklist, _ := newTestBlocklist(t)
-	return NewService(users, newTestTokens(), blocklist, testLogger), users
+	return NewService(users, newTestTokens(), blocklist, PasswordReset{}, nil, testLogger), users
 }
 
 func mustRegister(t *testing.T, svc *Service, email, password string) AuthResponse {
@@ -246,7 +299,7 @@ func (emailCheckRace) EmailExists(context.Context, string) (bool, error) { retur
 // second, and response.FromError still answers 409.
 func TestRegisterRaceIsStillAConflict(t *testing.T) {
 	blocklist, _ := newTestBlocklist(t)
-	svc := NewService(emailCheckRace{newFakeStore()}, newTestTokens(), blocklist, testLogger)
+	svc := NewService(emailCheckRace{newFakeStore()}, newTestTokens(), blocklist, PasswordReset{}, nil, testLogger)
 	mustRegister(t, svc, "ann@example.com", "password123")
 
 	_, err := svc.Register(context.Background(), RegisterRequest{Email: "ann@example.com", Password: "password456", Name: "Ann"})
@@ -387,7 +440,7 @@ func TestRefreshRejectsInvalidTokens(t *testing.T) {
 func TestRefreshWhileRedisIsDown(t *testing.T) {
 	users := newFakeStore()
 	blocklist, mr := newTestBlocklist(t)
-	svc := NewService(users, newTestTokens(), blocklist, testLogger)
+	svc := NewService(users, newTestTokens(), blocklist, PasswordReset{}, nil, testLogger)
 	s := mustRegister(t, svc, "ann@example.com", "password123")
 
 	mr.Close()
@@ -404,7 +457,7 @@ func TestRefreshDetectsReuse(t *testing.T) {
 	var logs bytes.Buffer
 	users := newFakeStore()
 	blocklist, _ := newTestBlocklist(t)
-	svc := NewService(users, newTestTokens(), blocklist, slog.New(slog.NewTextHandler(&logs, nil)))
+	svc := NewService(users, newTestTokens(), blocklist, PasswordReset{}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	ctx := response.WithRequestID(context.Background(), "req-42")
 	stale := mustRegister(t, svc, "ann@example.com", "password123")
 	current, err := login(svc, "ann@example.com", "password123")
@@ -443,7 +496,7 @@ func (revokeFails) Revoke(context.Context, string, time.Time) error {
 func TestRefreshKeepsTheNewPairWhenRevokeFails(t *testing.T) {
 	users := newFakeStore()
 	blocklist, _ := newTestBlocklist(t)
-	svc := NewService(users, newTestTokens(), revokeFails{blocklist}, testLogger)
+	svc := NewService(users, newTestTokens(), revokeFails{blocklist}, PasswordReset{}, nil, testLogger)
 	s := mustRegister(t, svc, "ann@example.com", "password123")
 
 	resp, err := svc.Refresh(context.Background(), s.Tokens.RefreshToken)
@@ -489,7 +542,7 @@ func (r *racingUsers) RotateRefreshTokenHash(ctx context.Context, arg db.RotateR
 func TestRefreshLosesARaceWithAnotherRefresh(t *testing.T) {
 	users := &racingUsers{UserStore: newFakeStore(), beforeRotate: func() {}}
 	blocklist, _ := newTestBlocklist(t)
-	svc := NewService(users, newTestTokens(), blocklist, testLogger)
+	svc := NewService(users, newTestTokens(), blocklist, PasswordReset{}, nil, testLogger)
 	s := mustRegister(t, svc, "ann@example.com", "password123")
 
 	users.beforeRotate = func() {
@@ -552,7 +605,7 @@ func TestLogoutIgnoresABadRefreshToken(t *testing.T) {
 func TestLogoutWhileRedisIsDown(t *testing.T) {
 	users := newFakeStore()
 	blocklist, mr := newTestBlocklist(t)
-	svc := NewService(users, newTestTokens(), blocklist, testLogger)
+	svc := NewService(users, newTestTokens(), blocklist, PasswordReset{}, nil, testLogger)
 	s := mustRegister(t, svc, "ann@example.com", "password123")
 	p := mustPrincipal(t, svc, s)
 
