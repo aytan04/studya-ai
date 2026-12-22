@@ -4,9 +4,24 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aytan04/studya/internal/db"
+)
+
+// Conn runs queries and starts transactions. The app passes its
+// *pgxpool.Pool. A test can pass a pgx.Tx that it rolls back when it ends:
+// Begin on a pgx.Tx starts a savepoint inside it, so even code that uses
+// WithTx then leaves no data behind.
+type Conn interface {
+	db.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+var (
+	_ Conn = (*pgxpool.Pool)(nil)
+	_ Conn = pgx.Tx(nil)
 )
 
 // WithTx runs fn in one transaction: it commits when fn returns nil and rolls
@@ -18,13 +33,16 @@ import (
 //		if err != nil {
 //			return err // rolls back
 //		}
-//		_, err = q.AddWorkspaceMember(ctx, db.AddWorkspaceMemberParams{WorkspaceID: ws.ID, UserID: userID, Role: "owner"})
+//		_, err = q.AddMember(ctx, db.AddMemberParams{WorkspaceID: ws.ID, UserID: userID, Role: "owner"})
 //		return err // nil commits
 //	})
 //
 // fn's error is returned unchanged, so an *response.AppError still reaches the client.
-func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(q *db.Queries) error) error {
-	tx, err := pool.Begin(ctx)
+//
+// On a pgx.Tx the transaction is a savepoint: a failing fn undoes only its own
+// work, and the outer transaction goes on.
+func WithTx(ctx context.Context, conn Conn, fn func(q *db.Queries) error) error {
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}

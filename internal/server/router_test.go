@@ -213,9 +213,10 @@ func limitedRouter(t *testing.T, l ratelimit.Limiter) (*gin.Engine, string) {
 }
 
 // Every request counts against the global limit first, then its route's own.
-// The fake refuses the route's limit, so no handler runs (and Queries needs no
-// connection): the 429 shows which limit the route has, and carries CORS
-// headers. A signed-in route counts by the user, which RequireAuth finds first.
+// The fake refuses the route's limit, so no handler runs (and neither Queries
+// nor DB needs a connection): the 429 shows which limit the route has, and
+// carries CORS headers. A signed-in route counts by the user, which
+// RequireAuth finds first.
 func TestRoutesAreRateLimited(t *testing.T) {
 	const ip = "192.0.2.1"
 	tests := []struct {
@@ -234,6 +235,11 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodGet, "/api/v1/auth/me", true, ratelimit.User, "42"},
 		{http.MethodGet, "/api/v1/settings/profile", true, ratelimit.User, "42"},
 		{http.MethodPatch, "/api/v1/settings/profile", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/workspaces", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/workspaces", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/workspaces/1/overview", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

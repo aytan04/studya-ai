@@ -17,13 +17,14 @@ import (
 	"github.com/aytan04/studya/internal/ratelimit"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/settings"
+	"github.com/aytan04/studya/internal/workspace"
 )
 
 // Deps is everything the HTTP layer needs. main builds it once at startup.
 type Deps struct {
 	Config       *config.Config
 	Logger       *slog.Logger
-	DB           *pgxpool.Pool // for transactions: database.WithTx
+	DB           *pgxpool.Pool // for transactions (database.WithTx), and the repositories that run them
 	Queries      *db.Queries   // everything else
 	Tokens       *auth.TokenManager
 	Blocklist    auth.Blocklist      // revoked tokens; an interface, so tests can pass a fake or miniredis
@@ -106,6 +107,7 @@ func NewRouter(d Deps) *gin.Engine {
 			ResetPassword:  limit(ratelimit.ResetPassword),
 		})
 		settings.RegisterRoutes(api, settings.NewHandler(settings.NewService(settings.NewRepository(d.Queries))), protected)
+		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB))), protected)
 	}
 
 	return r
