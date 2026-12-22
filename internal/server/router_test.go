@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -124,6 +125,42 @@ func TestValidationErrorsUseJSONFieldNames(t *testing.T) {
 	}
 	if strings.Join(fields, ",") != "email,password,name" {
 		t.Errorf("got fields %v, want [email password name]", fields)
+	}
+}
+
+// Every route needs a signed-in user but the public ones listed here, which
+// rate limits guard by IP instead: a route added later without RequireAuth
+// fails this test. The requests carry no token, so RequireAuth refuses them
+// before anything reaches the database.
+func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
+	public := map[string]bool{
+		"GET /health":                       true,
+		"POST /api/v1/auth/register":        true,
+		"POST /api/v1/auth/login":           true,
+		"POST /api/v1/auth/google":          true,
+		"POST /api/v1/auth/refresh":         true,
+		"POST /api/v1/auth/forgot-password": true,
+		"POST /api/v1/auth/reset-password":  true,
+	}
+	r := newTestRouter()
+	param := regexp.MustCompile(`:[^/]+`) // a path parameter such as :id
+	seen := map[string]bool{}
+	for _, route := range r.Routes() {
+		name := route.Method + " " + route.Path
+		seen[name] = true
+		if public[name] {
+			continue
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(route.Method, param.ReplaceAllString(route.Path, "1"), strings.NewReader(`{}`)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without a token: got status %d, want 401", name, rec.Code)
+		}
+	}
+	for name := range public {
+		if !seen[name] {
+			t.Errorf("%s is listed as public, but there is no such route", name)
+		}
 	}
 }
 
