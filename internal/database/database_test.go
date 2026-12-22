@@ -132,6 +132,60 @@ func TestWithTxRollsBackOnErrorAndCommitsOnSuccess(t *testing.T) {
 	}
 }
 
+// On a pgx.Tx, WithTx works in a savepoint: a failing fn undoes its own work
+// and nothing from before it, and even after a database error the outer
+// transaction goes on. That is how tests run code that uses WithTx inside a
+// transaction they roll back.
+func TestWithTxInATransactionUsesASavepoint(t *testing.T) {
+	ctx := context.Background()
+	tx, err := testPool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	q := db.New(tx)
+	exists := func(email string) bool {
+		t.Helper()
+		found, err := q.EmailExists(ctx, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	before, dropped, kept := "before-"+rand.Text()+"@example.com", "dropped-"+rand.Text()+"@example.com", "kept-"+rand.Text()+"@example.com"
+	if _, err := q.CreateUser(ctx, db.CreateUserParams{Email: before}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = database.WithTx(ctx, tx, func(q *db.Queries) error {
+		if _, err := q.CreateUser(ctx, db.CreateUserParams{Email: dropped}); err != nil {
+			return err
+		}
+		_, err := q.CreateUser(ctx, db.CreateUserParams{Email: before}) // taken: aborts the transaction
+		return err
+	})
+	if status := response.FromError(err).Status; status != http.StatusConflict {
+		t.Fatalf("WithTx returned %v, want fn's unique violation", err)
+	}
+	if exists(dropped) {
+		t.Error("the failed fn's insert was kept")
+	}
+	if !exists(before) {
+		t.Error("the insert from before WithTx was undone too")
+	}
+
+	err = database.WithTx(ctx, tx, func(q *db.Queries) error {
+		_, err := q.CreateUser(ctx, db.CreateUserParams{Email: kept})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if !exists(kept) {
+		t.Error("a successful fn's insert is not in the outer transaction")
+	}
+}
+
 // Of many rotations from the same hash at the same moment, exactly one changes
 // the row, so two refreshes with one token cannot both succeed. The racers need
 // their own connections and a committed row, so the test deletes the row after.

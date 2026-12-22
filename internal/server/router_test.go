@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,6 +128,42 @@ func TestValidationErrorsUseJSONFieldNames(t *testing.T) {
 	}
 }
 
+// Every route needs a signed-in user but the public ones listed here, which
+// rate limits guard by IP instead: a route added later without RequireAuth
+// fails this test. The requests carry no token, so RequireAuth refuses them
+// before anything reaches the database.
+func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
+	public := map[string]bool{
+		"GET /health":                       true,
+		"POST /api/v1/auth/register":        true,
+		"POST /api/v1/auth/login":           true,
+		"POST /api/v1/auth/google":          true,
+		"POST /api/v1/auth/refresh":         true,
+		"POST /api/v1/auth/forgot-password": true,
+		"POST /api/v1/auth/reset-password":  true,
+	}
+	r := newTestRouter()
+	param := regexp.MustCompile(`:[^/]+`) // a path parameter such as :id
+	seen := map[string]bool{}
+	for _, route := range r.Routes() {
+		name := route.Method + " " + route.Path
+		seen[name] = true
+		if public[name] {
+			continue
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(route.Method, param.ReplaceAllString(route.Path, "1"), strings.NewReader(`{}`)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without a token: got status %d, want 401", name, rec.Code)
+		}
+	}
+	for name := range public {
+		if !seen[name] {
+			t.Errorf("%s is listed as public, but there is no such route", name)
+		}
+	}
+}
+
 func TestMeRequiresAccessToken(t *testing.T) {
 	rec := httptest.NewRecorder()
 	newTestRouter().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil))
@@ -213,9 +250,10 @@ func limitedRouter(t *testing.T, l ratelimit.Limiter) (*gin.Engine, string) {
 }
 
 // Every request counts against the global limit first, then its route's own.
-// The fake refuses the route's limit, so no handler runs (and Queries needs no
-// connection): the 429 shows which limit the route has, and carries CORS
-// headers. A signed-in route counts by the user, which RequireAuth finds first.
+// The fake refuses the route's limit, so no handler runs (and neither Queries
+// nor DB needs a connection): the 429 shows which limit the route has, and
+// carries CORS headers. A signed-in route counts by the user, which
+// RequireAuth finds first.
 func TestRoutesAreRateLimited(t *testing.T) {
 	const ip = "192.0.2.1"
 	tests := []struct {
@@ -234,6 +272,11 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodGet, "/api/v1/auth/me", true, ratelimit.User, "42"},
 		{http.MethodGet, "/api/v1/settings/profile", true, ratelimit.User, "42"},
 		{http.MethodPatch, "/api/v1/settings/profile", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/workspaces", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/workspaces", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/workspaces/1/overview", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

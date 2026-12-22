@@ -1,0 +1,112 @@
+# Studya API
+
+Studya is a study app. Users keep their study material in shared workspaces,
+and the app will use AI to make questions, quizzes and flashcards from it.
+This repository is the backend: a REST API in Go. The Nextudy frontend calls
+it, so its answers keep the shapes that frontend expects.
+
+What works now:
+
+- Accounts: sign up and sign in with email and password or with Google,
+  refresh the session, log out, and reset a forgotten password by email.
+- Profile settings.
+- Workspaces with three roles: owner, editor and member.
+
+The database already has the tables that later days will use: workbenches,
+uploaded resources, questions, quizzes, flashcards and chats.
+
+Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
+and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
+[goose](https://github.com/pressly/goose) for the migrations.
+
+## Run it locally
+
+You need Go 1.27 or newer and Docker. The commands are for Git Bash, Linux or
+macOS. `make` needs GNU make; each step also shows the command without it.
+
+1. Make your settings file, then put two random strings in
+   `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` (the comments in it say how).
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Start Postgres and Redis.
+
+   ```bash
+   make up
+   # without make:
+   docker compose up -d
+   ```
+
+3. Create the tables.
+
+   ```bash
+   make migrate-up
+   # without make: load .env into the shell, then run goose
+   set -a; . ./.env; set +a
+   go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$DATABASE_URL" up
+   ```
+
+4. Generate the database code, only after you change `queries/` or
+   `migrations/`. sqlc writes `internal/db`: never edit it by hand.
+
+   ```bash
+   make sqlc
+   # without make:
+   docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.29.0 generate
+   ```
+
+   In Git Bash on Windows, write `MSYS_NO_PATHCONV=1` before `docker`, and
+   `$(pwd -W)` instead of `$PWD`.
+
+5. Start the API. It listens on `http://localhost:3000` (`PORT` in `.env`),
+   and `GET /health` checks the database and Redis.
+
+   ```bash
+   make run
+   # without make:
+   go run ./cmd/api
+   ```
+
+6. Run the tests. `make test-db` also runs the tests on the real database
+   (after steps 2 and 3). They roll back or delete the rows they make, so
+   they leave your data alone.
+
+   ```bash
+   make test
+   make test-db
+   # without make:
+   go test ./...
+   set -a; . ./.env; set +a
+   TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 ./...
+   ```
+
+## Routes
+
+All paths but `/health` start with `/api/v1`. A protected route needs the
+header `Authorization: Bearer <access token>`; sign up, sign in and refresh
+give you the token. Every route but `GET /health` also counts against a global
+limit of 100 requests per minute per IP.
+
+| Method | Path | Access | Rate limit |
+| --- | --- | --- | --- |
+| GET | `/health` | public | none |
+| POST | `/api/v1/auth/register` | public | 10 per hour per IP |
+| POST | `/api/v1/auth/login` | public | 5 per minute per IP |
+| POST | `/api/v1/auth/google` | public | 10 per minute per IP |
+| POST | `/api/v1/auth/refresh` | public (needs the refresh token) | 30 per minute per IP |
+| POST | `/api/v1/auth/forgot-password` | public | 3 per 15 minutes per IP |
+| POST | `/api/v1/auth/reset-password` | public (needs the emailed token) | 10 per 15 minutes per IP |
+| POST | `/api/v1/auth/logout` | protected | 300 per minute per user |
+| GET | `/api/v1/auth/me` | protected | 300 per minute per user |
+| GET | `/api/v1/settings/profile` | protected | 300 per minute per user |
+| PATCH | `/api/v1/settings/profile` | protected | 300 per minute per user |
+| POST | `/api/v1/workspaces` | protected | 300 per minute per user |
+| GET | `/api/v1/workspaces` | protected | 300 per minute per user |
+| GET | `/api/v1/workspaces/:id/overview` | protected | 300 per minute per user |
+| PATCH | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
+| DELETE | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
+
+Every answer has the same shape: `{"success": true, "data": ...}`, or for an
+error `{"success": false, "statusCode": 404, "message": "...", ...}`.
