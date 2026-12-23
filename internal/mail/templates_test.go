@@ -130,3 +130,102 @@ func TestInMinutes(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberAddedEmail(t *testing.T) {
+	const link = "https://studya.app/workspaces/42"
+	m, err := MemberAddedEmail("bob@example.com", "Bob", "Biology", link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if m.ToEmail != "bob@example.com" || m.ToName != "Bob" || m.Subject != "You were added to Biology" {
+		t.Errorf("got %q to %q <%s>", m.Subject, m.ToName, m.ToEmail)
+	}
+	wantIn(t, "HTML", m.HTML, "Hi Bob,")
+	wantIn(t, "text", m.Text, "Hi Bob,")
+	wantIn(t, "HTML", m.HTML, "You were added to the workspace <strong>Biology</strong> on Studya.")
+	wantIn(t, "text", m.Text, "You were added to the workspace Biology on Studya.")
+	wantIn(t, "HTML", m.HTML, `href="`+link+`"`)
+	wantIn(t, "text", m.Text, "\n"+link+"\n")
+}
+
+// The invite goes to someone without an account, so it greets no name, and
+// says how to accept: sign up with this address first.
+func TestInviteEmail(t *testing.T) {
+	const link = "https://studya.app/invites/accept?token=abc123&lang=en"
+	m, err := InviteEmail("ana@example.com", "Biology", link, 7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if m.ToEmail != "ana@example.com" || m.ToName != "" || m.Subject != "You're invited to Biology on Studya" {
+		t.Errorf("got %q to %q <%s>", m.Subject, m.ToName, m.ToEmail)
+	}
+	for _, part := range []string{
+		"Hi,",
+		"Create an account with this email address, then open the link",
+		"This link expires in 7 days.",
+	} {
+		wantIn(t, "HTML", m.HTML, part)
+		wantIn(t, "text", m.Text, part)
+	}
+	wantIn(t, "HTML", m.HTML, "You're invited to the workspace <strong>Biology</strong> on Studya.")
+	wantIn(t, "text", m.Text, "You're invited to the workspace Biology on Studya.")
+	wantIn(t, "HTML", m.HTML, `href="https://studya.app/invites/accept?token=abc123&amp;lang=en"`)
+	wantIn(t, "text", m.Text, "\n"+link+"\n")
+	if strings.Contains(m.Text, "<") {
+		t.Errorf("text version holds markup:\n%s", m.Text)
+	}
+}
+
+// Any owner chooses their workspace's name, so the HTML version escapes it:
+// it shows as typed, and adds no markup. The subject and the text version
+// have it as typed, on one line.
+func TestWorkspaceNameIsEscapedInHTML(t *testing.T) {
+	const name = "<script>alert(\"hi\")</script>\nBio"
+	added, err := MemberAddedEmail("bob@example.com", "Bob", name, "https://studya.app/workspaces/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite, err := InviteEmail("ana@example.com", name, "https://studya.app/invites/accept?token=abc", 7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const escaped = "&lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt; Bio"
+	for email, c := range map[string]struct {
+		m     Message
+		title string // the subject, escaped as a value is
+	}{
+		"added":  {added, "<title>You were added to " + escaped + "</title>"},
+		"invite": {invite, "<title>You&#39;re invited to " + escaped + " on Studya</title>"},
+	} {
+		m := c.m
+		wantIn(t, email+" HTML", m.HTML, "<strong>"+escaped+"</strong>")
+		wantIn(t, email+" HTML", m.HTML, c.title)
+		if strings.Contains(m.HTML, "<script") {
+			t.Errorf("%s email: the name is a script in the HTML version:\n%s", email, m.HTML)
+		}
+		wantIn(t, email+" text", m.Text, ` <script>alert("hi")</script> Bio `)
+		wantIn(t, email+" subject", m.Subject, `<script>alert("hi")</script> Bio`)
+		if strings.Contains(m.Subject, "\n") {
+			t.Errorf("%s email: the subject %q is not one line", email, m.Subject)
+		}
+	}
+}
+
+func TestInDays(t *testing.T) {
+	tests := []struct {
+		d    time.Duration
+		want string
+	}{
+		{7 * 24 * time.Hour, "7 days"},
+		{24 * time.Hour, "1 day"},
+		{36 * time.Hour, "1 day"}, // rounded down: no more than the link has
+		{time.Hour, "1 day"},      // but never "0 days"
+	}
+	for _, tt := range tests {
+		if got := inDays(tt.d); got != tt.want {
+			t.Errorf("inDays(%v) = %q, want %q", tt.d, got, tt.want)
+		}
+	}
+}

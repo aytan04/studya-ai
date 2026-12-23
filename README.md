@@ -10,7 +10,10 @@ What works now:
 - Accounts: sign up and sign in with email and password or with Google,
   refresh the session, log out, and reset a forgotten password by email.
 - Profile settings.
-- Workspaces with three roles: owner, editor and member.
+- Workspaces with three roles: owner, editor and member. The owner can
+  change a member's role or remove them, and members can leave.
+- Invites by email. An email that has an account joins at once; one that
+  has none gets a link, which works for 7 days and only for that email.
 
 The database already has the tables that later days will use: workbenches,
 uploaded resources, questions, quizzes, flashcards and chats.
@@ -107,6 +110,12 @@ limit of 100 requests per minute per IP.
 | GET | `/api/v1/workspaces/:id/overview` | protected | 300 per minute per user |
 | PATCH | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
 | DELETE | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
+| GET | `/api/v1/workspaces/:id/members` | protected | 300 per minute per user |
+| PATCH | `/api/v1/workspaces/:id/members/:memberId` | protected | 300 per minute per user |
+| DELETE | `/api/v1/workspaces/:id/members/:memberId` | protected | 300 per minute per user |
+| DELETE | `/api/v1/workspaces/:id/members/me` | protected | 300 per minute per user |
+| POST | `/api/v1/workspaces/:id/invites` | protected | 300 per minute, and 20 per hour, per user |
+| POST | `/api/v1/invites/accept` | protected | 300 per minute per user |
 
 Every answer has the same shape: `{"success": true, "data": ...}`, or for an
 error `{"success": false, "statusCode": 404, "message": "...", ...}`.

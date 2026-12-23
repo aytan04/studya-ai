@@ -153,13 +153,17 @@ type Workspace struct {
 }
 
 type WorkspaceInvite struct {
-	ID          int64     `json:"id"`
-	WorkspaceID int64     `json:"workspaceId"`
-	Email       string    `json:"email"`
-	Role        string    `json:"role"`
-	InvitedByID int64     `json:"invitedById"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID           int64      `json:"id"`
+	WorkspaceID  int64      `json:"workspaceId"`
+	Email        string     `json:"email"`
+	Role         string     `json:"role"`
+	InvitedByID  int64      `json:"invitedById"`
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	TokenHash    *string    `json:"-"`
+	ExpiresAt    *time.Time `json:"expiresAt"`
+	AcceptedByID *int64     `json:"acceptedById"`
+	AcceptedAt   *time.Time `json:"acceptedAt"`
 }
 
 type WorkspaceMember struct {

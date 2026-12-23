@@ -26,6 +26,9 @@ var (
 	ForgotPassword = Rule{"forgot-password", per15Minutes(3), ByIP}  // POST /auth/forgot-password
 	ResetPassword  = Rule{"reset-password", per15Minutes(10), ByIP}  // POST /auth/reset-password
 	User           = Rule{"user", redis_rate.PerMinute(300), ByUser} // every route behind RequireAuth
+	// POST /workspaces/:id/invites, after User. Its answer tells whether an
+	// email has an account, so a low limit stops anyone checking many emails.
+	Invite = Rule{"invite", redis_rate.PerHour(20), ByUser}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come
