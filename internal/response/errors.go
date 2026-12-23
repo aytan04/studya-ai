@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin/binding"
@@ -87,6 +88,13 @@ func FromError(err error) *AppError {
 	if errors.Is(err, io.EOF) {
 		return BadRequest("Request body is empty")
 	}
+	// Binding a query or a form hands up strconv's error as it is for a value
+	// that is not a number, like ?workspaceId=abc. It is the client's mistake,
+	// not a 500.
+	var numErr *strconv.NumError
+	if errors.As(err, &numErr) {
+		return BadRequest("Invalid number in the request")
+	}
 
 	// Database problems (the Prisma filter in Nextudy).
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -134,9 +142,14 @@ func UseJSONFieldNames() {
 	}
 }
 
-// jsonFieldName names a struct field by its json tag.
+// jsonFieldName names a struct field the way the request does: by its json
+// tag or, in a struct for a query or a form, which has none, by its form tag.
 func jsonFieldName(f reflect.StructField) string {
-	name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+	tag := f.Tag.Get("json")
+	if tag == "" {
+		tag = f.Tag.Get("form")
+	}
+	name, _, _ := strings.Cut(tag, ",")
 	if name == "-" {
 		return ""
 	}

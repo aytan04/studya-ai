@@ -14,9 +14,12 @@ What works now:
   change a member's role or remove them, and members can leave.
 - Invites by email. An email that has an account joins at once; one that
   has none gets a link, which works for 7 days and only for that email.
+- Workbenches in a workspace, each with up to 50 linked resources. The owner
+  and editors create, rename and delete them and choose their resources;
+  every member sees them.
 
-The database already has the tables that later days will use: workbenches,
-uploaded resources, questions, quizzes, flashcards and chats.
+The database already has the tables that later days will use: uploaded
+resources, questions, quizzes, flashcards and chats.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -116,6 +119,12 @@ limit of 100 requests per minute per IP.
 | DELETE | `/api/v1/workspaces/:id/members/me` | protected | 300 per minute per user |
 | POST | `/api/v1/workspaces/:id/invites` | protected | 300 per minute, and 20 per hour, per user |
 | POST | `/api/v1/invites/accept` | protected | 300 per minute per user |
+| POST | `/api/v1/workbenches` | protected | 300 per minute per user |
+| GET | `/api/v1/workbenches?workspaceId=` | protected | 300 per minute per user |
+| PATCH | `/api/v1/workbenches/:id` | protected | 300 per minute per user |
+| DELETE | `/api/v1/workbenches/:id` | protected | 300 per minute per user |
+| GET | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
+| PUT | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
 
 Every answer has the same shape: `{"success": true, "data": ...}`, or for an
 error `{"success": false, "statusCode": 404, "message": "...", ...}`.
