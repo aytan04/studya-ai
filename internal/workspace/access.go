@@ -59,10 +59,12 @@ type MembershipReader interface {
 
 // Access decides what a user may do in a workspace.
 //
-// EVERY service method that touches workspace data must call Require first,
-// or, for a list query, filter by membership in SQL (as ListWorkspacesForUser
-// does). Rows reached by their own id (a workbench, a question, …) will get a
-// helper that finds the row's workspace_id first and then calls Require.
+// EVERY service method that touches workspace data must check access first.
+// A route that names the workspace (a workspace id in the path, the body or
+// the query) calls Require, or, for a list query, filters by membership in
+// SQL (as ListWorkspacesForUser does). A route that names a row of a
+// workspace by the row's own id (PATCH /workbenches/:id) uses the child-row
+// pattern instead: see CheckRole.
 //
 // Defence in depth: the queries that change or delete data check the rule
 // again in SQL (DELETE … WHERE id = $1 AND owner_id = $2), so a bug in Go
@@ -86,10 +88,35 @@ func (a *Access) Require(ctx context.Context, userID, workspaceID int64, p Permi
 	if err != nil {
 		return "", notFound(fmt.Errorf("get role of user %d in workspace %d: %w", userID, workspaceID, err))
 	}
-	if !role.Can(p) {
-		return "", response.Forbidden("You don't have permission to do this")
+	if err := CheckRole(role, p); err != nil {
+		return "", err
 	}
 	return role, nil
+}
+
+// CheckRole returns 403 "You don't have permission to do this" when role may
+// not do p, and nil when it may.
+//
+// It is the second step of the child-row pattern, for a route that names a
+// row of a workspace by the row's own id: a workbench today, and later a
+// resource, a question, a quiz, a flashcard set or a chat. Such a route does
+// not know the workspace, so it cannot call Require. Instead:
+//
+//  1. One query finds the row together with the caller's role: it joins
+//     workspace_members on the row's workspace_id and the caller's user_id
+//     (GetWorkbenchForUser in queries/workbenches.sql is the model). No row
+//     means the row does not exist, or the caller is not in its workspace.
+//     Both get the same 404, named after the row ("Workbench not found"),
+//     never "Workspace not found": so an outsider cannot learn that the id
+//     exists, nor that it belongs to some workspace.
+//  2. CheckRole(role, p) with the role that query found.
+//
+// The queries that then change the row check the role again in SQL.
+func CheckRole(role Role, p Permission) error {
+	if !role.Can(p) {
+		return response.Forbidden("You don't have permission to do this")
+	}
+	return nil
 }
 
 // notFound turns ErrNotFound and ErrNotMember into the 404 the client gets,

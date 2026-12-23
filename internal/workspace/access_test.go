@@ -145,6 +145,25 @@ func TestRequire(t *testing.T) {
 	}
 }
 
+// CheckRole lets through exactly what Role.Can allows, and answers everything
+// else with Require's 403, for a role it does not know too.
+func TestCheckRole(t *testing.T) {
+	for _, role := range []Role{RoleOwner, RoleEditor, RoleMember, "viewer", ""} {
+		for _, p := range []Permission{PermView, PermEdit, PermManage, 0} {
+			err := CheckRole(role, p)
+			if role.Can(p) {
+				if err != nil {
+					t.Errorf("CheckRole(%q, %d) = %v, want nil", role, p, err)
+				}
+				continue
+			}
+			if got := response.FromError(err); err == nil || got.Status != http.StatusForbidden || got.Message != "You don't have permission to do this" {
+				t.Errorf("CheckRole(%q, %d) = %v, want 403", role, p, err)
+			}
+		}
+	}
+}
+
 // Either sentinel error, even wrapped, is the 404. A database error is not a
 // missing membership: it stays an error of its own, which the client gets as
 // a 500, not as a 404.
