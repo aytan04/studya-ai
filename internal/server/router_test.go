@@ -253,7 +253,8 @@ func limitedRouter(t *testing.T, l ratelimit.Limiter) (*gin.Engine, string) {
 // The fake refuses the route's limit, so no handler runs (and neither Queries
 // nor DB needs a connection): the 429 shows which limit the route has, and
 // carries CORS headers. A signed-in route counts by the user, which
-// RequireAuth finds first.
+// RequireAuth finds first, against the user limit; one with a limit of its own
+// counts against that one next.
 func TestRoutesAreRateLimited(t *testing.T) {
 	const ip = "192.0.2.1"
 	tests := []struct {
@@ -277,6 +278,12 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodGet, "/api/v1/workspaces/1/overview", true, ratelimit.User, "42"},
 		{http.MethodPatch, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
 		{http.MethodDelete, "/api/v1/workspaces/1", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/workspaces/1/members", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/workspaces/1/members/2", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/workspaces/1/members/2", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/workspaces/1/members/me", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/workspaces/1/invites", true, ratelimit.Invite, "42"},
+		{http.MethodPost, "/api/v1/invites/accept", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
@@ -290,7 +297,12 @@ func TestRoutesAreRateLimited(t *testing.T) {
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
 
-			if want := []string{"rl:global:" + ip, "rl:" + tt.rule.Name + ":" + tt.key}; !slices.Equal(l.keys, want) {
+			want := []string{"rl:global:" + ip}
+			if tt.signedIn && tt.rule.Name != ratelimit.User.Name {
+				want = append(want, "rl:"+ratelimit.User.Name+":"+tt.key)
+			}
+			want = append(want, "rl:"+tt.rule.Name+":"+tt.key)
+			if !slices.Equal(l.keys, want) {
 				t.Errorf("counted %q, want %q", l.keys, want)
 			}
 			if rec.Code != http.StatusTooManyRequests {

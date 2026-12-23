@@ -12,6 +12,7 @@ import (
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
+	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/ratelimit"
@@ -108,6 +109,9 @@ func NewRouter(d Deps) *gin.Engine {
 		})
 		settings.RegisterRoutes(api, settings.NewHandler(settings.NewService(settings.NewRepository(d.Queries))), protected)
 		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB))), protected)
+		workspace.RegisterMemberRoutes(api, workspace.NewMemberHandler(workspace.NewMemberService(workspace.NewMemberRepository(d.DB))), protected)
+		inviteService := invite.NewService(invite.NewRepository(d.DB), d.Mailer, d.Config.FrontendURL, d.Logger)
+		invite.RegisterRoutes(api, invite.NewHandler(inviteService), protected, limit(ratelimit.Invite))
 	}
 
 	return r
