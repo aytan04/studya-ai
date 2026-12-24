@@ -17,9 +17,18 @@ What works now:
 - Workbenches in a workspace, each with up to 50 linked resources. The owner
   and editors create, rename and delete them and choose their resources;
   every member sees them.
+- File uploads (the resources): PDF, PNG, JPG, WEBP, TXT and MD files, up to
+  `MAX_UPLOAD_MB` each (20 MB by default) and 200 per workspace. A file's
+  type is decided by its first bytes, which must match its extension. The
+  owner and editors upload and delete files; every member sees the list.
+  Deleting a file, or its whole workspace, deletes it from the disk too.
+- Resource groups: named sets of a workspace's files, like "Week 1". A file
+  can be in many groups. The owner and editors make, rename and delete
+  groups and choose their files; every member sees them. Deleting a group
+  keeps its files.
 
-The database already has the tables that later days will use: uploaded
-resources, questions, quizzes, flashcards and chats.
+The database already has the tables that later days will use: questions,
+quizzes, flashcards and chats.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -125,6 +134,19 @@ limit of 100 requests per minute per IP.
 | DELETE | `/api/v1/workbenches/:id` | protected | 300 per minute per user |
 | GET | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
 | PUT | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
+| POST | `/api/v1/resources/upload?workspaceId=` | protected | 300 per minute, and 30 per hour, per user |
+| GET | `/api/v1/resources?workspaceId=` | protected | 300 per minute per user |
+| DELETE | `/api/v1/resources/:id` | protected | 300 per minute per user |
+| POST | `/api/v1/resource-groups` | protected | 300 per minute per user |
+| GET | `/api/v1/resource-groups?workspaceId=` | protected | 300 per minute per user |
+| PATCH | `/api/v1/resource-groups/:id` | protected | 300 per minute per user |
+| DELETE | `/api/v1/resource-groups/:id` | protected | 300 per minute per user |
+| POST | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
+| DELETE | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
+
+An upload is sent as `multipart/form-data`, with the file in the form field
+`file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by
+default) and never serves that folder as it is.
 
 Every answer has the same shape: `{"success": true, "data": ...}`, or for an
 error `{"success": false, "statusCode": 404, "message": "...", ...}`.

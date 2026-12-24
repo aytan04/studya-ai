@@ -290,6 +290,15 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodDelete, "/api/v1/workbenches/1", true, ratelimit.User, "42"},
 		{http.MethodGet, "/api/v1/workbenches/1/resources", true, ratelimit.User, "42"},
 		{http.MethodPut, "/api/v1/workbenches/1/resources", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/resources/upload?workspaceId=1", true, ratelimit.Upload, "42"},
+		{http.MethodGet, "/api/v1/resources?workspaceId=1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/resources/1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/resource-groups", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/resource-groups?workspaceId=1", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/resource-groups/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/resource-groups/1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/resource-groups/1/resources/2", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/resource-groups/1/resources/2", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

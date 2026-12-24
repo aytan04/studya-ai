@@ -16,8 +16,11 @@ import (
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/ratelimit"
+	"github.com/aytan04/studya/internal/resource"
+	"github.com/aytan04/studya/internal/resourcegroup"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/settings"
+	"github.com/aytan04/studya/internal/storage"
 	"github.com/aytan04/studya/internal/workbench"
 	"github.com/aytan04/studya/internal/workspace"
 )
@@ -34,6 +37,7 @@ type Deps struct {
 	Limiter      ratelimit.Limiter   // rate limit counts; an interface for the same reason
 	Mailer       mail.Sender         // a mail.LogSender in development without a Brevo key
 	Google       auth.GoogleVerifier // checks the access tokens of Google sign-in
+	Storage      storage.Storage     // the uploaded files; an interface, so S3 can replace the folder later
 	Redis        *redis.Client
 	HealthChecks map[string]health.Checker
 }
@@ -109,11 +113,14 @@ func NewRouter(d Deps) *gin.Engine {
 			ResetPassword:  limit(ratelimit.ResetPassword),
 		})
 		settings.RegisterRoutes(api, settings.NewHandler(settings.NewService(settings.NewRepository(d.Queries))), protected)
-		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB))), protected)
+		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB), d.Storage, d.Logger)), protected)
 		workspace.RegisterMemberRoutes(api, workspace.NewMemberHandler(workspace.NewMemberService(workspace.NewMemberRepository(d.DB))), protected)
 		inviteService := invite.NewService(invite.NewRepository(d.DB), d.Mailer, d.Config.FrontendURL, d.Logger)
 		invite.RegisterRoutes(api, invite.NewHandler(inviteService), protected, limit(ratelimit.Invite))
 		workbench.RegisterRoutes(api, workbench.NewHandler(workbench.NewService(workbench.NewRepository(d.DB))), protected)
+		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Logger, d.Config.MaxUploadBytes())
+		resource.RegisterRoutes(api, resource.NewHandler(resourceService), protected, limit(ratelimit.Upload))
+		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
 	}
 
 	return r

@@ -3,11 +3,15 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
@@ -115,10 +119,10 @@ func TestRepositorySentinelsWithPostgres(t *testing.T) {
 		{"GetMembership in no workspace", func() error { _, err := repo.GetMembership(ctx, -1, owner); return err }, ErrNotMember},
 		{"GetForUser of an outsider", func() error { _, err := repo.GetForUser(ctx, ws, outsider); return err }, ErrNotMember},
 		{"UpdateName by a member", func() error { _, err := repo.UpdateName(ctx, ws, member, "Mine"); return err }, ErrNotFound},
-		{"Delete by a member", func() error { return repo.Delete(ctx, ws, member) }, ErrNotFound},
-		{"Delete of no workspace", func() error { return repo.Delete(ctx, -1, owner) }, ErrNotFound},
-		{"Delete by the owner", func() error { return repo.Delete(ctx, ws, owner) }, nil},
-		{"Delete by the owner again", func() error { return repo.Delete(ctx, ws, owner) }, ErrNotFound},
+		{"Delete by a member", func() error { _, err := repo.Delete(ctx, ws, member); return err }, ErrNotFound},
+		{"Delete of no workspace", func() error { _, err := repo.Delete(ctx, -1, owner); return err }, ErrNotFound},
+		{"Delete by the owner", func() error { _, err := repo.Delete(ctx, ws, owner); return err }, nil},
+		{"Delete by the owner again", func() error { _, err := repo.Delete(ctx, ws, owner); return err }, ErrNotFound},
 	} {
 		if err := c.call(); !errors.Is(err, c.want) {
 			t.Errorf("%s: got %v, want %v", c.label, err, c.want)
@@ -161,5 +165,106 @@ func TestRequireWithPostgres(t *testing.T) {
 		} else if got := response.FromError(err).Status; got != c.want {
 			t.Errorf("%s: got %d (%v), want %d", c.name, got, err, c.want)
 		}
+	}
+}
+
+// Delete returns the storage keys of the workspace's files, in the order they
+// were uploaded, and none of another workspace's. A delete that is refused
+// returns none.
+func TestDeleteReturnsTheFileKeysWithPostgres(t *testing.T) {
+	tx := testTx(t)
+	q := db.New(tx)
+	ctx := context.Background()
+	repo := NewRepository(tx)
+	owner, member, other := newUser(t, q), newUser(t, q), newUser(t, q)
+	ws, otherWS := newWorkspace(t, q, owner), newWorkspace(t, q, other)
+	addMember(t, q, ws, member, RoleMember)
+	file := func(workspaceID int64, key string) {
+		insertID(t, tx, "INSERT INTO resources (workspace_id, original_name, file_path, mime_type, size_bytes) VALUES ($1, 'a.pdf', $2, 'application/pdf', 1) RETURNING id", workspaceID, key)
+	}
+	file(ws, "1/first.pdf")
+	file(otherWS, "2/other.pdf")
+	file(ws, "1/second.png")
+
+	if keys, err := repo.Delete(ctx, ws, member); !errors.Is(err, ErrNotFound) || keys != nil {
+		t.Errorf("Delete by a member: got %v, %v; want no keys, ErrNotFound", keys, err)
+	}
+	keys, err := repo.Delete(ctx, ws, owner)
+	if err != nil || !slices.Equal(keys, []string{"1/first.pdf", "1/second.png"}) {
+		t.Errorf("Delete by the owner: got %v, %v; want [1/first.pdf 1/second.png]", keys, err)
+	}
+}
+
+// An upload is inserting its row while the owner deletes the workspace. The
+// upload goes first, by hand, as resource.Repository.Create does it: it locks
+// the workspace, inserts its row, and holds the lock. The delete must wait for
+// that lock before it reads the keys, so that its keys hold the upload's file:
+// no file may stay on the disk without a row. On the pool: the two need
+// sessions of their own.
+func TestDeleteWaitsForAnUploadWithPostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	owner := committedUser(t, pool)
+	ws := newWorkspace(t, db.New(pool), owner)
+
+	upload, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upload.Rollback(ctx) }()
+	uq := db.New(upload)
+	if _, err := uq.LockWorkspaceForUpload(ctx, db.LockWorkspaceForUploadParams{WorkspaceID: ws, UserID: owner}); err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("%d/late.pdf", ws)
+	if _, err := uq.CreateResource(ctx, db.CreateResourceParams{
+		WorkspaceID: ws, UploadedByID: owner, OriginalName: "late.pdf", FilePath: key,
+		MimeType: "application/pdf", SizeBytes: 1, ExtractionStatus: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		keys []string
+		err  error
+	}
+	deleted := make(chan result, 1)
+	go func() {
+		keys, err := NewRepository(pool).Delete(ctx, ws, owner)
+		deleted <- result{keys, err}
+	}()
+	waitForLockWait(t, pool, "LockWorkspaceForDelete")
+	if err := upload.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	got := <-deleted
+	if got.err != nil || !slices.Equal(got.keys, []string{key}) {
+		t.Errorf("the delete: got %v, %v; want the upload's key %s", got.keys, got.err, key)
+	}
+}
+
+// waitForLockWait waits, 5 seconds at most, until another session of this
+// database waits for a lock in the sqlc query called name. Its SQL starts with
+// sqlc's "-- name: <name>", which pg_stat_activity shows.
+func waitForLockWait(t *testing.T, pool *pgxpool.Pool, name string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting bool
+		err := pool.QueryRow(context.Background(), `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid()
+			  AND wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%')`, "-- name: "+name+" :").Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no session ever waited for the lock in %s", name)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

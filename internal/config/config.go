@@ -51,9 +51,16 @@ type Config struct {
 	MailFromEmail string `env:"MAIL_FROM_EMAIL"` // must be a sender verified in Brevo
 	MailFromName  string `env:"MAIL_FROM_NAME" envDefault:"Studya"`
 
-	// Monitoring (Day 19), uploads (Day 10).
+	// Uploads (Day 10). UploadDir is the folder where uploaded files are saved:
+	// storage.NewLocalStorage creates it at startup. Never serve this folder as
+	// static files: a file must only reach a user through a route that checks
+	// they may see it. MaxUploadMB is the most one uploaded file may hold, in MB
+	// (1 MB = 1,048,576 bytes). Load checks both.
+	UploadDir   string `env:"UPLOAD_DIR" envDefault:"./uploads"`
+	MaxUploadMB int64  `env:"MAX_UPLOAD_MB" envDefault:"20"`
+
+	// Monitoring (Day 19).
 	SentryDSN string `env:"SENTRY_DSN"`
-	UploadDir string `env:"UPLOAD_DIR" envDefault:"./uploads"`
 }
 
 // Load reads the environment. It fails if a required variable is missing.
@@ -100,7 +107,10 @@ func (c *Config) validate() error {
 	if err := validateAllowedOrigins(c.AllowedOrigins, c.IsProduction()); err != nil {
 		return err
 	}
-	return validateTrustedProxies(c.TrustedProxies)
+	if err := validateTrustedProxies(c.TrustedProxies); err != nil {
+		return err
+	}
+	return validateUploads(c.UploadDir, c.MaxUploadMB)
 }
 
 // validateAllowedOrigins checks that each origin is written exactly as a browser
@@ -138,6 +148,28 @@ func validateTrustedProxies(proxies []string) error {
 	return nil
 }
 
+// maxUploadMBLimit is the largest MAX_UPLOAD_MB that Load takes. Without a top,
+// a typo like 20000 would let one upload send 20 GB.
+const maxUploadMBLimit = 1024
+
+// validateUploads checks the upload settings. An empty UPLOAD_DIR= never gets
+// here: the env library then uses the default, ./uploads. So dir is only empty
+// here when it is made of spaces.
+func validateUploads(dir string, maxMB int64) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("UPLOAD_DIR must not be empty")
+	}
+	if maxMB < 1 || maxMB > maxUploadMBLimit {
+		return fmt.Errorf("MAX_UPLOAD_MB must be between 1 and %d, got %d", maxUploadMBLimit, maxMB)
+	}
+	return nil
+}
+
 func (c *Config) IsProduction() bool {
 	return c.AppEnv == "production"
+}
+
+// MaxUploadBytes is MaxUploadMB in bytes: the most one uploaded file may hold.
+func (c *Config) MaxUploadBytes() int64 {
+	return c.MaxUploadMB * 1024 * 1024
 }

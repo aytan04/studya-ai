@@ -29,6 +29,9 @@ var (
 	// POST /workspaces/:id/invites, after User. Its answer tells whether an
 	// email has an account, so a low limit stops anyone checking many emails.
 	Invite = Rule{"invite", redis_rate.PerHour(20), ByUser}
+	// POST /resources/upload, after User. Each upload writes up to
+	// MAX_UPLOAD_MB to the server's disk.
+	Upload = Rule{"upload", redis_rate.PerHour(30), ByUser}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come

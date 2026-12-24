@@ -87,17 +87,42 @@ func (r queriesRepository) UpdateName(ctx context.Context, workspaceID, userID i
 	return ws, noRowsAs(err, ErrNotFound)
 }
 
-// Delete gives ErrNotFound when it deleted nothing: there is no such
+// Delete deletes the workspace and, by ON DELETE CASCADE, everything in it.
+// It returns the storage keys of the workspace's files, for the service to
+// delete the files next. It gives ErrNotFound when there is no such
 // workspace, or ownerID does not own it.
-func (r queriesRepository) Delete(ctx context.Context, workspaceID, ownerID int64) error {
-	n, err := r.q.DeleteWorkspaceByOwner(ctx, db.DeleteWorkspaceByOwnerParams{ID: workspaceID, OwnerID: ownerID})
+//
+// It is one transaction, which first locks the workspace's row. An upload
+// that is inserting its row holds a lock on the workspace too, so one waits
+// for the other: no file can come in between reading the keys and deleting
+// the rows, to stay on the disk with no row.
+func (r queriesRepository) Delete(ctx context.Context, workspaceID, ownerID int64) ([]string, error) {
+	var keys []string
+	err := database.WithTx(ctx, r.conn, func(q *db.Queries) error {
+		_, err := q.LockWorkspaceForDelete(ctx, db.LockWorkspaceForDeleteParams{ID: workspaceID, OwnerID: ownerID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock the workspace: %w", err)
+		}
+		keys, err = q.ListWorkspaceFileKeys(ctx, workspaceID)
+		if err != nil {
+			return fmt.Errorf("list the keys of its files: %w", err)
+		}
+		n, err := q.DeleteWorkspaceByOwner(ctx, db.DeleteWorkspaceByOwnerParams{ID: workspaceID, OwnerID: ownerID})
+		if err != nil {
+			return fmt.Errorf("delete the workspace: %w", err)
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return keys, nil
 }
 
 // noRowsAs turns the missing row pgx reports into sentinel.

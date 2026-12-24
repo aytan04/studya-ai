@@ -3,6 +3,7 @@ package invite
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/storage"
 	"github.com/aytan04/studya/internal/workspace"
 )
 
@@ -23,7 +25,12 @@ func TestInvitesWithPostgres(t *testing.T) {
 	q := db.New(tx)
 	ctx := context.Background()
 	api := newTestAPI(t, NewRepository(tx))
-	workspace.RegisterRoutes(api.r, workspace.NewHandler(workspace.NewService(workspace.NewRepository(tx))), api.signedIn)
+	files, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceService := workspace.NewService(workspace.NewRepository(tx), files, slog.New(slog.DiscardHandler))
+	workspace.RegisterRoutes(api.r, workspace.NewHandler(workspaceService), api.signedIn)
 
 	ownerEmail := randomEmail()
 	owner := newUser(t, q, ownerEmail)

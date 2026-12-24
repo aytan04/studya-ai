@@ -20,6 +20,7 @@ import (
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/storage"
 )
 
 func TestMain(m *testing.M) {
@@ -35,10 +36,12 @@ func (notRevoked) Revoke(context.Context, string, time.Time) error { return nil 
 func (notRevoked) IsRevoked(context.Context, string) (bool, error) { return false, nil }
 
 // testAPI is the workspace routes behind the real RequireAuth, on repo: the
-// fake one here, the real one on Postgres in integration_test.go.
+// fake one here, the real one on Postgres in integration_test.go. The
+// uploaded files are in files, a LocalStorage in a temp folder.
 type testAPI struct {
 	r      *gin.Engine
 	tokens *auth.TokenManager
+	files  *storage.LocalStorage
 }
 
 func newTestAPI(t *testing.T, repo Repository) testAPI {
@@ -49,11 +52,16 @@ func newTestAPI(t *testing.T, repo Repository) testAPI {
 		JWTAccessTTL:     time.Minute,
 		JWTRefreshTTL:    time.Hour,
 	})
+	files, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := gin.New()
 	r.Use(middleware.ErrorHandler())
-	authn := auth.NewAuthenticator(tokens, notRevoked{}, slog.New(slog.DiscardHandler))
-	RegisterRoutes(r, NewHandler(NewService(repo)), gin.HandlersChain{authn.RequireAuth()})
-	return testAPI{r: r, tokens: tokens}
+	logger := slog.New(slog.DiscardHandler)
+	authn := auth.NewAuthenticator(tokens, notRevoked{}, logger)
+	RegisterRoutes(r, NewHandler(NewService(repo, files, logger)), gin.HandlersChain{authn.RequireAuth()})
+	return testAPI{r: r, tokens: tokens, files: files}
 }
 
 // call sends method path with body, signed in as userID (0 sends no token),

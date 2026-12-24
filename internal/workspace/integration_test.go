@@ -2,13 +2,16 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/storage"
 )
 
 // These are the most important tests of the workspaces: the whole API, from
@@ -86,10 +89,22 @@ func TestWorkspaceAccessWithPostgres(t *testing.T) {
 		t.Errorf("DeleteWorkspaceByOwner with B as the owner: %d rows, %v; want 0", n, err)
 	}
 
-	// A deletes it, and ON DELETE CASCADE takes everything in it along.
+	// A deletes it, and ON DELETE CASCADE takes everything in it along. The
+	// resource's file is in the storage, and goes too. B's own workspace has
+	// a file in the same storage, which must stay.
 	wb := insertID(t, pool, "INSERT INTO workbenches (workspace_id, name) VALUES ($1, 'Cells') RETURNING id", id)
 	insertID(t, pool, "INSERT INTO questions (workbench_id, type, text, correct_answer) VALUES ($1, 'true_false', 'Cells have walls', 'false') RETURNING id", wb)
-	insertID(t, pool, "INSERT INTO resources (workspace_id, original_name, file_path, mime_type, size_bytes) VALUES ($1, 'cells.pdf', 'uploads/cells.pdf', 'application/pdf', 1) RETURNING id", id)
+	saveFile := func(workspaceID int64) string {
+		t.Helper()
+		key := storage.NewKey(workspaceID, ".pdf")
+		if _, err := api.files.Save(ctx, key, strings.NewReader("%PDF-1.7"), 100); err != nil {
+			t.Fatal(err)
+		}
+		insertID(t, pool, "INSERT INTO resources (workspace_id, original_name, file_path, mime_type, size_bytes) VALUES ($1, 'cells.pdf', $2, 'application/pdf', 8) RETURNING id", workspaceID, key)
+		return key
+	}
+	key := saveFile(id)
+	keyOfB := saveFile(newWorkspace(t, q, b))
 	insertID(t, pool, "INSERT INTO quizzes (workspace_id, title) VALUES ($1, 'Cells quiz') RETURNING id", id)
 	var deleted success[map[string]string]
 	decode(t, api.expect(t, "owner A, delete", a, http.MethodDelete, ws, "", http.StatusOK), &deleted)
@@ -114,6 +129,14 @@ func TestWorkspaceAccessWithPostgres(t *testing.T) {
 		if left != 0 {
 			t.Errorf("after the delete, %d rows of %s are left, want 0", left, c.table)
 		}
+	}
+	if _, err := api.files.Open(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("after the delete, opening the resource's file gave %v, want storage.ErrNotFound", err)
+	}
+	if f, err := api.files.Open(ctx, keyOfB); err != nil {
+		t.Errorf("after A's delete, B's file is gone too: %v", err)
+	} else {
+		f.Close()
 	}
 	api.expect(t, "A's overview after the delete", a, http.MethodGet, ws+"/overview", "", http.StatusNotFound)
 }
