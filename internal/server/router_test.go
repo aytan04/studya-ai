@@ -292,6 +292,7 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodPut, "/api/v1/workbenches/1/resources", true, ratelimit.User, "42"},
 		{http.MethodPost, "/api/v1/resources/upload?workspaceId=1", true, ratelimit.Upload, "42"},
 		{http.MethodGet, "/api/v1/resources?workspaceId=1", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/resources/1/content", true, ratelimit.User, "42"},
 		{http.MethodDelete, "/api/v1/resources/1", true, ratelimit.User, "42"},
 		{http.MethodPost, "/api/v1/resource-groups", true, ratelimit.User, "42"},
 		{http.MethodGet, "/api/v1/resource-groups?workspaceId=1", true, ratelimit.User, "42"},

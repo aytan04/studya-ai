@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -169,8 +168,8 @@ func TestRequireWithPostgres(t *testing.T) {
 }
 
 // Delete returns the storage keys of the workspace's files, in the order they
-// were uploaded, and none of another workspace's. A delete that is refused
-// returns none.
+// were uploaded, with their Gemini copies, and none of another workspace's. A
+// delete that is refused returns none.
 func TestDeleteReturnsTheFileKeysWithPostgres(t *testing.T) {
 	tx := testTx(t)
 	q := db.New(tx)
@@ -179,19 +178,30 @@ func TestDeleteReturnsTheFileKeysWithPostgres(t *testing.T) {
 	owner, member, other := newUser(t, q), newUser(t, q), newUser(t, q)
 	ws, otherWS := newWorkspace(t, q, owner), newWorkspace(t, q, other)
 	addMember(t, q, ws, member, RoleMember)
-	file := func(workspaceID int64, key string) {
-		insertID(t, tx, "INSERT INTO resources (workspace_id, original_name, file_path, mime_type, size_bytes) VALUES ($1, 'a.pdf', $2, 'application/pdf', 1) RETURNING id", workspaceID, key)
+	file := func(workspaceID int64, key string) int64 {
+		return insertID(t, tx, "INSERT INTO resources (workspace_id, original_name, file_path, mime_type, size_bytes) VALUES ($1, 'a.pdf', $2, 'application/pdf', 1) RETURNING id", workspaceID, key)
 	}
 	file(ws, "1/first.pdf")
 	file(otherWS, "2/other.pdf")
-	file(ws, "1/second.png")
-
-	if keys, err := repo.Delete(ctx, ws, member); !errors.Is(err, ErrNotFound) || keys != nil {
-		t.Errorf("Delete by a member: got %v, %v; want no keys, ErrNotFound", keys, err)
+	second := file(ws, "1/second.png")
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
+	if _, err := tx.Exec(ctx, "UPDATE resources SET gemini_file_name = 'files/abc', gemini_expires_at = $2 WHERE id = $1", second, expires); err != nil {
+		t.Fatal(err)
 	}
-	keys, err := repo.Delete(ctx, ws, owner)
-	if err != nil || !slices.Equal(keys, []string{"1/first.pdf", "1/second.png"}) {
-		t.Errorf("Delete by the owner: got %v, %v; want [1/first.pdf 1/second.png]", keys, err)
+
+	if files, err := repo.Delete(ctx, ws, member); !errors.Is(err, ErrNotFound) || files != nil {
+		t.Errorf("Delete by a member: got %v, %v; want no files, ErrNotFound", files, err)
+	}
+	files, err := repo.Delete(ctx, ws, owner)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("Delete by the owner: got %v, %v; want two files", files, err)
+	}
+	if f := files[0]; f.FilePath != "1/first.pdf" || f.GeminiFileName != nil || f.GeminiExpiresAt != nil {
+		t.Errorf("first file: got %+v, want 1/first.pdf without a Gemini copy", f)
+	}
+	if f := files[1]; f.FilePath != "1/second.png" || f.GeminiFileName == nil || *f.GeminiFileName != "files/abc" ||
+		f.GeminiExpiresAt == nil || !f.GeminiExpiresAt.Equal(expires) {
+		t.Errorf("second file: got %+v, want 1/second.png with its Gemini copy", f)
 	}
 }
 
@@ -225,13 +235,13 @@ func TestDeleteWaitsForAnUploadWithPostgres(t *testing.T) {
 	}
 
 	type result struct {
-		keys []string
-		err  error
+		files []db.ListWorkspaceFileKeysRow
+		err   error
 	}
 	deleted := make(chan result, 1)
 	go func() {
-		keys, err := NewRepository(pool).Delete(ctx, ws, owner)
-		deleted <- result{keys, err}
+		files, err := NewRepository(pool).Delete(ctx, ws, owner)
+		deleted <- result{files, err}
 	}()
 	waitForLockWait(t, pool, "LockWorkspaceForDelete")
 	if err := upload.Commit(ctx); err != nil {
@@ -239,8 +249,8 @@ func TestDeleteWaitsForAnUploadWithPostgres(t *testing.T) {
 	}
 
 	got := <-deleted
-	if got.err != nil || !slices.Equal(got.keys, []string{key}) {
-		t.Errorf("the delete: got %v, %v; want the upload's key %s", got.keys, got.err, key)
+	if got.err != nil || len(got.files) != 1 || got.files[0].FilePath != key {
+		t.Errorf("the delete: got %v, %v; want the upload's key %s", got.files, got.err, key)
 	}
 }
 

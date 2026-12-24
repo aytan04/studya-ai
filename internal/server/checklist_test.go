@@ -46,6 +46,13 @@ type checklist struct {
 
 func newChecklist(t *testing.T) checklist {
 	t.Helper()
+	return newChecklistWith(t, nil)
+}
+
+// newChecklistWith is newChecklist, but change, if not nil, may change the
+// router's Deps before the router is built: to add a Processor, say.
+func newChecklistWith(t *testing.T, change func(*Deps)) checklist {
+	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL is not set; run make test-db")
@@ -66,7 +73,7 @@ func newChecklist(t *testing.T) checklist {
 	cfg := testConfig()
 	cfg.MaxUploadMB = 1
 	tokens := auth.NewTokenManager(cfg)
-	r := NewRouter(Deps{
+	d := Deps{
 		Config:    cfg,
 		Logger:    slog.New(slog.DiscardHandler),
 		DB:        pool,
@@ -74,8 +81,11 @@ func newChecklist(t *testing.T) checklist {
 		Tokens:    tokens,
 		Blocklist: auth.NewRedisBlocklist(rdb),
 		Storage:   files,
-	})
-	return checklist{t: t, r: r, pool: pool, tokens: tokens, files: files}
+	}
+	if change != nil {
+		change(&d)
+	}
+	return checklist{t: t, r: NewRouter(d), pool: pool, tokens: tokens, files: files}
 }
 
 // user makes a user who is deleted when the test ends, and with them their

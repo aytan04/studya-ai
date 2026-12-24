@@ -1,0 +1,156 @@
+package aitest
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aytan04/studya/internal/ai"
+)
+
+func TestFakeFileStore(t *testing.T) {
+	ctx := context.Background()
+	fs := &FakeFileStore{UploadErrs: []error{ai.ErrRateLimited, nil}}
+
+	if _, err := fs.Upload(ctx, strings.NewReader("one"), "application/pdf", "resource-1"); !errors.Is(err, ai.ErrRateLimited) {
+		t.Fatalf("first upload: err = %v, want the first of UploadErrs", err)
+	}
+	f2, err := fs.Upload(ctx, strings.NewReader("two"), "text/plain", "resource-2")
+	if err != nil {
+		t.Fatalf("second upload: %v", err)
+	}
+	f3, err := fs.Upload(ctx, strings.NewReader("three"), "image/png", "resource-3")
+	if err != nil {
+		t.Fatalf("third upload, after UploadErrs: %v", err)
+	}
+	if f2.Name != "files/fake-1" || f3.Name != "files/fake-2" || f2.URI == f3.URI {
+		t.Errorf("names = %q, %q; URIs = %q, %q", f2.Name, f3.Name, f2.URI, f3.URI)
+	}
+	if f2.MIMEType != "text/plain" || f2.Ref() != (ai.FileRef{URI: f2.URI, MIMEType: "text/plain"}) {
+		t.Errorf("file = %+v", f2)
+	}
+	if d := time.Until(f2.ExpiresAt); d < 46*time.Hour || d > 47*time.Hour {
+		t.Errorf("ExpiresAt is %v from now, want 47 hours", d)
+	}
+
+	ups := fs.Uploads()
+	if len(ups) != 3 {
+		t.Fatalf("%d uploads recorded, want 3", len(ups))
+	}
+	if string(ups[0].Data) != "one" || ups[0].Err != ai.ErrRateLimited || ups[0].File != (ai.UploadedFile{}) {
+		t.Errorf("the failed upload was recorded as %+v", ups[0])
+	}
+	if string(ups[1].Data) != "two" || ups[1].MIMEType != "text/plain" || ups[1].DisplayName != "resource-2" || ups[1].File != f2 {
+		t.Errorf("the second upload was recorded as %+v", ups[1])
+	}
+
+	boom := errors.New("boom")
+	fs.DeleteErr = boom
+	if err := fs.Delete(ctx, f2.Name); err != boom {
+		t.Errorf("Delete = %v, want DeleteErr", err)
+	}
+	if got := fs.Deleted(); len(got) != 1 || got[0] != f2.Name {
+		t.Errorf("Deleted() = %v", got)
+	}
+}
+
+func TestFakeFileStoreExpiresIn(t *testing.T) {
+	fs := &FakeFileStore{ExpiresIn: time.Hour}
+	f, err := fs.Upload(context.Background(), strings.NewReader("x"), "application/pdf", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Until(f.ExpiresAt); d < 59*time.Minute || d > time.Hour {
+		t.Errorf("ExpiresAt is %v from now, want 1 hour", d)
+	}
+}
+
+func TestFakeFileStoreInManyGoroutines(t *testing.T) {
+	fs := &FakeFileStore{}
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if _, err := fs.Upload(context.Background(), strings.NewReader("x"), "application/pdf", "r"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for _, u := range fs.Uploads() {
+		if seen[u.File.Name] {
+			t.Errorf("the name %q came twice", u.File.Name)
+		}
+		seen[u.File.Name] = true
+	}
+	if len(seen) != 20 {
+		t.Errorf("%d different files, want 20", len(seen))
+	}
+}
+
+func TestFakeGenerator(t *testing.T) {
+	ctx := context.Background()
+	g := &FakeGenerator{
+		Answers: []Answer{{Err: ai.ErrRateLimited}, {Text: "<p>part", Err: ai.ErrTruncated}},
+		Text:    "<p>default</p>",
+	}
+	req := ai.Request{Prompt: "p", FileURIs: []ai.FileRef{{URI: "u", MIMEType: "application/pdf"}}}
+
+	for i, want := range []Answer{{Err: ai.ErrRateLimited}, {Text: "<p>part", Err: ai.ErrTruncated}, {Text: "<p>default</p>"}, {Text: "<p>default</p>"}} {
+		text, err := g.GenerateText(ctx, req)
+		if text != want.Text || err != want.Err {
+			t.Errorf("call %d = %q, %v; want %q, %v", i+1, text, err, want.Text, want.Err)
+		}
+	}
+	calls := g.Calls()
+	if len(calls) != 4 || calls[0].JSON || calls[0].Request.Prompt != "p" || calls[0].Request.FileURIs[0].URI != "u" {
+		t.Errorf("calls = %+v", calls)
+	}
+}
+
+func TestFakeGeneratorJSON(t *testing.T) {
+	ctx := context.Background()
+	schema := &ai.Schema{Type: ai.TypeObject, Fields: []ai.Field{{Name: "n", Schema: &ai.Schema{Type: ai.TypeInteger}}}}
+	g := &FakeGenerator{Answers: []Answer{{Text: `{"n": 3}`}, {Text: "not JSON"}, {Err: ai.ErrUnavailable}}}
+
+	var out struct {
+		N int `json:"n"`
+	}
+	if err := g.GenerateJSON(ctx, ai.Request{Prompt: "p"}, schema, &out); err != nil || out.N != 3 {
+		t.Errorf("first call: out.N = %d, err = %v; want 3, nil", out.N, err)
+	}
+	if err := g.GenerateJSON(ctx, ai.Request{Prompt: "p"}, schema, &out); !errors.Is(err, ai.ErrInvalidOutput) {
+		t.Errorf("text that is not JSON: err = %v, want ErrInvalidOutput", err)
+	}
+	if err := g.GenerateJSON(ctx, ai.Request{Prompt: "p"}, schema, &out); err != ai.ErrUnavailable {
+		t.Errorf("an answer with Err: err = %v, want it", err)
+	}
+	if calls := g.Calls(); len(calls) != 3 || !calls[0].JSON || calls[0].Schema != schema {
+		t.Errorf("calls = %+v", calls)
+	}
+}
+
+// A call whose context has ended does nothing, as with Gemini.
+func TestFakesWithAContextThatEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fs := &FakeFileStore{}
+	g := &FakeGenerator{Text: "x"}
+	var out any
+	for name, err := range map[string]error{
+		"Upload":       func() error { _, err := fs.Upload(ctx, strings.NewReader("x"), "application/pdf", "r"); return err }(),
+		"Delete":       fs.Delete(ctx, "files/fake-1"),
+		"GenerateText": func() error { _, err := g.GenerateText(ctx, ai.Request{Prompt: "p"}); return err }(),
+		"GenerateJSON": g.GenerateJSON(ctx, ai.Request{Prompt: "p"}, &ai.Schema{Type: ai.TypeString}, &out),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err = %v, want context.Canceled", name, err)
+		}
+	}
+	if len(fs.Uploads()) != 0 || len(fs.Deleted()) != 0 || len(g.Calls()) != 0 {
+		t.Error("a call with an ended context was recorded")
+	}
+}

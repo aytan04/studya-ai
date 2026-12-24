@@ -37,21 +37,23 @@ func TestValidateProductionSettings(t *testing.T) {
 	const suffix = " must be set when APP_ENV=production"
 
 	tests := []struct {
-		name                          string
-		appEnv                        string
-		brevoKey, fromEmail, clientID string
-		wantErr                       string // "" for no error
+		name                                     string
+		appEnv                                   string
+		brevoKey, fromEmail, clientID, geminiKey string
+		wantErr                                  string // "" for no error
 	}{
-		{"production, all set", "production", "key", "noreply@example.com", "client-id", ""},
-		{"production, no Google client ID", "production", "key", "noreply@example.com", "", "GOOGLE_CLIENT_ID" + suffix},
-		{"production, none set", "production", "", "", "", "BREVO_API_KEY, MAIL_FROM_EMAIL, GOOGLE_CLIENT_ID" + suffix},
-		{"development, none set", "development", "", "", "", ""},
+		{"production, all set", "production", "key", "noreply@example.com", "client-id", "gemini-key", ""},
+		{"production, no Google client ID", "production", "key", "noreply@example.com", "", "gemini-key", "GOOGLE_CLIENT_ID" + suffix},
+		{"production, no Gemini key", "production", "key", "noreply@example.com", "client-id", "", "GEMINI_API_KEY" + suffix},
+		{"production, none set", "production", "", "", "", "", "BREVO_API_KEY, MAIL_FROM_EMAIL, GOOGLE_CLIENT_ID, GEMINI_API_KEY" + suffix},
+		{"development, none set", "development", "", "", "", "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := validConfig(false)
 			c.AppEnv = tt.appEnv
 			c.BrevoAPIKey, c.MailFromEmail, c.GoogleClientID = tt.brevoKey, tt.fromEmail, tt.clientID
+			c.GeminiAPIKey = tt.geminiKey
 			var got string
 			if err := c.validate(); err != nil {
 				got = err.Error()
@@ -77,6 +79,9 @@ func validConfig(production bool) *Config {
 		BrevoAPIKey:      "key",
 		MailFromEmail:    "noreply@example.com",
 		GoogleClientID:   "client-id",
+		GeminiAPIKey:     "gemini-key",
+		GeminiModel:      "gemini-3.1-flash-lite",
+		AIWorkers:        2,
 		UploadDir:        "./uploads",
 		MaxUploadMB:      20,
 	}
@@ -185,6 +190,75 @@ func TestValidateUploads(t *testing.T) {
 			}
 			if got != tt.wantErr {
 				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateAI(t *testing.T) {
+	const workers = "AI_WORKERS must be between 1 and 10, got "
+
+	tests := []struct {
+		name    string
+		model   string
+		workers int
+		wantErr string // "" for no error
+	}{
+		{"the defaults", "gemini-3.1-flash-lite", 2, ""},
+		{"one worker", "gemini-3.1-flash-lite", 1, ""},
+		{"the most workers", "gemini-3.1-flash-lite", maxAIWorkers, ""},
+		{"a model of spaces", "   ", 2, "GEMINI_MODEL must not be empty"},
+		{"no workers", "gemini-3.1-flash-lite", 0, workers + "0"},
+		{"negative workers", "gemini-3.1-flash-lite", -1, workers + "-1"},
+		{"too many workers", "gemini-3.1-flash-lite", maxAIWorkers + 1, workers + "11"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(false)
+			c.GeminiModel, c.AIWorkers = tt.model, tt.workers
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The AI settings take their defaults when .env leaves them out or sets them
+// to nothing, and GEMINI_API_KEY stays empty: development without a key.
+func TestAISettingsDefaults(t *testing.T) {
+	required := map[string]string{
+		"DATABASE_URL":       "postgres://localhost:5432/study",
+		"REDIS_URL":          "redis://localhost:6379/0",
+		"JWT_ACCESS_SECRET":  strings.Repeat("a", minSecretLength),
+		"JWT_REFRESH_SECRET": strings.Repeat("b", minSecretLength),
+	}
+	tests := []struct {
+		name string
+		vars map[string]string
+	}{
+		{"left out", nil},
+		{"set to nothing", map[string]string{"GEMINI_API_KEY": "", "GEMINI_MODEL": "", "AI_WORKERS": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vars := maps.Clone(required)
+			maps.Copy(vars, tt.vars)
+			// As in TestUploadSettingsDefaults: a GEMINI_API_KEY in the shell
+			// that runs the test cannot change the result.
+			var c Config
+			if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if c.GeminiAPIKey != "" || c.GeminiModel != "gemini-3.1-flash-lite" || c.AIWorkers != 2 {
+				t.Errorf("GeminiAPIKey, GeminiModel, AIWorkers = %q, %q, %d; want \"\", %q, 2",
+					c.GeminiAPIKey, c.GeminiModel, c.AIWorkers, "gemini-3.1-flash-lite")
+			}
+			if err := c.validate(); err != nil {
+				t.Errorf("validate() = %v, want nil: development may run without a key", err)
 			}
 		})
 	}

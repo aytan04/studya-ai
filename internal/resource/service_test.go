@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -19,6 +20,8 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/aytan04/studya/internal/ai"
+	"github.com/aytan04/studya/internal/ai/aitest"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/storage"
@@ -42,10 +45,16 @@ const (
 // answers give times in UTC.
 var fakeTime = time.Date(2026, 12, 1, 9, 0, 0, 0, time.FixedZone("UTC+4", 4*60*60))
 
-// fakeResource is a row of the fake, with the key of its file.
+// fakeResource is a row of the fake, with the key of its file, its Gemini
+// copy (nil: none), and the rest of what GET /resources/:id/content shows.
 type fakeResource struct {
-	row db.ListResourcesRow
-	key string
+	row           db.ListResourcesRow
+	key           string
+	geminiName    *string
+	geminiExpires *time.Time
+	reason        *string // extraction_error
+	html          *string // content_html
+	aiReady       bool
 }
 
 // fakeRepository is the Repository in memory. Like the SQL, Create and Delete
@@ -174,16 +183,39 @@ func (f *fakeRepository) GetForUser(_ context.Context, id, userID int64) (db.Get
 	return db.GetResourceForUserRow{ID: id, WorkspaceID: r.row.WorkspaceID, Role: string(role)}, nil
 }
 
-func (f *fakeRepository) Delete(_ context.Context, id, workspaceID, userID int64) (string, error) {
+func (f *fakeRepository) GetContentForUser(_ context.Context, id, userID int64) (db.GetResourceContentForUserRow, error) {
+	if err := f.fail["GetContentForUser"]; err != nil {
+		return db.GetResourceContentForUserRow{}, err
+	}
+	r, ok := f.resources[id]
+	role, isMember := f.roles[r.row.WorkspaceID][userID]
+	if !ok || !isMember {
+		return db.GetResourceContentForUserRow{}, ErrNotFound
+	}
+	return db.GetResourceContentForUserRow{
+		ID: id, OriginalName: r.row.OriginalName, MimeType: r.row.MimeType, ExtractionStatus: r.row.ExtractionStatus,
+		ExtractionError: r.reason, ContentHtml: r.html, AiReady: r.aiReady, Role: string(role),
+	}, nil
+}
+
+// setContent sets how the resource's extraction stands, as the processor
+// would.
+func (f *fakeRepository) setContent(id int64, status string, html, reason *string, aiReady bool) {
+	r := f.resources[id]
+	r.row.ExtractionStatus, r.html, r.reason, r.aiReady = status, html, reason, aiReady
+	f.resources[id] = r
+}
+
+func (f *fakeRepository) Delete(_ context.Context, id, workspaceID, userID int64) (db.DeleteResourceRow, error) {
 	if err := f.fail["Delete"]; err != nil {
-		return "", err
+		return db.DeleteResourceRow{}, err
 	}
 	r, ok := f.resources[id]
 	if !ok || r.row.WorkspaceID != workspaceID || !f.roles[workspaceID][userID].Can(workspace.PermEdit) {
-		return "", ErrNotFound
+		return db.DeleteResourceRow{}, ErrNotFound
 	}
 	delete(f.resources, id)
-	return r.key, nil
+	return db.DeleteResourceRow{FilePath: r.key, GeminiFileName: r.geminiName, GeminiExpiresAt: r.geminiExpires}, nil
 }
 
 // testMaxBytes is the largest file the test services take: 2 MB, more than the
@@ -202,7 +234,7 @@ func newTestService(t *testing.T, repo Repository, logs io.Writer) (*Service, *s
 	if logs != nil {
 		logger = slog.New(slog.NewTextHandler(logs, nil))
 	}
-	return NewService(repo, files, logger, testMaxBytes), files
+	return NewService(repo, files, nil, logger, testMaxBytes), files
 }
 
 // filesOf lists the files in the workspace's folder of the storage.
@@ -580,6 +612,10 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 		"Delete": func(svc *Service, id int64) error {
 			return svc.Delete(ctx, editor, id)
 		},
+		"Content": func(svc *Service, id int64) error {
+			_, err := svc.Content(ctx, member, id)
+			return err
+		},
 	}
 	for _, tt := range []struct {
 		call, fails string // the service method called, the repository method that fails
@@ -601,6 +637,8 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 		{"List", "List", dbDown, http.StatusInternalServerError, ""},
 		{"Delete", "GetForUser", dbDown, http.StatusInternalServerError, ""},
 		{"Delete", "Delete", dbDown, http.StatusInternalServerError, ""},
+		{"Content", "GetContentForUser", ErrNotFound, http.StatusNotFound, "Resource not found"},
+		{"Content", "GetContentForUser", dbDown, http.StatusInternalServerError, ""},
 	} {
 		label := tt.call + ", when " + tt.fails + " fails with " + tt.err.Error()
 		repo := newFakeRepository()
@@ -644,4 +682,121 @@ func TestWarningsHoldNoDiskPath(t *testing.T) {
 			t.Errorf("the warning holds the disk path %s: %s", root, got)
 		}
 	}
+}
+
+// newServiceWithProcessor is the service on repo with a Processor that is not
+// started, on gemini: the tests see what the service asks of it.
+func newServiceWithProcessor(t *testing.T, repo Repository, gemini *aitest.FakeFileStore) (*Service, *Processor) {
+	t.Helper()
+	files, err := storage.NewLocalStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.DiscardHandler)
+	proc := NewProcessor(&fakeProcessorRepo{rows: map[int64]*fakeProcRow{}, fail: map[string]error{}}, files, gemini, logger, 1)
+	return NewService(repo, files, proc, logger, testMaxBytes), proc
+}
+
+// An upload asks the processor to work on the new resource.
+func TestUploadQueuesTheNewResource(t *testing.T) {
+	svc, proc := newServiceWithProcessor(t, newFakeRepository(), &aitest.FakeFileStore{})
+	res, err := svc.Upload(context.Background(), editor, workspaceID, "notes.txt", strings.NewReader("Some notes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(proc); !slices.Equal(got, []int64{res.ID}) {
+		t.Errorf("queued %v, want the new resource %d", got, res.ID)
+	}
+}
+
+// A delete deletes the resource's Gemini copy too, in the background, when
+// the copy has not expired yet: an expired one is gone already.
+func TestDeleteDeletesTheGeminiCopy(t *testing.T) {
+	repo := newFakeRepository()
+	gemini := &aitest.FakeFileStore{}
+	svc, proc := newServiceWithProcessor(t, repo, gemini)
+	withCopy := func(name string, expires time.Time) int64 {
+		id := repo.add(workspaceID, name+".pdf", "100/"+name+".pdf")
+		r := repo.resources[id]
+		r.geminiName, r.geminiExpires = &name, &expires
+		repo.resources[id] = r
+		return id
+	}
+	live := withCopy("files/live", time.Now().Add(time.Hour))
+	expired := withCopy("files/expired", time.Now().Add(-time.Hour))
+	none := repo.add(workspaceID, "none.pdf", "100/none.pdf")
+
+	ctx := context.Background()
+	for _, id := range []int64{live, expired, none} {
+		if err := svc.Delete(ctx, editor, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := proc.Stop(stopCtx); err != nil { // waits for the background delete
+		t.Fatal(err)
+	}
+	if got := gemini.Deleted(); !slices.Equal(got, []string{"files/live"}) {
+		t.Errorf("deleted %v, want only the live copy", got)
+	}
+}
+
+// Without a processor there are no Gemini copies to give.
+func TestEnsureGeminiFileWithoutAProcessor(t *testing.T) {
+	svc, _ := newTestService(t, newFakeRepository(), nil)
+	if _, err := svc.EnsureGeminiFile(context.Background(), Resource{ID: 1}); !errors.Is(err, ai.ErrNotConfigured) {
+		t.Errorf("err = %v, want ai.ErrNotConfigured", err)
+	}
+}
+
+// Content gives the HTML only once the extraction is done, and never as "":
+// null otherwise, with hasText false. The reason of a failed extraction and
+// aiReady pass as they are.
+func TestContent(t *testing.T) {
+	html, empty, reason := "<p>Cells</p>", "", "This file could not be read"
+	for _, tt := range []struct {
+		label   string
+		status  string
+		html    *string
+		reason  *string
+		aiReady bool
+		want    ContentResponse // its ID, name and type are the resource's
+	}{
+		{"done, with text", statusDone, &html, nil, true, ContentResponse{ExtractionStatus: statusDone, HasText: true, HTML: &html, AIReady: true}},
+		{"done, without text", statusDone, nil, nil, true, ContentResponse{ExtractionStatus: statusDone, AIReady: true}},
+		{"done, with an empty text", statusDone, &empty, nil, false, ContentResponse{ExtractionStatus: statusDone}},
+		{"pending", statusPending, nil, nil, false, ContentResponse{ExtractionStatus: statusPending}},
+		{"processing, with HTML from before", statusProcessing, &html, nil, false, ContentResponse{ExtractionStatus: statusProcessing}},
+		{"failed", statusFailed, nil, &reason, true, ContentResponse{ExtractionStatus: statusFailed, ExtractionError: &reason, AIReady: true}},
+		{"an image", statusSkipped, nil, nil, true, ContentResponse{ExtractionStatus: statusSkipped, AIReady: true}},
+	} {
+		repo := newFakeRepository()
+		id := repo.add(workspaceID, "cells.pdf", "100/cells.pdf")
+		repo.setContent(id, tt.status, tt.html, tt.reason, tt.aiReady)
+		svc, _ := newTestService(t, repo, nil)
+		got, err := svc.Content(context.Background(), member, id)
+		tt.want.ID, tt.want.OriginalName, tt.want.MimeType = id, "cells.pdf", "application/pdf"
+		if err != nil || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: Content = %+v, %v\nwant %+v", tt.label, got, err, tt.want)
+		}
+	}
+}
+
+// Every member of the workspace may read a file's content. For anyone else,
+// the file does not exist.
+func TestContentByRole(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepository()
+	id := repo.add(workspaceID, "cells.pdf", "100/cells.pdf")
+	svc, _ := newTestService(t, repo, nil)
+	for _, userID := range []int64{owner, editor, member} {
+		if _, err := svc.Content(ctx, userID, id); err != nil {
+			t.Errorf("user %d: %v, want the content", userID, err)
+		}
+	}
+	_, err := svc.Content(ctx, outsider, id)
+	wantAppError(t, "the outsider", err, http.StatusNotFound, "Resource not found")
+	_, err = svc.Content(ctx, owner, noResourceID)
+	wantAppError(t, "no such resource", err, http.StatusNotFound, "Resource not found")
 }

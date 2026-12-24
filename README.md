@@ -22,6 +22,21 @@ What works now:
   type is decided by its first bytes, which must match its extension. The
   owner and editors upload and delete files; every member sees the list.
   Deleting a file, or its whole workspace, deletes it from the disk too.
+- Text extraction, in the background: a moment after an upload, the text of
+  a PDF, TXT or MD file is saved as HTML, and its `extractionStatus` becomes
+  `done`, or `failed` with a short reason (like "This file could not be
+  read"). A PDF of scanned pages is `done` too, without text (`hasText`
+  false): Gemini can still read it. Images have no text: they stay
+  `skipped`. A PDF is read up to 500 pages and a file up to 1,000,000
+  characters; a longer one is cut there. `GET /resources/:id/content` gives
+  all this, with the HTML; while the file is `pending` or `processing`, the
+  frontend asks again every 2–3 seconds.
+- Gemini copies: with `GEMINI_API_KEY` set, every uploaded file is also sent
+  to the Gemini Files API, which keeps it for 48 hours. The AI features of
+  later days ask for a fresh copy before each prompt. Deleting a file, or its
+  workspace, deletes its Gemini copy too. Without a key the server still
+  runs and extracts the text; only the Gemini steps are skipped, and
+  `aiReady` stays false.
 - Resource groups: named sets of a workspace's files, like "Week 1". A file
   can be in many groups. The owner and editors make, rename and delete
   groups and choose their files; every member sees them. Deleting a group
@@ -41,9 +56,20 @@ macOS. `make` needs GNU make; each step also shows the command without it.
 
 1. Make your settings file, then put two random strings in
    `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` (the comments in it say how).
+   For the Gemini steps, also put your API key from Google AI Studio (it
+   starts with `AIza`) in `GEMINI_API_KEY`; without one, they are skipped.
 
    ```bash
    cp .env.example .env
+   ```
+
+   To check the key and `GEMINI_MODEL`, run the check command. It uploads a
+   tiny text file to Gemini, asks the model one question about it, prints
+   the answer ("Baku"), and deletes the file again: one upload and one
+   question of the free tier's limits.
+
+   ```bash
+   go run ./cmd/aicheck
    ```
 
 2. Start Postgres and Redis.
@@ -97,6 +123,15 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 ./...
    ```
 
+   No test talks to the real Gemini API, except one that you start on
+   purpose, with `GEMINI_API_KEY` in the shell: it uploads a tiny file,
+   checks it, and deletes it.
+
+   ```bash
+   set -a; . ./.env; set +a
+   RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/
+   ```
+
 ## Routes
 
 All paths but `/health` start with `/api/v1`. A protected route needs the
@@ -136,6 +171,7 @@ limit of 100 requests per minute per IP.
 | PUT | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
 | POST | `/api/v1/resources/upload?workspaceId=` | protected | 300 per minute, and 30 per hour, per user |
 | GET | `/api/v1/resources?workspaceId=` | protected | 300 per minute per user |
+| GET | `/api/v1/resources/:id/content` | protected | 300 per minute per user |
 | DELETE | `/api/v1/resources/:id` | protected | 300 per minute per user |
 | POST | `/api/v1/resource-groups` | protected | 300 per minute per user |
 | GET | `/api/v1/resource-groups?workspaceId=` | protected | 300 per minute per user |

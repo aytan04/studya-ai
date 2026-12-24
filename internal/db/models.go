@@ -91,19 +91,21 @@ type QuizQuestion struct {
 }
 
 type Resource struct {
-	ID               int64      `json:"id"`
-	WorkspaceID      int64      `json:"workspaceId"`
-	UploadedByID     *int64     `json:"uploadedById"`
-	OriginalName     string     `json:"originalName"`
-	FilePath         string     `json:"filePath"`
-	MimeType         string     `json:"mimeType"`
-	SizeBytes        int64      `json:"sizeBytes"`
-	GeminiFileName   *string    `json:"geminiFileName"`
-	GeminiFileUri    *string    `json:"geminiFileUri"`
-	GeminiExpiresAt  *time.Time `json:"geminiExpiresAt"`
-	ContentHtml      *string    `json:"contentHtml"`
-	ExtractionStatus string     `json:"extractionStatus"`
-	CreatedAt        time.Time  `json:"createdAt"`
+	ID                  int64      `json:"id"`
+	WorkspaceID         int64      `json:"workspaceId"`
+	UploadedByID        *int64     `json:"uploadedById"`
+	OriginalName        string     `json:"originalName"`
+	FilePath            string     `json:"filePath"`
+	MimeType            string     `json:"mimeType"`
+	SizeBytes           int64      `json:"sizeBytes"`
+	GeminiFileName      *string    `json:"geminiFileName"`
+	GeminiFileUri       *string    `json:"geminiFileUri"`
+	GeminiExpiresAt     *time.Time `json:"geminiExpiresAt"`
+	ContentHtml         *string    `json:"contentHtml"`
+	ExtractionStatus    string     `json:"extractionStatus"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	ExtractionError     *string    `json:"extractionError"`
+	ProcessingStartedAt *time.Time `json:"processingStartedAt"`
 }
 
 type ResourceGroup struct {

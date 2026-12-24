@@ -13,12 +13,14 @@ import (
 	"github.com/go-redis/redis_rate/v10"
 	"github.com/joho/godotenv"
 
+	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/storage"
 )
@@ -72,6 +74,34 @@ func run() error {
 	defer rdb.Close()
 	logger.Info("connected to redis")
 
+	// One Gemini client for the whole app. Without a key it sends nothing:
+	// the Gemini steps are skipped, and the text of PDF and text files is
+	// extracted all the same.
+	gemini, err := ai.NewGemini(ctx, cfg.GeminiAPIKey, cfg.GeminiModel, logger)
+	if err != nil {
+		return err
+	}
+	if gemini.Configured() {
+		logger.Info("gemini ready", "model", gemini.Model())
+	} else {
+		logger.Warn("GEMINI_API_KEY is not set: the Gemini steps are skipped, and text extraction still works")
+	}
+
+	// The processor works on each uploaded file in the background. Its
+	// context never ends, so Ctrl+C does not cut its jobs short: the deferred
+	// Stop lets them finish first. It runs before the defers above, so the
+	// database and Redis are still there for the jobs.
+	processor := resource.NewProcessor(resource.NewRepository(pool), uploads, gemini, logger, cfg.AIWorkers)
+	processor.Start(context.Background())
+	defer func() {
+		logger.Info("stopping the processor, waiting up to 10s for its jobs")
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := processor.Stop(stopCtx); err != nil {
+			logger.Warn("the processor's jobs did not end in time; their files are taken again at the next start")
+		}
+	}()
+
 	router := server.NewRouter(server.Deps{
 		Config:     cfg,
 		Logger:     logger,
@@ -84,6 +114,7 @@ func run() error {
 		Mailer:     mail.NewSender(cfg, logger),
 		Google:     auth.NewHTTPGoogleVerifier(cfg.GoogleClientID),
 		Storage:    uploads,
+		Processor:  processor,
 		Redis:      rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,

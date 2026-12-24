@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -161,6 +162,64 @@ func TestRowsHoldNoInternalColumns(t *testing.T) {
 			}
 		}
 	}
+	// The content's row and answer hold the text, but never where the file
+	// is, or the Gemini copy: ai_ready is worked out in the query.
+	for _, row := range []reflect.Type{
+		reflect.TypeFor[db.GetResourceContentForUserRow](),
+		reflect.TypeFor[ContentResponse](),
+	} {
+		for _, internal := range []string{"FilePath", "GeminiFileName", "GeminiFileUri", "GeminiExpiresAt"} {
+			if _, ok := row.FieldByName(internal); ok {
+				t.Errorf("%s has the field %s", row.Name(), internal)
+			}
+		}
+	}
+}
+
+// GetResourceContentForUser finds the resource for a member, with their role,
+// and works out ai_ready from the Gemini copy: no copy, an expired one, a
+// live one. For a user who is not in the workspace, there is no row.
+func TestGetResourceContentForUserWithPostgres(t *testing.T) {
+	tx := testTx(t)
+	q := db.New(tx)
+	ctx := context.Background()
+	w := newRoleWorkspace(t, q)
+	r := insertResource(t, q, w.ws, w.editor, "cells.pdf", "1/cells.pdf")
+	if _, err := tx.Exec(ctx, "UPDATE resources SET extraction_status = 'failed', extraction_error = $2, content_html = '<p>x</p>' WHERE id = $1",
+		r.ID, reasonUnreadable); err != nil {
+		t.Fatal(err)
+	}
+	get := func(userID int64) (db.GetResourceContentForUserRow, error) {
+		return q.GetResourceContentForUser(ctx, db.GetResourceContentForUserParams{ID: r.ID, UserID: userID})
+	}
+
+	got, err := get(w.member)
+	if err != nil || got.ID != r.ID || got.OriginalName != "cells.pdf" || got.MimeType != "application/pdf" ||
+		got.ExtractionStatus != statusFailed || deref(got.ExtractionError) != reasonUnreadable ||
+		deref(got.ContentHtml) != "<p>x</p>" || got.Role != string(workspace.RoleMember) || got.AiReady {
+		t.Fatalf("for the member: %+v, %v", got, err)
+	}
+	if _, err := get(w.outsider); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("for the outsider: %v, want no rows", err)
+	}
+
+	name, uri := "files/abc", "https://gemini.test/files/abc"
+	for _, c := range []struct {
+		label   string
+		expires time.Time
+		want    bool
+	}{
+		{"an expired copy", time.Now().Add(-time.Minute), false},
+		{"a live copy", time.Now().Add(time.Hour), true},
+	} {
+		if _, err := tx.Exec(ctx, "UPDATE resources SET gemini_file_name = $2, gemini_file_uri = $3, gemini_expires_at = $4 WHERE id = $1",
+			r.ID, name, uri, c.expires); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := get(w.owner); err != nil || got.AiReady != c.want || got.Role != string(workspace.RoleOwner) {
+			t.Errorf("%s: %+v, %v; want ai_ready %v", c.label, got, err, c.want)
+		}
+	}
 }
 
 // CreateResource stores what it gets, the key in file_path. ListResources
@@ -295,9 +354,17 @@ func TestDeleteResourceWithPostgres(t *testing.T) {
 		t.Fatal("a refused delete deleted the resource")
 	}
 
-	key, err := q.DeleteResource(ctx, db.DeleteResourceParams{ID: r.ID, WorkspaceID: w.ws, UserID: w.editor})
-	if err != nil || key != "1/a.pdf" {
-		t.Errorf("the editor's delete: got %q, %v; want the key 1/a.pdf", key, err)
+	// The delete returns the Gemini copy too, for the service to delete it.
+	name, uri, expires := "files/abc-123", "https://gemini.test/files/abc-123", time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
+	if n, err := q.SaveResourceGeminiFile(ctx, db.SaveResourceGeminiFileParams{
+		ID: r.ID, GeminiFileName: &name, GeminiFileUri: &uri, GeminiExpiresAt: &expires,
+	}); n != 1 || err != nil {
+		t.Fatalf("save a Gemini copy: %d rows, %v", n, err)
+	}
+	row, err := q.DeleteResource(ctx, db.DeleteResourceParams{ID: r.ID, WorkspaceID: w.ws, UserID: w.editor})
+	if err != nil || row.FilePath != "1/a.pdf" || row.GeminiFileName == nil || *row.GeminiFileName != name ||
+		row.GeminiExpiresAt == nil || !row.GeminiExpiresAt.Equal(expires) {
+		t.Errorf("the editor's delete: got %+v, %v; want the key 1/a.pdf and the Gemini copy", row, err)
 	}
 	for _, c := range []struct {
 		table, column string

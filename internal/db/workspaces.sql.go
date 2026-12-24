@@ -250,27 +250,34 @@ func (q *Queries) ListRecentActivity(ctx context.Context, arg ListRecentActivity
 }
 
 const listWorkspaceFileKeys = `-- name: ListWorkspaceFileKeys :many
-SELECT file_path FROM resources
+SELECT file_path, gemini_file_name, gemini_expires_at FROM resources
 WHERE workspace_id = $1
 ORDER BY id
 `
 
-// ListWorkspaceFileKeys returns the storage key (file_path) of every file of
-// the workspace, for deleting the files once their rows are gone. It checks no
-// permission: call it after LockWorkspaceForDelete, in the same transaction.
-func (q *Queries) ListWorkspaceFileKeys(ctx context.Context, workspaceID int64) ([]string, error) {
+type ListWorkspaceFileKeysRow struct {
+	FilePath        string     `json:"filePath"`
+	GeminiFileName  *string    `json:"geminiFileName"`
+	GeminiExpiresAt *time.Time `json:"geminiExpiresAt"`
+}
+
+// ListWorkspaceFileKeys returns the storage key (file_path) and the Gemini
+// copy (NULL: none) of every file of the workspace, for deleting them once
+// their rows are gone. It checks no permission: call it after
+// LockWorkspaceForDelete, in the same transaction.
+func (q *Queries) ListWorkspaceFileKeys(ctx context.Context, workspaceID int64) ([]ListWorkspaceFileKeysRow, error) {
 	rows, err := q.db.Query(ctx, listWorkspaceFileKeys, workspaceID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListWorkspaceFileKeysRow{}
 	for rows.Next() {
-		var file_path string
-		if err := rows.Scan(&file_path); err != nil {
+		var i ListWorkspaceFileKeysRow
+		if err := rows.Scan(&i.FilePath, &i.GeminiFileName, &i.GeminiExpiresAt); err != nil {
 			return nil, err
 		}
-		items = append(items, file_path)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

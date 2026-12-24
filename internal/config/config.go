@@ -42,9 +42,15 @@ type Config struct {
 	TrustedProxies   []string `env:"TRUSTED_PROXIES" envSeparator:","`
 	RateLimitEnabled bool     `env:"RATE_LIMIT_ENABLED" envDefault:"true"`
 
-	// AI (used from Day 11).
+	// AI (Day 11). GeminiAPIKey is the API key from Google AI Studio. Load
+	// requires it in production. In development it may be empty: then the
+	// Gemini steps are skipped, and only text files get their text.
+	// GeminiModel is a stable model of the free tier: preview models have
+	// stricter limits, and Google shuts them down sooner. AIWorkers is how
+	// many files the processor works on at the same time. Load checks both.
 	GeminiAPIKey string `env:"GEMINI_API_KEY"`
-	GeminiModel  string `env:"GEMINI_MODEL" envDefault:"gemini-3.1-flash-lite-preview"`
+	GeminiModel  string `env:"GEMINI_MODEL" envDefault:"gemini-3.1-flash-lite"`
+	AIWorkers    int    `env:"AI_WORKERS" envDefault:"2"`
 
 	// Mail (Day 5). Load requires the API key and the sender in production.
 	BrevoAPIKey   string `env:"BREVO_API_KEY"`
@@ -87,14 +93,16 @@ func (c *Config) validate() error {
 	if c.JWTAccessSecret == c.JWTRefreshSecret {
 		return errors.New("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different")
 	}
-	// Mail and Google sign-in may be unset in development. In production, fail
-	// here at startup rather than at the first email or Google sign-in.
+	// Mail, Google sign-in and Gemini may be unset in development. In
+	// production, fail here at startup rather than at the first email, Google
+	// sign-in or upload.
 	if c.IsProduction() {
 		var missing []string
 		for _, v := range []struct{ name, value string }{
 			{"BREVO_API_KEY", c.BrevoAPIKey},
 			{"MAIL_FROM_EMAIL", c.MailFromEmail},
 			{"GOOGLE_CLIENT_ID", c.GoogleClientID},
+			{"GEMINI_API_KEY", c.GeminiAPIKey},
 		} {
 			if v.value == "" {
 				missing = append(missing, v.name)
@@ -110,7 +118,28 @@ func (c *Config) validate() error {
 	if err := validateTrustedProxies(c.TrustedProxies); err != nil {
 		return err
 	}
+	if err := validateAI(c.GeminiModel, c.AIWorkers); err != nil {
+		return err
+	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
+}
+
+// maxAIWorkers is the largest AI_WORKERS that Load takes. The free tier
+// allows only a few requests a minute, so more workers would only reach its
+// limits sooner.
+const maxAIWorkers = 10
+
+// validateAI checks the AI settings. As with UPLOAD_DIR, an empty
+// GEMINI_MODEL= gets the default, so model is only empty here when it is
+// made of spaces.
+func validateAI(model string, workers int) error {
+	if strings.TrimSpace(model) == "" {
+		return errors.New("GEMINI_MODEL must not be empty")
+	}
+	if workers < 1 || workers > maxAIWorkers {
+		return fmt.Errorf("AI_WORKERS must be between 1 and %d, got %d", maxAIWorkers, workers)
+	}
+	return nil
 }
 
 // validateAllowedOrigins checks that each origin is written exactly as a browser
