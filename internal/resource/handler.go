@@ -102,6 +102,36 @@ func (h *Handler) List(c *gin.Context) {
 	response.OK(c, list)
 }
 
+// Content handles GET /resources/:id/content.
+//
+//	@Summary		Get a file's text
+//	@Description	How the extraction of the file's text went, and the text as HTML (escaped: safe to show). html is null until extractionStatus is "done", and for a file without text, like an image or a PDF of scanned pages: hasText tells which. extractionError is the reason when extractionStatus is "failed". aiReady is true when the AI features can use the file. Any member may see it. While extractionStatus is "pending" or "processing", poll this route every 2–3 seconds.
+//	@Tags			resources
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path		int	true	"Resource id"
+//	@Success		200	{object}	response.Envelope{data=ContentResponse}
+//	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
+//	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
+//	@Failure		404	{object}	response.Failure	"No such resource, or the user is not in its workspace: the two look the same"
+//	@Failure		429	{object}	response.Failure	"Too many requests"
+//	@Failure		500	{object}	response.Failure
+//	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
+//	@Router			/resources/{id}/content [get]
+func (h *Handler) Content(c *gin.Context) {
+	id, err := httpx.ParamID(c, "id")
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	content, err := h.svc.Content(c.Request.Context(), auth.MustCurrentUser(c).UserID, id)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+	response.OK(c, content)
+}
+
 // Delete handles DELETE /resources/:id.
 //
 //	@Summary		Delete a file

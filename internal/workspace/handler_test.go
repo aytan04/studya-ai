@@ -60,7 +60,7 @@ func newTestAPI(t *testing.T, repo Repository) testAPI {
 	r.Use(middleware.ErrorHandler())
 	logger := slog.New(slog.DiscardHandler)
 	authn := auth.NewAuthenticator(tokens, notRevoked{}, logger)
-	RegisterRoutes(r, NewHandler(NewService(repo, files, logger)), gin.HandlersChain{authn.RequireAuth()})
+	RegisterRoutes(r, NewHandler(NewService(repo, files, nil, logger)), gin.HandlersChain{authn.RequireAuth()})
 	return testAPI{r: r, tokens: tokens, files: files}
 }
 

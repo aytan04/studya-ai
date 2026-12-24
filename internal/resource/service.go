@@ -17,7 +17,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
+	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/storage"
@@ -33,23 +35,30 @@ type Repository interface {
 	Create(ctx context.Context, p db.CreateResourceParams) (db.ListResourcesRow, error)
 	List(ctx context.Context, workspaceID int64) ([]db.ListResourcesRow, error)
 	GetForUser(ctx context.Context, id, userID int64) (db.GetResourceForUserRow, error)
-	Delete(ctx context.Context, id, workspaceID, userID int64) (string, error)
+	GetContentForUser(ctx context.Context, id, userID int64) (db.GetResourceContentForUserRow, error)
+	// Delete returns the deleted file's storage key and Gemini copy.
+	Delete(ctx context.Context, id, workspaceID, userID int64) (db.DeleteResourceRow, error)
 }
 
 // maxResources is how many files one workspace may hold.
 const maxResources = 200
 
-// Service serves resources. Every method checks access first.
+// Service serves resources. Every method checks access first, except
+// EnsureGeminiFile, whose caller has checked it.
 type Service struct {
 	repo     Repository
 	files    storage.Storage
+	proc     *Processor // the work in the background; nil (in tests): none
 	access   *workspace.Access
 	logger   *slog.Logger
 	maxBytes int64 // the most one file may hold: config.MaxUploadBytes
 }
 
-func NewService(repo Repository, files storage.Storage, logger *slog.Logger, maxBytes int64) *Service {
-	return &Service{repo: repo, files: files, access: workspace.NewAccess(repo), logger: logger, maxBytes: maxBytes}
+// NewService returns the service. proc does the work on each new resource in
+// the background, and keeps the Gemini copies; with a nil proc there is no
+// such work.
+func NewService(repo Repository, files storage.Storage, proc *Processor, logger *slog.Logger, maxBytes int64) *Service {
+	return &Service{repo: repo, files: files, proc: proc, access: workspace.NewAccess(repo), logger: logger, maxBytes: maxBytes}
 }
 
 // Upload saves the file r holds, called originalName by the client, in the
@@ -68,6 +77,8 @@ func NewService(repo Repository, files storage.Storage, logger *slog.Logger, max
 //     is checked to be UTF-8 on the way.
 //  5. The row, with the key in file_path. If the insert fails, the file is
 //     deleted again: no file may stay on the disk without its row.
+//  6. The processor is asked to work on the new resource (its text and its
+//     Gemini copy), in the background: the answer does not wait for it.
 func (s *Service) Upload(ctx context.Context, userID, workspaceID int64, originalName string, r io.Reader) (ResourceResponse, error) {
 	if _, err := s.access.Require(ctx, userID, workspaceID, workspace.PermEdit); err != nil {
 		return ResourceResponse{}, err
@@ -116,6 +127,9 @@ func (s *Service) Upload(ctx context.Context, userID, workspaceID int64, origina
 		s.removeFile(ctx, key, "the upload's row could not be inserted", "workspace_id", workspaceID)
 		return ResourceResponse{}, createError(workspaceID, err)
 	}
+	if s.proc != nil {
+		s.proc.Enqueue(row.ID)
+	}
 	return toResponse(row), nil
 }
 
@@ -132,14 +146,34 @@ func (s *Service) List(ctx context.Context, userID, workspaceID int64) ([]Resour
 	return toResponses(rows), nil
 }
 
-// Delete deletes the resource: its row first, then its file. The owner and
-// editors may. Its links to workbenches and groups go with the row (ON DELETE
-// CASCADE).
+// Content returns what GET /resources/:id/content shows: how the extraction
+// of the resource's text went, its HTML, and whether the AI features can use
+// it. Every member of its workspace may see it. It uses the child-row
+// pattern: one query finds the resource and the user's role together, so a
+// resource that does not exist and one in another workspace get the same 404
+// "Resource not found".
+func (s *Service) Content(ctx context.Context, userID, id int64) (ContentResponse, error) {
+	row, err := s.repo.GetContentForUser(ctx, id, userID)
+	if err != nil {
+		return ContentResponse{}, notFound(fmt.Errorf("get the content of resource %d for user %d: %w", id, userID, err))
+	}
+	if err := workspace.CheckRole(workspace.Role(row.Role), workspace.PermView); err != nil {
+		return ContentResponse{}, err
+	}
+	return toContentResponse(row), nil
+}
+
+// Delete deletes the resource: its row first, then its file, then its Gemini
+// copy. The owner and editors may. Its links to workbenches and groups go
+// with the row (ON DELETE CASCADE).
 //
-// The row goes first, in one query that also gives the file's key. If the
-// file then cannot be deleted, a warning with the resource's id is logged,
-// and the delete still succeeds: a file left on the disk without a row is
-// better than a row that points to no file.
+// The row goes first, in one query that also gives the file's key and the
+// Gemini copy. If the file then cannot be deleted, a warning with the
+// resource's id is logged, and the delete still succeeds: a file left on the
+// disk without a row is better than a row that points to no file. The
+// Gemini copy, if it has not expired yet, is deleted in the background, so
+// the answer does not wait for Gemini; if that fails, Gemini deletes it
+// after 48 hours anyway.
 func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	r, err := s.repo.GetForUser(ctx, id, userID)
 	if err != nil {
@@ -148,14 +182,29 @@ func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	if err := workspace.CheckRole(workspace.Role(r.Role), workspace.PermEdit); err != nil {
 		return err
 	}
-	key, err := s.repo.Delete(ctx, id, r.WorkspaceID, userID)
+	row, err := s.repo.Delete(ctx, id, r.WorkspaceID, userID)
 	if err != nil {
 		return notFound(fmt.Errorf("delete resource %d: %w", id, err))
 	}
-	// TODO(day 11): also delete the file's copy in the Gemini Files API
-	// (gemini_file_name) here. DeleteResource must then return it too.
-	s.removeFile(ctx, key, "the resource is deleted, but its file is not", "resource_id", id)
+	s.removeFile(ctx, row.FilePath, "the resource is deleted, but its file is not", "resource_id", id)
+	if name, ok := liveCopy(row.GeminiFileName, row.GeminiExpiresAt, time.Now()); ok && s.proc != nil {
+		s.proc.DeleteCopies(ctx, []string{name}, "resource_id", id)
+	}
 	return nil
+}
+
+// EnsureGeminiFile returns a Gemini copy of the resource's file that lasts at
+// least an hour more: the copy it has, or a new one, uploaded from the
+// storage. The features that ask Gemini about a resource (questions on day
+// 12, chat on day 18) call it before each prompt, after they have checked
+// that the user may see the resource. It returns ai.ErrNotConfigured without
+// a key, ErrNotFound for a resource that is gone, and otherwise the errors of
+// package ai: the caller's service maps them.
+func (s *Service) EnsureGeminiFile(ctx context.Context, res Resource) (ai.FileRef, error) {
+	if s.proc == nil {
+		return ai.FileRef{}, ai.ErrNotConfigured
+	}
+	return s.proc.EnsureGeminiFile(ctx, res)
 }
 
 // removeFile deletes the file under key, after its row is gone, or when its

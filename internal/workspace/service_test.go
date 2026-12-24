@@ -34,8 +34,10 @@ type fakeRepository struct {
 	counts     map[int64]db.GetWorkspaceCountsRow
 	activity   map[int64][]db.ListRecentActivityRow
 	fileKeys   map[int64][]string // workspace id → the storage keys of its files
-	fail       map[string]error
-	lastID     int64
+	// storage key → that file's Gemini copy (GeminiFileName, GeminiExpiresAt)
+	copies map[string]db.ListWorkspaceFileKeysRow
+	fail   map[string]error
+	lastID int64
 
 	activityLimit int32 // what ListRecentActivity was last asked for
 }
@@ -163,7 +165,7 @@ func (f *fakeRepository) UpdateName(_ context.Context, workspaceID, userID int64
 
 // Delete checks the owner as the SQL does, deletes the members with the
 // workspace, as the CASCADE does, and returns the keys of its files.
-func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) ([]string, error) {
+func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) ([]db.ListWorkspaceFileKeysRow, error) {
 	if err := f.fail["Delete"]; err != nil {
 		return nil, err
 	}
@@ -177,9 +179,16 @@ func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) (
 			delete(f.roles, m)
 		}
 	}
-	keys := f.fileKeys[workspaceID]
+	var files []db.ListWorkspaceFileKeysRow
+	for _, key := range f.fileKeys[workspaceID] {
+		row := db.ListWorkspaceFileKeysRow{FilePath: key}
+		if g, ok := f.copies[key]; ok {
+			row.GeminiFileName, row.GeminiExpiresAt = g.GeminiFileName, g.GeminiExpiresAt
+		}
+		files = append(files, row)
+	}
 	delete(f.fileKeys, workspaceID)
-	return keys, nil
+	return files, nil
 }
 
 // fakeStorage records the files the service deletes. A key in fail cannot be
@@ -217,7 +226,7 @@ func (f *fakeStorage) Delete(_ context.Context, key string) error {
 // newTestService is NewService on repo, with a fakeStorage and a logger that
 // drops everything.
 func newTestService(repo *fakeRepository) *Service {
-	return NewService(repo, &fakeStorage{repo: repo}, slog.New(slog.DiscardHandler))
+	return NewService(repo, &fakeStorage{repo: repo}, nil, slog.New(slog.DiscardHandler))
 }
 
 const (
@@ -420,7 +429,7 @@ func TestDeleteDeletesTheFiles(t *testing.T) {
 	repo.fileKeys[workspaceID] = keys
 	files := &fakeStorage{repo: repo, fail: map[string]error{"100/b.png": errors.New("permission denied")}}
 	var logs bytes.Buffer
-	s := NewService(repo, files, slog.New(slog.NewTextHandler(&logs, nil)))
+	s := NewService(repo, files, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	ctx := context.Background()
 
 	wantError(t, "editor", s.Delete(ctx, editor, workspaceID), http.StatusForbidden, msgForbidden)
@@ -476,5 +485,43 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 			}
 			wantError(t, label, err, http.StatusInternalServerError, "Internal server error")
 		}
+	}
+}
+
+// fakeCopies records what DeleteCopies gets.
+type fakeCopies struct {
+	names []string
+	args  []any
+}
+
+func (f *fakeCopies) DeleteCopies(_ context.Context, names []string, args ...any) {
+	f.names = append(f.names, names...)
+	f.args = args
+}
+
+// Delete hands the files' Gemini copies to be deleted, those that have not
+// expired yet, and only once the rows are gone; a refused delete hands none.
+func TestDeleteDeletesTheGeminiCopies(t *testing.T) {
+	repo := newFakeRepository()
+	repo.fileKeys[workspaceID] = []string{"100/a.pdf", "100/b.png", "100/c.txt"}
+	a, b := "files/a", "files/b"
+	later, earlier := time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
+	repo.copies = map[string]db.ListWorkspaceFileKeysRow{
+		"100/a.pdf": {GeminiFileName: &a, GeminiExpiresAt: &later},
+		"100/b.png": {GeminiFileName: &b, GeminiExpiresAt: &earlier}, // expired: gone already
+	}
+	copies := &fakeCopies{}
+	s := NewService(repo, &fakeStorage{repo: repo}, copies, slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+
+	wantError(t, "editor", s.Delete(ctx, editor, workspaceID), http.StatusForbidden, msgForbidden)
+	if len(copies.names) != 0 {
+		t.Fatalf("a refused delete handed the copies %v", copies.names)
+	}
+	if err := s.Delete(ctx, owner, workspaceID); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(copies.names, []string{"files/a"}) || !slices.Equal(copies.args, []any{"workspace_id", int64(workspaceID)}) {
+		t.Errorf("DeleteCopies got %v with %v, want [files/a] with [workspace_id %d]", copies.names, copies.args, workspaceID)
 	}
 }

@@ -29,7 +29,7 @@ func TestInvitesWithPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspaceService := workspace.NewService(workspace.NewRepository(tx), files, slog.New(slog.DiscardHandler))
+	workspaceService := workspace.NewService(workspace.NewRepository(tx), files, nil, slog.New(slog.DiscardHandler))
 	workspace.RegisterRoutes(api.r, workspace.NewHandler(workspaceService), api.signedIn)
 
 	ownerEmail := randomEmail()

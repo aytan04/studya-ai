@@ -44,6 +44,43 @@ func toResponse(r db.ListResourcesRow) ResourceResponse {
 	}
 }
 
+// ContentResponse is the answer of GET /resources/:id/content: how the
+// extraction of the file's text went, and the text as HTML. HTML is null
+// until the extraction is done, and for a file without text (an image, a PDF
+// of scanned pages): HasText tells which. ExtractionError is the reason of a
+// 'failed' one, for the user to read. AIReady: the file has a Gemini copy
+// that has not expired, so the AI features can use it. Like
+// ResourceResponse, it never holds where the file is, or the Gemini copy.
+type ContentResponse struct {
+	ID               int64   `json:"id"`
+	OriginalName     string  `json:"originalName"`
+	MimeType         string  `json:"mimeType"`
+	ExtractionStatus string  `json:"extractionStatus"`
+	ExtractionError  *string `json:"extractionError"`
+	HasText          bool    `json:"hasText"`
+	HTML             *string `json:"html"`
+	AIReady          bool    `json:"aiReady"`
+}
+
+// toContentResponse gives the HTML only once the extraction is done, and
+// never as "": a file without text has null.
+func toContentResponse(r db.GetResourceContentForUserRow) ContentResponse {
+	var html *string
+	if r.ExtractionStatus == statusDone && r.ContentHtml != nil && *r.ContentHtml != "" {
+		html = r.ContentHtml
+	}
+	return ContentResponse{
+		ID:               r.ID,
+		OriginalName:     r.OriginalName,
+		MimeType:         r.MimeType,
+		ExtractionStatus: r.ExtractionStatus,
+		ExtractionError:  r.ExtractionError,
+		HasText:          html != nil,
+		HTML:             html,
+		AIReady:          r.AiReady,
+	}
+}
+
 // toResponses never returns nil, so no resources go out as [], not null.
 func toResponses(rows []db.ListResourcesRow) []ResourceResponse {
 	list := make([]ResourceResponse, 0, len(rows))

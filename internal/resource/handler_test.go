@@ -179,6 +179,50 @@ func TestUploadAnswersTheResource(t *testing.T) {
 	}
 }
 
+// GET /resources/:id/content answers any member with the file's content, in
+// exactly the fields the frontend reads: never where the file is, or its
+// Gemini copy. For anyone else, the file does not exist.
+func TestContentRoute(t *testing.T) {
+	repo := newFakeRepository()
+	done := repo.add(workspaceID, "cells.pdf", "100/cells.pdf")
+	html := "<section data-page=\"1\"><p>Cells</p></section>"
+	repo.setContent(done, statusDone, &html, nil, true)
+	pending := repo.add(workspaceID, "later.pdf", "100/later.pdf")
+	api := newTestAPI(t, repo)
+	get := func(userID, id int64) (int, []byte, map[string]any) {
+		t.Helper()
+		status, body := api.call(t, userID, http.MethodGet, fmt.Sprintf("/resources/%d/content", id), "", nil)
+		var got success[map[string]any]
+		if status == http.StatusOK {
+			decode(t, body, &got)
+		}
+		return status, body, got.Data
+	}
+
+	want := []string{"aiReady", "extractionError", "extractionStatus", "hasText", "html", "id", "mimeType", "originalName"}
+	for _, userID := range []int64{owner, member} {
+		status, body, data := get(userID, done)
+		if keys := slices.Sorted(maps.Keys(data)); status != http.StatusOK || !slices.Equal(keys, want) {
+			t.Errorf("user %d: got %d %s, want 200 with the fields %v", userID, status, body, want)
+		}
+		if data["html"] != html || data["hasText"] != true || data["aiReady"] != true || data["extractionError"] != nil ||
+			data["extractionStatus"] != statusDone || data["originalName"] != "cells.pdf" {
+			t.Errorf("user %d: got %v", userID, data)
+		}
+	}
+	if status, body, data := get(member, pending); status != http.StatusOK || data["html"] != nil ||
+		data["hasText"] != false || data["aiReady"] != false || data["extractionStatus"] != statusPending {
+		t.Errorf("a pending file: got %d %s, want 200 with html null", status, body)
+	}
+
+	status, body, _ := get(outsider, done)
+	wantFailure(t, "the outsider", status, body, http.StatusNotFound, "Resource not found", "")
+	status, body, _ = get(owner, noResourceID)
+	wantFailure(t, "no such resource", status, body, http.StatusNotFound, "Resource not found", "")
+	status, body = api.call(t, owner, http.MethodGet, "/resources/abc/content", "", nil)
+	wantFailure(t, "a bad id", status, body, http.StatusBadRequest, "Invalid id", "")
+}
+
 // The file is the first part named "file" that has a file name. Other parts
 // are skipped; with none such, or a body that is not multipart, it is 400.
 func TestUploadNeedsAFile(t *testing.T) {
@@ -418,6 +462,7 @@ func TestResourceRoutesNeedAToken(t *testing.T) {
 	for _, r := range []struct{ method, path string }{
 		{http.MethodPost, "/resources/upload?" + ws},
 		{http.MethodGet, "/resources?" + ws},
+		{http.MethodGet, "/resources/1/content"},
 		{http.MethodDelete, "/resources/1"},
 	} {
 		req := httptest.NewRequest(r.method, r.path, strings.NewReader(body))

@@ -76,10 +76,11 @@ WHERE id = sqlc.arg(id) AND owner_id = sqlc.arg(owner_id)
 FOR UPDATE;
 
 -- name: ListWorkspaceFileKeys :many
--- ListWorkspaceFileKeys returns the storage key (file_path) of every file of
--- the workspace, for deleting the files once their rows are gone. It checks no
--- permission: call it after LockWorkspaceForDelete, in the same transaction.
-SELECT file_path FROM resources
+-- ListWorkspaceFileKeys returns the storage key (file_path) and the Gemini
+-- copy (NULL: none) of every file of the workspace, for deleting them once
+-- their rows are gone. It checks no permission: call it after
+-- LockWorkspaceForDelete, in the same transaction.
+SELECT file_path, gemini_file_name, gemini_expires_at FROM resources
 WHERE workspace_id = sqlc.arg(workspace_id)
 ORDER BY id;
 

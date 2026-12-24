@@ -23,5 +23,10 @@ func RegisterRoutes(r gin.IRouter, h *Handler, protected gin.HandlersChain, uplo
 	g := r.Group("/resources", protected...)
 	g.POST("/upload", uploadLimit, middleware.BodyLimit(h.svc.maxBytes+formOverhead), h.Upload)
 	g.GET("", h.List)
+	// While a file's extractionStatus is pending or processing, the frontend
+	// polls this route: 2–3 seconds between polls is enough, as most files
+	// are done in a few seconds. It counts against the rate limits like any
+	// other request.
+	g.GET("/:id/content", h.Content)
 	g.DELETE("/:id", h.Delete)
 }

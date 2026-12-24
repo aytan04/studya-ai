@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/aytan04/studya/internal/db"
@@ -23,8 +24,16 @@ type Repository interface {
 	GetCounts(ctx context.Context, workspaceID int64) (db.GetWorkspaceCountsRow, error)
 	ListRecentActivity(ctx context.Context, workspaceID int64, limit int32) ([]db.ListRecentActivityRow, error)
 	UpdateName(ctx context.Context, workspaceID, userID int64, name string) (db.Workspace, error)
-	// Delete returns the storage keys of the deleted workspace's files.
-	Delete(ctx context.Context, workspaceID, ownerID int64) ([]string, error)
+	// Delete returns the storage key and the Gemini copy of each of the
+	// deleted workspace's files.
+	Delete(ctx context.Context, workspaceID, ownerID int64) ([]db.ListWorkspaceFileKeysRow, error)
+}
+
+// GeminiCopies deletes the Gemini copies of files whose rows are gone, in the
+// background: resource.Processor does. It is an interface so that this
+// package needs no import of package resource, which imports this one.
+type GeminiCopies interface {
+	DeleteCopies(ctx context.Context, names []string, args ...any)
 }
 
 // recentActivityLimit is how many of the newest things Overview lists.
@@ -40,11 +49,12 @@ type Service struct {
 	repo   Repository
 	access *Access
 	files  storage.Storage // the uploaded files, which Delete deletes too
+	copies GeminiCopies    // their Gemini copies, which Delete deletes too; nil: none
 	logger *slog.Logger
 }
 
-func NewService(repo Repository, files storage.Storage, logger *slog.Logger) *Service {
-	return &Service{repo: repo, access: NewAccess(repo), files: files, logger: logger}
+func NewService(repo Repository, files storage.Storage, copies GeminiCopies, logger *slog.Logger) *Service {
+	return &Service{repo: repo, access: NewAccess(repo), files: files, copies: copies, logger: logger}
 }
 
 // Create makes a workspace owned by the user, who is its first member. The
@@ -124,33 +134,50 @@ func (s *Service) Rename(ctx context.Context, userID, id int64, name string) (Wo
 }
 
 // Delete deletes the workspace and, by ON DELETE CASCADE, everything in it,
-// and then its uploaded files. Only its owner may.
+// and then its uploaded files and their Gemini copies. Only its owner may.
 //
 // CASCADE deletes the resources' rows, not their files, and once the rows are
 // gone nothing says where the files are: so the repository reads their keys
 // in the transaction of the delete. The files go only after that commits,
 // never before: if the delete fails, every file must still be there. A file
 // that cannot be deleted then stays on the disk without a row, and a warning
-// says so.
+// says so. The Gemini copies that have not expired yet are deleted in the
+// background, so the answer does not wait for Gemini; one that cannot be
+// deleted expires after 48 hours anyway.
 func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	if _, err := s.access.Require(ctx, userID, id, PermManage); err != nil {
 		return err
 	}
-	keys, err := s.repo.Delete(ctx, id, userID)
+	files, err := s.repo.Delete(ctx, id, userID)
 	if err != nil {
 		return notFound(fmt.Errorf("delete workspace %d: %w", id, err))
 	}
-	// TODO(day 11): also delete the files' copies in the Gemini Files API
-	// (gemini_file_name): ListWorkspaceFileKeys must then return those too.
-	for _, key := range keys {
+	var copies []string
+	now := time.Now()
+	for _, f := range files {
 		// WithoutCancel: the client may have gone away by now, and the files
 		// must go all the same.
-		if err := s.files.Delete(context.WithoutCancel(ctx), key); err != nil {
+		if err := s.files.Delete(context.WithoutCancel(ctx), f.FilePath); err != nil {
 			s.logger.WarnContext(ctx, "the workspace is deleted, but one of its files is not",
-				"workspace_id", id, "key", key, "request_id", response.RequestIDFrom(ctx), "error", err)
+				"workspace_id", id, "key", f.FilePath, "request_id", response.RequestIDFrom(ctx), "error", err)
+		}
+		if name, ok := liveCopy(f.GeminiFileName, f.GeminiExpiresAt, now); ok {
+			copies = append(copies, name)
 		}
 	}
+	if s.copies != nil {
+		s.copies.DeleteCopies(ctx, copies, "workspace_id", id)
+	}
 	return nil
+}
+
+// liveCopy is the name of a file's Gemini copy, if it has one that has not
+// expired yet: one worth deleting. (package resource has the same.)
+func liveCopy(name *string, expiresAt *time.Time, now time.Time) (string, bool) {
+	if name == nil || (expiresAt != nil && !expiresAt.After(now)) {
+		return "", false
+	}
+	return *name, true
 }
 
 // get reads the workspace as the user sees it. Require has let them in by

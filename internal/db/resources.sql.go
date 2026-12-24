@@ -10,6 +10,47 @@ import (
 	"time"
 )
 
+const claimResourceForExtraction = `-- name: ClaimResourceForExtraction :one
+UPDATE resources
+SET extraction_status = 'processing', processing_started_at = now()
+WHERE id = $1 AND extraction_status = 'pending'
+RETURNING id, workspace_id, file_path, mime_type, size_bytes, extraction_status,
+          gemini_file_name, gemini_file_uri, gemini_expires_at
+`
+
+type ClaimResourceForExtractionRow struct {
+	ID               int64      `json:"id"`
+	WorkspaceID      int64      `json:"workspaceId"`
+	FilePath         string     `json:"filePath"`
+	MimeType         string     `json:"mimeType"`
+	SizeBytes        int64      `json:"sizeBytes"`
+	ExtractionStatus string     `json:"extractionStatus"`
+	GeminiFileName   *string    `json:"geminiFileName"`
+	GeminiFileUri    *string    `json:"geminiFileUri"`
+	GeminiExpiresAt  *time.Time `json:"geminiExpiresAt"`
+}
+
+// ClaimResourceForExtraction gives a pending resource to one worker: it
+// becomes 'processing', from now. pgx.ErrNoRows: it is not pending (any
+// more), because another worker took it, or it is done, or gone. It returns
+// the columns that GetResourceForProcessing does.
+func (q *Queries) ClaimResourceForExtraction(ctx context.Context, id int64) (ClaimResourceForExtractionRow, error) {
+	row := q.db.QueryRow(ctx, claimResourceForExtraction, id)
+	var i ClaimResourceForExtractionRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.FilePath,
+		&i.MimeType,
+		&i.SizeBytes,
+		&i.ExtractionStatus,
+		&i.GeminiFileName,
+		&i.GeminiFileUri,
+		&i.GeminiExpiresAt,
+	)
+	return i, err
+}
+
 const countResources = `-- name: CountResources :one
 SELECT count(*) FROM resources WHERE workspace_id = $1
 `
@@ -87,7 +128,7 @@ WHERE resources.id = $1 AND resources.workspace_id = $2
       WHERE m.workspace_id = resources.workspace_id AND m.user_id = $3
         AND m.role IN ('owner', 'editor')
   )
-RETURNING file_path
+RETURNING file_path, gemini_file_name, gemini_expires_at
 `
 
 type DeleteResourceParams struct {
@@ -96,17 +137,140 @@ type DeleteResourceParams struct {
 	UserID      int64 `json:"userId"`
 }
 
+type DeleteResourceRow struct {
+	FilePath        string     `json:"filePath"`
+	GeminiFileName  *string    `json:"geminiFileName"`
+	GeminiExpiresAt *time.Time `json:"geminiExpiresAt"`
+}
+
 // DeleteResource deletes the resource, and with it (ON DELETE CASCADE) its
 // links to workbenches and groups, only when the user may edit its workspace
 // (owner or editor: keep this in step with Role.Can), so a bug in Go cannot
-// delete it. It returns the storage key, for deleting the file next.
-// pgx.ErrNoRows means there is no such resource in that workspace, or the user
-// may not delete it.
-func (q *Queries) DeleteResource(ctx context.Context, arg DeleteResourceParams) (string, error) {
+// delete it. It returns the storage key and the Gemini copy (NULL: none),
+// for deleting them next. pgx.ErrNoRows means there is no such resource in
+// that workspace, or the user may not delete it.
+func (q *Queries) DeleteResource(ctx context.Context, arg DeleteResourceParams) (DeleteResourceRow, error) {
 	row := q.db.QueryRow(ctx, deleteResource, arg.ID, arg.WorkspaceID, arg.UserID)
-	var file_path string
-	err := row.Scan(&file_path)
-	return file_path, err
+	var i DeleteResourceRow
+	err := row.Scan(&i.FilePath, &i.GeminiFileName, &i.GeminiExpiresAt)
+	return i, err
+}
+
+const finishResourceExtraction = `-- name: FinishResourceExtraction :execrows
+UPDATE resources
+SET content_html = $1, extraction_status = $2,
+    extraction_error = $3, processing_started_at = NULL
+WHERE id = $4 AND extraction_status = 'processing'
+`
+
+type FinishResourceExtractionParams struct {
+	ContentHtml      *string `json:"contentHtml"`
+	ExtractionStatus string  `json:"extractionStatus"`
+	ExtractionError  *string `json:"extractionError"`
+	ID               int64   `json:"id"`
+}
+
+// FinishResourceExtraction records how the extraction of a claimed resource
+// went: the HTML and 'done', or 'failed' and a reason the user may see. Only
+// while the resource is still 'processing': 0 rows means it is not (it was
+// deleted, or set back by ResetStuckResources).
+func (q *Queries) FinishResourceExtraction(ctx context.Context, arg FinishResourceExtractionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishResourceExtraction,
+		arg.ContentHtml,
+		arg.ExtractionStatus,
+		arg.ExtractionError,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getResourceContentForUser = `-- name: GetResourceContentForUser :one
+SELECT r.id, r.original_name, r.mime_type, r.extraction_status, r.extraction_error, r.content_html,
+       COALESCE(r.gemini_file_uri IS NOT NULL AND r.gemini_expires_at > now(), false)::boolean AS ai_ready,
+       m.role
+FROM resources r
+JOIN workspace_members m ON m.workspace_id = r.workspace_id AND m.user_id = $1
+WHERE r.id = $2
+`
+
+type GetResourceContentForUserParams struct {
+	UserID int64 `json:"userId"`
+	ID     int64 `json:"id"`
+}
+
+type GetResourceContentForUserRow struct {
+	ID               int64   `json:"id"`
+	OriginalName     string  `json:"originalName"`
+	MimeType         string  `json:"mimeType"`
+	ExtractionStatus string  `json:"extractionStatus"`
+	ExtractionError  *string `json:"extractionError"`
+	ContentHtml      *string `json:"contentHtml"`
+	AiReady          bool    `json:"aiReady"`
+	Role             string  `json:"role"`
+}
+
+// GetResourceContentForUser reads what GET /resources/:id/content shows,
+// with the user's role in the resource's workspace: the child-row pattern,
+// as in GetResourceForUser. pgx.ErrNoRows means there is no such resource,
+// or the user is not in its workspace. ai_ready: the resource has a Gemini
+// copy that has not expired. It is worked out here, so the copy's name and
+// URI never leave the database.
+func (q *Queries) GetResourceContentForUser(ctx context.Context, arg GetResourceContentForUserParams) (GetResourceContentForUserRow, error) {
+	row := q.db.QueryRow(ctx, getResourceContentForUser, arg.UserID, arg.ID)
+	var i GetResourceContentForUserRow
+	err := row.Scan(
+		&i.ID,
+		&i.OriginalName,
+		&i.MimeType,
+		&i.ExtractionStatus,
+		&i.ExtractionError,
+		&i.ContentHtml,
+		&i.AiReady,
+		&i.Role,
+	)
+	return i, err
+}
+
+const getResourceForProcessing = `-- name: GetResourceForProcessing :one
+SELECT id, workspace_id, file_path, mime_type, size_bytes, extraction_status,
+       gemini_file_name, gemini_file_uri, gemini_expires_at
+FROM resources
+WHERE id = $1
+`
+
+type GetResourceForProcessingRow struct {
+	ID               int64      `json:"id"`
+	WorkspaceID      int64      `json:"workspaceId"`
+	FilePath         string     `json:"filePath"`
+	MimeType         string     `json:"mimeType"`
+	SizeBytes        int64      `json:"sizeBytes"`
+	ExtractionStatus string     `json:"extractionStatus"`
+	GeminiFileName   *string    `json:"geminiFileName"`
+	GeminiFileUri    *string    `json:"geminiFileUri"`
+	GeminiExpiresAt  *time.Time `json:"geminiExpiresAt"`
+}
+
+// GetResourceForProcessing reads what the processor and EnsureGeminiFile need
+// of a resource: its file and its Gemini copy. It checks no permission: they
+// work for the server, not for a user. pgx.ErrNoRows: the resource is gone.
+func (q *Queries) GetResourceForProcessing(ctx context.Context, id int64) (GetResourceForProcessingRow, error) {
+	row := q.db.QueryRow(ctx, getResourceForProcessing, id)
+	var i GetResourceForProcessingRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.FilePath,
+		&i.MimeType,
+		&i.SizeBytes,
+		&i.ExtractionStatus,
+		&i.GeminiFileName,
+		&i.GeminiFileUri,
+		&i.GeminiExpiresAt,
+	)
+	return i, err
 }
 
 const getResourceForUser = `-- name: GetResourceForUser :one
@@ -188,6 +352,47 @@ func (q *Queries) ListResources(ctx context.Context, workspaceID int64) ([]ListR
 	return items, nil
 }
 
+const listResourcesToProcess = `-- name: ListResourcesToProcess :many
+SELECT id FROM resources
+WHERE extraction_status = 'pending'
+   OR ($1::boolean AND gemini_file_uri IS NULL
+       AND extraction_status IN ('done', 'failed', 'skipped') AND created_at > $2)
+ORDER BY extraction_status <> 'pending', id
+LIMIT $3
+`
+
+type ListResourcesToProcessParams struct {
+	WithGemini bool      `json:"withGemini"`
+	Since      time.Time `json:"since"`
+	Limit      int32     `json:"limit"`
+}
+
+// ListResourcesToProcess finds the resources that the processor still has
+// work on, at most limit: those whose text is pending, and with with_gemini
+// also those that have no Gemini copy and were uploaded after since (an
+// older one gets its copy when a feature needs it). The pending ones come
+// first, so that many files without a copy (while Gemini is down) cannot
+// fill the limit before a text that waits; each part is oldest first.
+func (q *Queries) ListResourcesToProcess(ctx context.Context, arg ListResourcesToProcessParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listResourcesToProcess, arg.WithGemini, arg.Since, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockWorkspaceForUpload = `-- name: LockWorkspaceForUpload :one
 SELECT w.id FROM workspaces w
 WHERE w.id = $1
@@ -216,4 +421,71 @@ func (q *Queries) LockWorkspaceForUpload(ctx context.Context, arg LockWorkspaceF
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const releaseResourceExtraction = `-- name: ReleaseResourceExtraction :execrows
+UPDATE resources
+SET extraction_status = 'pending', processing_started_at = NULL
+WHERE id = $1 AND extraction_status = 'processing'
+`
+
+// ReleaseResourceExtraction gives a claimed resource back, 'pending' again,
+// when the server stops in the middle of its job: the next start takes it.
+func (q *Queries) ReleaseResourceExtraction(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseResourceExtraction, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetStuckResources = `-- name: ResetStuckResources :execrows
+UPDATE resources
+SET extraction_status = 'pending', processing_started_at = NULL
+WHERE extraction_status = 'processing'
+  AND (processing_started_at IS NULL OR processing_started_at < $1)
+`
+
+// ResetStuckResources sets back to 'pending' the resources that have been
+// 'processing' since before started_before: a server stopped in the middle of
+// their jobs. One without a start time can only be such a resource too.
+func (q *Queries) ResetStuckResources(ctx context.Context, startedBefore *time.Time) (int64, error) {
+	result, err := q.db.Exec(ctx, resetStuckResources, startedBefore)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const saveResourceGeminiFile = `-- name: SaveResourceGeminiFile :execrows
+UPDATE resources
+SET gemini_file_name = $1, gemini_file_uri = $2,
+    gemini_expires_at = $3
+WHERE id = $4 AND gemini_file_name IS NOT DISTINCT FROM $5
+`
+
+type SaveResourceGeminiFileParams struct {
+	GeminiFileName  *string    `json:"geminiFileName"`
+	GeminiFileUri   *string    `json:"geminiFileUri"`
+	GeminiExpiresAt *time.Time `json:"geminiExpiresAt"`
+	ID              int64      `json:"id"`
+	OldName         *string    `json:"oldName"`
+}
+
+// SaveResourceGeminiFile records the resource's new Gemini copy, only when
+// the copy it replaces is still old_name (NULL: no copy). So of two uploads
+// at the same moment only one is recorded: 0 rows means the other one won,
+// or the resource is gone, and the caller deletes its own copy again.
+func (q *Queries) SaveResourceGeminiFile(ctx context.Context, arg SaveResourceGeminiFileParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveResourceGeminiFile,
+		arg.GeminiFileName,
+		arg.GeminiFileUri,
+		arg.GeminiExpiresAt,
+		arg.ID,
+		arg.OldName,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

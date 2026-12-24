@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/workspace"
@@ -28,9 +30,16 @@ type queriesRepository struct {
 	q    *db.Queries   // on conn, for everything else
 }
 
-// NewRepository returns the Repository on conn: the connection pool, or in
+// Repositories is what NewRepository returns: the service's Repository and the
+// processor's ProcessorRepository in one.
+type Repositories interface {
+	Repository
+	ProcessorRepository
+}
+
+// NewRepository returns the repository on conn: the connection pool, or in
 // tests a transaction, inside which Create uses a savepoint.
-func NewRepository(conn database.Conn) Repository {
+func NewRepository(conn database.Conn) Repositories {
 	return queriesRepository{conn: conn, q: db.New(conn)}
 }
 
@@ -93,12 +102,67 @@ func (r queriesRepository) GetForUser(ctx context.Context, id, userID int64) (db
 	return row, noRowsAs(err, ErrNotFound)
 }
 
-// Delete deletes the row and returns its storage key. It gives ErrNotFound
-// when it deleted nothing: there is no such resource in the workspace, or the
-// user may not delete it.
-func (r queriesRepository) Delete(ctx context.Context, id, workspaceID, userID int64) (string, error) {
-	key, err := r.q.DeleteResource(ctx, db.DeleteResourceParams{ID: id, WorkspaceID: workspaceID, UserID: userID})
-	return key, noRowsAs(err, ErrNotFound)
+// GetContentForUser gives ErrNotFound when there is no such resource, or the
+// user is not in its workspace.
+func (r queriesRepository) GetContentForUser(ctx context.Context, id, userID int64) (db.GetResourceContentForUserRow, error) {
+	row, err := r.q.GetResourceContentForUser(ctx, db.GetResourceContentForUserParams{ID: id, UserID: userID})
+	return row, noRowsAs(err, ErrNotFound)
+}
+
+// Delete deletes the row and returns its storage key and its Gemini copy. It
+// gives ErrNotFound when it deleted nothing: there is no such resource in the
+// workspace, or the user may not delete it.
+func (r queriesRepository) Delete(ctx context.Context, id, workspaceID, userID int64) (db.DeleteResourceRow, error) {
+	row, err := r.q.DeleteResource(ctx, db.DeleteResourceParams{ID: id, WorkspaceID: workspaceID, UserID: userID})
+	return row, noRowsAs(err, ErrNotFound)
+}
+
+// The methods of ProcessorRepository.
+
+func (r queriesRepository) GetForProcessing(ctx context.Context, id int64) (Resource, error) {
+	row, err := r.q.GetResourceForProcessing(ctx, id)
+	return Resource(row), noRowsAs(err, ErrNotFound)
+}
+
+func (r queriesRepository) Claim(ctx context.Context, id int64) (Resource, error) {
+	row, err := r.q.ClaimResourceForExtraction(ctx, id)
+	// The conversion compiles only while both queries return the same columns.
+	return Resource(row), noRowsAs(err, ErrNotFound)
+}
+
+func (r queriesRepository) Finish(ctx context.Context, id int64, html *string, status string, reason *string) error {
+	n, err := r.q.FinishResourceExtraction(ctx, db.FinishResourceExtractionParams{
+		ID: id, ContentHtml: html, ExtractionStatus: status, ExtractionError: reason,
+	})
+	return noneAs(n, err, ErrNotFound)
+}
+
+func (r queriesRepository) Release(ctx context.Context, id int64) error {
+	n, err := r.q.ReleaseResourceExtraction(ctx, id)
+	return noneAs(n, err, ErrNotFound)
+}
+
+func (r queriesRepository) SaveGeminiFile(ctx context.Context, id int64, oldName *string, f ai.UploadedFile) (bool, error) {
+	n, err := r.q.SaveResourceGeminiFile(ctx, db.SaveResourceGeminiFileParams{
+		ID: id, OldName: oldName, GeminiFileName: &f.Name, GeminiFileUri: &f.URI, GeminiExpiresAt: &f.ExpiresAt,
+	})
+	return n == 1, err
+}
+
+func (r queriesRepository) ResetStuck(ctx context.Context, startedBefore time.Time) (int64, error) {
+	return r.q.ResetStuckResources(ctx, &startedBefore)
+}
+
+func (r queriesRepository) ListToProcess(ctx context.Context, withGemini bool, since time.Time, limit int32) ([]int64, error) {
+	return r.q.ListResourcesToProcess(ctx, db.ListResourcesToProcessParams{WithGemini: withGemini, Since: since, Limit: limit})
+}
+
+// noneAs turns an update that changed no row into sentinel.
+func noneAs(n int64, err, sentinel error) error {
+	if err == nil && n == 0 {
+		return sentinel
+	}
+	return err
 }
 
 // noRowsAs turns the missing row pgx reports into sentinel.

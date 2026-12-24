@@ -38,6 +38,7 @@ type Deps struct {
 	Mailer       mail.Sender         // a mail.LogSender in development without a Brevo key
 	Google       auth.GoogleVerifier // checks the access tokens of Google sign-in
 	Storage      storage.Storage     // the uploaded files; an interface, so S3 can replace the folder later
+	Processor    *resource.Processor // the work on new files in the background (text, Gemini copies); nil: none
 	Redis        *redis.Client
 	HealthChecks map[string]health.Checker
 }
@@ -113,12 +114,17 @@ func NewRouter(d Deps) *gin.Engine {
 			ResetPassword:  limit(ratelimit.ResetPassword),
 		})
 		settings.RegisterRoutes(api, settings.NewHandler(settings.NewService(settings.NewRepository(d.Queries))), protected)
-		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB), d.Storage, d.Logger)), protected)
+		// A nil *Processor in an interface would not be nil: so only a real one.
+		var copies workspace.GeminiCopies
+		if d.Processor != nil {
+			copies = d.Processor
+		}
+		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB), d.Storage, copies, d.Logger)), protected)
 		workspace.RegisterMemberRoutes(api, workspace.NewMemberHandler(workspace.NewMemberService(workspace.NewMemberRepository(d.DB))), protected)
 		inviteService := invite.NewService(invite.NewRepository(d.DB), d.Mailer, d.Config.FrontendURL, d.Logger)
 		invite.RegisterRoutes(api, invite.NewHandler(inviteService), protected, limit(ratelimit.Invite))
 		workbench.RegisterRoutes(api, workbench.NewHandler(workbench.NewService(workbench.NewRepository(d.DB))), protected)
-		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Logger, d.Config.MaxUploadBytes())
+		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Processor, d.Logger, d.Config.MaxUploadBytes())
 		resource.RegisterRoutes(api, resource.NewHandler(resourceService), protected, limit(ratelimit.Upload))
 		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
 	}
