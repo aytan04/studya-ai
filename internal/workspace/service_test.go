@@ -1,9 +1,13 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/storage"
 )
 
 // fakeTime is when the fake's workspaces were made. It is not in UTC, so the
@@ -28,6 +33,7 @@ type fakeRepository struct {
 	roles      map[membership]Role
 	counts     map[int64]db.GetWorkspaceCountsRow
 	activity   map[int64][]db.ListRecentActivityRow
+	fileKeys   map[int64][]string // workspace id → the storage keys of its files
 	fail       map[string]error
 	lastID     int64
 
@@ -52,6 +58,7 @@ func newFakeRepository() *fakeRepository {
 		},
 		counts:   map[int64]db.GetWorkspaceCountsRow{},
 		activity: map[int64][]db.ListRecentActivityRow{},
+		fileKeys: map[int64][]string{},
 		lastID:   otherWorkspaceID,
 	}
 }
@@ -154,15 +161,15 @@ func (f *fakeRepository) UpdateName(_ context.Context, workspaceID, userID int64
 	return ws, nil
 }
 
-// Delete checks the owner as the SQL does, and deletes the members with the
-// workspace, as the CASCADE does.
-func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) error {
+// Delete checks the owner as the SQL does, deletes the members with the
+// workspace, as the CASCADE does, and returns the keys of its files.
+func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) ([]string, error) {
 	if err := f.fail["Delete"]; err != nil {
-		return err
+		return nil, err
 	}
 	ws, ok := f.workspaces[workspaceID]
 	if !ok || ws.OwnerID != ownerID {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	delete(f.workspaces, workspaceID)
 	for m := range f.roles {
@@ -170,7 +177,47 @@ func (f *fakeRepository) Delete(_ context.Context, workspaceID, ownerID int64) e
 			delete(f.roles, m)
 		}
 	}
+	keys := f.fileKeys[workspaceID]
+	delete(f.fileKeys, workspaceID)
+	return keys, nil
+}
+
+// fakeStorage records the files the service deletes. A key in fail cannot be
+// deleted. When it deletes a file, it checks that the file's workspace is
+// gone from repo already: the files go only after the rows.
+type fakeStorage struct {
+	repo    *fakeRepository
+	deleted []string
+	fail    map[string]error
+}
+
+var _ storage.Storage = (*fakeStorage)(nil)
+
+func (f *fakeStorage) Save(context.Context, string, io.Reader, int64) (int64, error) {
+	return 0, errors.New("the workspace service never saves a file")
+}
+
+func (f *fakeStorage) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("the workspace service never opens a file")
+}
+
+func (f *fakeStorage) Delete(_ context.Context, key string) error {
+	for id, keys := range f.repo.fileKeys {
+		if slices.Contains(keys, key) {
+			return fmt.Errorf("file %s deleted while workspace %d still holds it", key, id)
+		}
+	}
+	if err := f.fail[key]; err != nil {
+		return err
+	}
+	f.deleted = append(f.deleted, key)
 	return nil
+}
+
+// newTestService is NewService on repo, with a fakeStorage and a logger that
+// drops everything.
+func newTestService(repo *fakeRepository) *Service {
+	return NewService(repo, &fakeStorage{repo: repo}, slog.New(slog.DiscardHandler))
 }
 
 const (
@@ -205,7 +252,7 @@ func wantError(t *testing.T, label string, err error, status int, message string
 // answers with it as the owner sees it.
 func TestCreate(t *testing.T) {
 	repo := newFakeRepository()
-	got, err := NewService(repo).Create(context.Background(), editor, "  Genetics \n")
+	got, err := newTestService(repo).Create(context.Background(), editor, "  Genetics \n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +281,7 @@ func TestCreateChecksTheName(t *testing.T) {
 		{"100 characters once trimmed", "  " + strings.Repeat("a", 100) + "  ", ""},
 	} {
 		repo := newFakeRepository()
-		_, err := NewService(repo).Create(context.Background(), editor, c.name)
+		_, err := newTestService(repo).Create(context.Background(), editor, c.name)
 		if c.message == "" {
 			if err != nil {
 				t.Errorf("%s: %v", c.label, err)
@@ -251,7 +298,7 @@ func TestCreateChecksTheName(t *testing.T) {
 // List sends the user's workspaces with their role in each. A user without
 // any gets [], not null.
 func TestList(t *testing.T) {
-	s := NewService(newFakeRepository())
+	s := newTestService(newFakeRepository())
 	got, err := s.List(context.Background(), editor)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +321,7 @@ func TestOverview(t *testing.T) {
 	repo := newFakeRepository()
 	repo.counts[workspaceID] = db.GetWorkspaceCountsRow{Members: 3, Workbenches: 2, Resources: 5, Questions: 40, Quizzes: 1, FlashcardSets: 2, Chats: 4}
 	repo.activity[workspaceID] = []db.ListRecentActivityRow{{Type: "quiz", ID: 3, Title: "Cells quiz", CreatedAt: fakeTime}}
-	s := NewService(repo)
+	s := newTestService(repo)
 	ctx := context.Background()
 
 	got, err := s.Overview(ctx, member, workspaceID)
@@ -307,7 +354,7 @@ func TestOverview(t *testing.T) {
 // with the workspace as List sends it.
 func TestRename(t *testing.T) {
 	repo := newFakeRepository()
-	s := NewService(repo)
+	s := newTestService(repo)
 	ctx := context.Background()
 
 	got, err := s.Rename(ctx, editor, workspaceID, "  Cells  ")
@@ -343,7 +390,7 @@ func TestRename(t *testing.T) {
 // Only the owner may delete the workspace; after that it is gone for them too.
 func TestDelete(t *testing.T) {
 	repo := newFakeRepository()
-	s := NewService(repo)
+	s := newTestService(repo)
 	ctx := context.Background()
 
 	wantError(t, "editor", s.Delete(ctx, editor, workspaceID), http.StatusForbidden, msgForbidden)
@@ -361,6 +408,37 @@ func TestDelete(t *testing.T) {
 	}
 	_, err := s.Overview(ctx, owner, workspaceID)
 	wantError(t, "overview after the delete", err, http.StatusNotFound, msgNotFound)
+}
+
+// Delete deletes the workspace's files too, each one only after the rows are
+// gone (fakeStorage checks it). A file that cannot be deleted does not fail
+// the delete: a warning names it, and the other files still go. A refused
+// delete touches no file.
+func TestDeleteDeletesTheFiles(t *testing.T) {
+	repo := newFakeRepository()
+	keys := []string{"100/a.pdf", "100/b.png", "100/c.txt"}
+	repo.fileKeys[workspaceID] = keys
+	files := &fakeStorage{repo: repo, fail: map[string]error{"100/b.png": errors.New("permission denied")}}
+	var logs bytes.Buffer
+	s := NewService(repo, files, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx := context.Background()
+
+	wantError(t, "editor", s.Delete(ctx, editor, workspaceID), http.StatusForbidden, msgForbidden)
+	if len(files.deleted) != 0 {
+		t.Fatalf("a refused delete deleted the files %v", files.deleted)
+	}
+
+	if err := s.Delete(ctx, owner, workspaceID); err != nil {
+		t.Fatalf("Delete with a file that cannot be deleted: %v, want nil", err)
+	}
+	if want := []string{"100/a.pdf", "100/c.txt"}; !slices.Equal(files.deleted, want) {
+		t.Errorf("deleted %v, want %v", files.deleted, want)
+	}
+	for _, want := range []string{"level=WARN", "workspace_id=100", "key=100/b.png", "permission denied"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log has no %q: %s", want, logs.String())
+		}
+	}
 }
 
 // Whatever a repository method answers after Require has let the user in,
@@ -387,7 +465,7 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 		for _, repoErr := range []error{ErrNotFound, ErrNotMember, down} {
 			repo := newFakeRepository()
 			repo.fail = map[string]error{c.method: repoErr}
-			err := c.call(NewService(repo))
+			err := c.call(newTestService(repo))
 			label := c.label + ", " + c.method + " fails with " + repoErr.Error()
 			if repoErr != down {
 				wantError(t, label, err, http.StatusNotFound, msgNotFound)

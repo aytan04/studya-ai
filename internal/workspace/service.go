@@ -3,11 +3,13 @@ package workspace
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/storage"
 )
 
 // Repository is what the service needs from the database, so tests can pass a
@@ -21,7 +23,8 @@ type Repository interface {
 	GetCounts(ctx context.Context, workspaceID int64) (db.GetWorkspaceCountsRow, error)
 	ListRecentActivity(ctx context.Context, workspaceID int64, limit int32) ([]db.ListRecentActivityRow, error)
 	UpdateName(ctx context.Context, workspaceID, userID int64, name string) (db.Workspace, error)
-	Delete(ctx context.Context, workspaceID, ownerID int64) error
+	// Delete returns the storage keys of the deleted workspace's files.
+	Delete(ctx context.Context, workspaceID, ownerID int64) ([]string, error)
 }
 
 // recentActivityLimit is how many of the newest things Overview lists.
@@ -36,10 +39,12 @@ const maxNameLength = 100
 type Service struct {
 	repo   Repository
 	access *Access
+	files  storage.Storage // the uploaded files, which Delete deletes too
+	logger *slog.Logger
 }
 
-func NewService(repo Repository) *Service {
-	return &Service{repo: repo, access: NewAccess(repo)}
+func NewService(repo Repository, files storage.Storage, logger *slog.Logger) *Service {
+	return &Service{repo: repo, access: NewAccess(repo), files: files, logger: logger}
 }
 
 // Create makes a workspace owned by the user, who is its first member. The
@@ -118,18 +123,32 @@ func (s *Service) Rename(ctx context.Context, userID, id int64, name string) (Wo
 	return s.get(ctx, userID, id)
 }
 
-// Delete deletes the workspace and, by ON DELETE CASCADE, everything in it.
-// Only its owner may.
+// Delete deletes the workspace and, by ON DELETE CASCADE, everything in it,
+// and then its uploaded files. Only its owner may.
+//
+// CASCADE deletes the resources' rows, not their files, and once the rows are
+// gone nothing says where the files are: so the repository reads their keys
+// in the transaction of the delete. The files go only after that commits,
+// never before: if the delete fails, every file must still be there. A file
+// that cannot be deleted then stays on the disk without a row, and a warning
+// says so.
 func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	if _, err := s.access.Require(ctx, userID, id, PermManage); err != nil {
 		return err
 	}
-	// TODO(day 10/11): before deleting, remove the workspace's uploaded files
-	// from disk and their copies in the Gemini Files API. CASCADE deletes the
-	// resources rows, not the files, and with the rows gone nothing says where
-	// the files are: read their file_path and gemini_file_name first.
-	if err := s.repo.Delete(ctx, id, userID); err != nil {
+	keys, err := s.repo.Delete(ctx, id, userID)
+	if err != nil {
 		return notFound(fmt.Errorf("delete workspace %d: %w", id, err))
+	}
+	// TODO(day 11): also delete the files' copies in the Gemini Files API
+	// (gemini_file_name): ListWorkspaceFileKeys must then return those too.
+	for _, key := range keys {
+		// WithoutCancel: the client may have gone away by now, and the files
+		// must go all the same.
+		if err := s.files.Delete(context.WithoutCancel(ctx), key); err != nil {
+			s.logger.WarnContext(ctx, "the workspace is deleted, but one of its files is not",
+				"workspace_id", id, "key", key, "request_id", response.RequestIDFrom(ctx), "error", err)
+		}
 	}
 	return nil
 }

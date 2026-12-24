@@ -20,6 +20,7 @@ import (
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/server"
+	"github.com/aytan04/studya/internal/storage"
 )
 
 // Day 19 adds Swagger, whose general API info goes in this comment. It must
@@ -44,6 +45,14 @@ func run() error {
 
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
+
+	// The folder for uploaded files. NewLocalStorage creates it, and fails when
+	// the server cannot write there: better to stop now than at the first upload.
+	uploads, err := storage.NewLocalStorage(cfg.UploadDir)
+	if err != nil {
+		return err
+	}
+	logger.Info("upload folder ready", "path", uploads.Root())
 
 	// ctx is cancelled when you press Ctrl+C or the host sends SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -74,6 +83,7 @@ func run() error {
 		Limiter:    redis_rate.NewLimiter(rdb),
 		Mailer:     mail.NewSender(cfg, logger),
 		Google:     auth.NewHTTPGoogleVerifier(cfg.GoogleClientID),
+		Storage:    uploads,
 		Redis:      rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,

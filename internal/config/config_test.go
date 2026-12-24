@@ -1,8 +1,11 @@
 package config
 
 import (
+	"maps"
 	"strings"
 	"testing"
+
+	"github.com/caarlos0/env/v11"
 )
 
 func TestValidateJWTSecrets(t *testing.T) {
@@ -21,7 +24,8 @@ func TestValidateJWTSecrets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &Config{JWTAccessSecret: tt.access, JWTRefreshSecret: tt.refresh}
+			c := validConfig(false)
+			c.JWTAccessSecret, c.JWTRefreshSecret = tt.access, tt.refresh
 			if err := c.validate(); (err != nil) != tt.wantErr {
 				t.Errorf("validate() = %v, want error: %v", err, tt.wantErr)
 			}
@@ -45,14 +49,9 @@ func TestValidateProductionSettings(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &Config{
-				AppEnv:           tt.appEnv,
-				JWTAccessSecret:  strings.Repeat("a", minSecretLength),
-				JWTRefreshSecret: strings.Repeat("b", minSecretLength),
-				BrevoAPIKey:      tt.brevoKey,
-				MailFromEmail:    tt.fromEmail,
-				GoogleClientID:   tt.clientID,
-			}
+			c := validConfig(false)
+			c.AppEnv = tt.appEnv
+			c.BrevoAPIKey, c.MailFromEmail, c.GoogleClientID = tt.brevoKey, tt.fromEmail, tt.clientID
 			var got string
 			if err := c.validate(); err != nil {
 				got = err.Error()
@@ -64,7 +63,8 @@ func TestValidateProductionSettings(t *testing.T) {
 	}
 }
 
-// validConfig passes validate, in production too; each test below changes one setting.
+// validConfig passes validate, in production too; each test changes the
+// settings it checks.
 func validConfig(production bool) *Config {
 	appEnv := "development"
 	if production {
@@ -77,6 +77,8 @@ func validConfig(production bool) *Config {
 		BrevoAPIKey:      "key",
 		MailFromEmail:    "noreply@example.com",
 		GoogleClientID:   "client-id",
+		UploadDir:        "./uploads",
+		MaxUploadMB:      20,
 	}
 }
 
@@ -149,6 +151,83 @@ func TestValidateTrustedProxies(t *testing.T) {
 			}
 			if got != tt.wantErr {
 				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateUploads(t *testing.T) {
+	const limit = "MAX_UPLOAD_MB must be between 1 and 1024, got "
+
+	tests := []struct {
+		name        string
+		uploadDir   string
+		maxUploadMB int64
+		wantErr     string // "" for no error
+	}{
+		{"the defaults", "./uploads", 20, ""},
+		{"a full path", "/var/lib/studya/uploads", 20, ""},
+		{"the smallest limit", "./uploads", 1, ""},
+		{"the largest limit", "./uploads", maxUploadMBLimit, ""},
+		{"no folder", "", 20, "UPLOAD_DIR must not be empty"},
+		{"a folder of spaces", "   ", 20, "UPLOAD_DIR must not be empty"},
+		{"a limit of 0", "./uploads", 0, limit + "0"},
+		{"a negative limit", "./uploads", -5, limit + "-5"},
+		{"a limit past the top", "./uploads", maxUploadMBLimit + 1, limit + "1025"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(false)
+			c.UploadDir, c.MaxUploadMB = tt.uploadDir, tt.maxUploadMB
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestMaxUploadBytes(t *testing.T) {
+	for mb, want := range map[int64]int64{1: 1_048_576, 20: 20_971_520, 1024: 1_073_741_824} {
+		c := &Config{MaxUploadMB: mb}
+		if got := c.MaxUploadBytes(); got != want {
+			t.Errorf("MaxUploadBytes() with MaxUploadMB %d = %d, want %d", mb, got, want)
+		}
+	}
+}
+
+// The upload settings take their defaults when .env leaves them out, and also
+// when it sets them to nothing (UPLOAD_DIR=): the env library does that. So
+// validateUploads only sees an empty folder when it is made of spaces.
+func TestUploadSettingsDefaults(t *testing.T) {
+	required := map[string]string{
+		"DATABASE_URL":       "postgres://localhost:5432/study",
+		"REDIS_URL":          "redis://localhost:6379/0",
+		"JWT_ACCESS_SECRET":  strings.Repeat("a", minSecretLength),
+		"JWT_REFRESH_SECRET": strings.Repeat("b", minSecretLength),
+	}
+	tests := []struct {
+		name string
+		vars map[string]string
+	}{
+		{"left out", nil},
+		{"set to nothing", map[string]string{"UPLOAD_DIR": "", "MAX_UPLOAD_MB": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vars := maps.Clone(required)
+			maps.Copy(vars, tt.vars)
+			// Environment replaces the real environment, so the variables of the
+			// shell that runs the test cannot change the result.
+			var c Config
+			if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if c.UploadDir != "./uploads" || c.MaxUploadMB != 20 {
+				t.Errorf("UploadDir, MaxUploadMB = %q, %d; want %q, 20", c.UploadDir, c.MaxUploadMB, "./uploads")
 			}
 		})
 	}

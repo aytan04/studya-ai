@@ -63,6 +63,26 @@ RETURNING *;
 DELETE FROM workspaces
 WHERE id = sqlc.arg(id) AND owner_id = sqlc.arg(owner_id);
 
+-- name: LockWorkspaceForDelete :one
+-- LockWorkspaceForDelete locks the workspace's row until the transaction ends,
+-- only when owner_id owns it. An upload that is inserting its row holds a lock
+-- on the workspace too (LockWorkspaceForUpload, and the foreign key): this
+-- waits until that upload commits, so ListWorkspaceFileKeys after it sees the
+-- upload's file, and an upload that comes later finds no workspace. Call it in
+-- a transaction. pgx.ErrNoRows means there is no such workspace, or the user
+-- does not own it.
+SELECT id FROM workspaces
+WHERE id = sqlc.arg(id) AND owner_id = sqlc.arg(owner_id)
+FOR UPDATE;
+
+-- name: ListWorkspaceFileKeys :many
+-- ListWorkspaceFileKeys returns the storage key (file_path) of every file of
+-- the workspace, for deleting the files once their rows are gone. It checks no
+-- permission: call it after LockWorkspaceForDelete, in the same transaction.
+SELECT file_path FROM resources
+WHERE workspace_id = sqlc.arg(workspace_id)
+ORDER BY id;
+
 -- name: GetWorkspaceCounts :one
 -- GetWorkspaceCounts counts what the workspace holds, in one query. Questions
 -- and chats belong to a workbench, so they are counted through workbenches;

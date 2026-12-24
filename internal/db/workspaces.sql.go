@@ -249,6 +249,35 @@ func (q *Queries) ListRecentActivity(ctx context.Context, arg ListRecentActivity
 	return items, nil
 }
 
+const listWorkspaceFileKeys = `-- name: ListWorkspaceFileKeys :many
+SELECT file_path FROM resources
+WHERE workspace_id = $1
+ORDER BY id
+`
+
+// ListWorkspaceFileKeys returns the storage key (file_path) of every file of
+// the workspace, for deleting the files once their rows are gone. It checks no
+// permission: call it after LockWorkspaceForDelete, in the same transaction.
+func (q *Queries) ListWorkspaceFileKeys(ctx context.Context, workspaceID int64) ([]string, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceFileKeys, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var file_path string
+		if err := rows.Scan(&file_path); err != nil {
+			return nil, err
+		}
+		items = append(items, file_path)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkspacesForUser = `-- name: ListWorkspacesForUser :many
 SELECT w.id, w.name, w.owner_id, w.created_at, w.updated_at, m.role,
        (SELECT count(*) FROM workspace_members c WHERE c.workspace_id = w.id) AS member_count
@@ -296,6 +325,31 @@ func (q *Queries) ListWorkspacesForUser(ctx context.Context, userID int64) ([]Li
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockWorkspaceForDelete = `-- name: LockWorkspaceForDelete :one
+SELECT id FROM workspaces
+WHERE id = $1 AND owner_id = $2
+FOR UPDATE
+`
+
+type LockWorkspaceForDeleteParams struct {
+	ID      int64 `json:"id"`
+	OwnerID int64 `json:"ownerId"`
+}
+
+// LockWorkspaceForDelete locks the workspace's row until the transaction ends,
+// only when owner_id owns it. An upload that is inserting its row holds a lock
+// on the workspace too (LockWorkspaceForUpload, and the foreign key): this
+// waits until that upload commits, so ListWorkspaceFileKeys after it sees the
+// upload's file, and an upload that comes later finds no workspace. Call it in
+// a transaction. pgx.ErrNoRows means there is no such workspace, or the user
+// does not own it.
+func (q *Queries) LockWorkspaceForDelete(ctx context.Context, arg LockWorkspaceForDeleteParams) (int64, error) {
+	row := q.db.QueryRow(ctx, lockWorkspaceForDelete, arg.ID, arg.OwnerID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const updateWorkspaceName = `-- name: UpdateWorkspaceName :one
