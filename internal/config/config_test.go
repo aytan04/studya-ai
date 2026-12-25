@@ -25,6 +25,31 @@ func envNames(t *testing.T) []string {
 	return names
 }
 
+// .env.example lists each variable that Config reads, once, and nothing
+// else (a NAME=value line), so that it never falls behind the code.
+func TestEnvExampleListsEveryVariable(t *testing.T) {
+	b, err := os.ReadFile("../../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]int{}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line) // a checkout with CRLF ends each line with \r
+		if name, _, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			listed[name]++
+		}
+	}
+	for _, name := range envNames(t) {
+		if listed[name] != 1 {
+			t.Errorf(".env.example has %s %d times, want once", name, listed[name])
+		}
+		delete(listed, name)
+	}
+	for name := range listed {
+		t.Errorf(".env.example has %s, which config does not read", name)
+	}
+}
+
 // Load reads the environment and checks it, and says "load config:" in
 // front of what it refuses. Every variable that the shell running the test
 // may have set is unset first, and put back when the test ends.
@@ -307,6 +332,18 @@ func TestValidateAIProvider(t *testing.T) {
 				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
 			}
 		})
+	}
+}
+
+// In production the fake is refused first, even when other settings are
+// wrong as well: its message is the one that shows.
+func TestTheFakeIsRefusedFirst(t *testing.T) {
+	c := validConfig(true)
+	c.AIProvider = AIProviderFake
+	c.BrevoAPIKey, c.GeminiAPIKey = "", ""
+	c.AllowedOrigins = []string{"http://localhost:5173"} // not https: refused in production too
+	if err := c.validate(); err == nil || !strings.HasPrefix(err.Error(), "AI_PROVIDER=fake makes up the AI's answers") {
+		t.Errorf("validate() = %v, want the fake refused first", err)
 	}
 }
 

@@ -453,7 +453,9 @@ func (p *Processor) copyToGemini(ctx context.Context, res Resource) {
 		p.geminiFailed(ctx, res.ID, err)
 		return
 	}
-	p.logger.InfoContext(ctx, "a resource's Gemini copy is made", "resource_id", res.ID)
+	// "AI copy", not "Gemini copy": with AI_PROVIDER=fake the copy is a
+	// made-up one, and nothing goes to Gemini.
+	p.logger.InfoContext(ctx, "a resource's AI copy is made", "resource_id", res.ID)
 }
 
 // EnsureGeminiFile returns a Gemini copy of res's file that lasts at least

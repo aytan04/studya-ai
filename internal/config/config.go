@@ -92,6 +92,11 @@ const minSecretLength = 32
 
 // validate checks what the env tags cannot express.
 func (c *Config) validate() error {
+	// First, so that its message is the one you see: the fake AI must never
+	// reach production, even when other settings are missing as well.
+	if err := validateAIProvider(c.AIProvider, c.IsProduction()); err != nil {
+		return err
+	}
 	if len(c.JWTAccessSecret) < minSecretLength || len(c.JWTRefreshSecret) < minSecretLength {
 		return fmt.Errorf("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be at least %d characters", minSecretLength)
 	}
@@ -125,9 +130,6 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := validateAI(c.GeminiModel, c.AIWorkers); err != nil {
-		return err
-	}
-	if err := validateAIProvider(c.AIProvider, c.IsProduction()); err != nil {
 		return err
 	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)

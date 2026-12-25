@@ -319,7 +319,7 @@ func TestProcessPDF(t *testing.T) {
 		t.Errorf("the row's copy is %q, want the uploaded %q", name, ups[0].File.Name)
 	}
 	logs := pt.logs.String()
-	for _, want := range []string{"a resource's text is extracted", "resource_id=" + strconv.FormatInt(id, 10), "a resource's Gemini copy is made"} {
+	for _, want := range []string{"a resource's text is extracted", "resource_id=" + strconv.FormatInt(id, 10), "a resource's AI copy is made"} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("the logs lack %q:\n%s", want, logs)
 		}

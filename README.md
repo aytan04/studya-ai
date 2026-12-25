@@ -92,15 +92,11 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` (the comments in it say how).
    For the Gemini steps, also put your API key from Google AI Studio (it
    starts with `AIza`) in `GEMINI_API_KEY`; without one, they are skipped.
+   To work without Gemini at all, see [Working without Gemini](#working-without-gemini).
 
    ```bash
    cp .env.example .env
    ```
-
-   To work on the frontend without using the free tier's quota, set
-   `AI_PROVIDER=fake`: the AI features then answer with made-up questions
-   after a second, and no file goes to Gemini. The server warns at startup
-   when it is on, and refuses it with `APP_ENV=production`.
 
    To check the key and `GEMINI_MODEL`, run the check command. It uploads a
    tiny text file to Gemini, asks the model one question about it, prints
@@ -141,7 +137,9 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    `$(pwd -W)` instead of `$PWD`.
 
 5. Start the API. It listens on `http://localhost:3000` (`PORT` in `.env`),
-   and `GET /health` checks the database and Redis.
+   and `GET /health` checks the database and Redis. Ctrl+C stops it
+   cleanly: it waits up to 10 seconds each for the open requests, for the
+   emails they started, and for the files being processed.
 
    ```bash
    make run
@@ -149,43 +147,198 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    go run ./cmd/api
    ```
 
-6. Run the tests. `make test-db` also runs the tests on the real database
-   (after steps 2 and 3). They roll back or delete the rows they make, so
-   they leave your data alone.
+6. Run the tests: see [Tests and checks](#tests-and-checks).
 
    ```bash
    make test
-   make test-db
    # without make:
-   go test ./...
-   set -a; . ./.env; set +a
-   TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 ./...
+   GEMINI_API_KEY= go test ./...
    ```
 
-   No test talks to the real Gemini API, except two that you start on
-   purpose, with `GEMINI_API_KEY` in the shell. Each uploads a tiny text
-   file and deletes it again; the one in `internal/question` also asks the
-   model for 3 questions about it, and checks that they all follow the
-   rules. Together they use 2 uploads and 1 question of the free tier.
+## Working without Gemini
 
-   ```bash
-   set -a; . ./.env; set +a
-   RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/
-   ```
+With `AI_PROVIDER=fake`, the AI features answer without Gemini, for free: so
+you can build and try the frontend without using the free tier's quota.
+
+```bash
+make run AI_PROVIDER=fake
+# without make:
+AI_PROVIDER=fake go run ./cmd/api
+```
+
+- At startup the server warns: `!!! AI_PROVIDER=fake: EVERY AI ANSWER IS
+  MADE UP, and no file goes to Gemini. …`.
+- An upload gets a made-up copy, so `aiReady` becomes true; no file leaves
+  the server. The log says "a resource's AI copy is made".
+- `POST /questions` answers after about a second, with made-up questions
+  about cells: as many as asked, of the types and the difficulty asked, and
+  none that the workbench has already. `POST /questions/:id/regenerate`
+  works the same way.
+- The questions are not about your files: they come from a small bank in
+  `internal/ai/fakeai`.
+- With `APP_ENV=production` the server refuses to start: `load config:
+  AI_PROVIDER=fake makes up the AI's answers: it is for development, and
+  refused when APP_ENV=production`.
+
+With the default `AI_PROVIDER=gemini` and no `GEMINI_API_KEY`, the server
+runs too, and extracts the text of the files; the AI routes then answer 503
+"AI is not configured on this server.".
+
+## Tests and checks
+
+Each check has a make target, and the command to run without make (in Git
+Bash, from the repo folder). The ones that need the database need steps 2
+and 3 of [Run it locally](#run-it-locally) first; for their commands without
+make, load `.env` into the shell once: `set -a; . ./.env; set +a`.
+
+make reads `.env`, and a variable set there wins over one that you type
+before `make`: `APP_ENV=production make run` still runs with the `APP_ENV`
+of `.env`. Write the variable after the target instead:
+`make run APP_ENV=production`.
+
+### Tests
+
+`make test` runs every test; the ones that need the database skip. `make
+test-db` runs them all, on the database. Both empty `GEMINI_API_KEY`, so no
+test calls the real Gemini API. The tests roll back or delete the rows they
+make, so they leave your data alone.
+
+```bash
+make test
+make test-db
+# without make:
+GEMINI_API_KEY= go test ./...
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 ./...
+```
+
+Two tests do call the real Gemini API, when you start them on purpose with
+`GEMINI_API_KEY` in the shell. Each uploads a tiny text file and deletes it
+again; the one in `internal/question` also asks the model for 3 questions
+about it, and checks that they all follow the rules. Together they use 2
+uploads and 1 question of the free tier.
+
+```bash
+RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/
+```
+
+### The race detector
+
+`go test -race` needs cgo and a C compiler, which Windows often lacks. So
+`make test-race` runs the tests in the `golang` Docker image, on the compose
+network, against the compose Postgres. The first run downloads the modules
+and takes a few minutes; the volumes `studya-gomod` and `studya-gobuild`
+keep them for the next runs (`docker volume rm studya-gomod studya-gobuild`
+deletes them).
+
+```bash
+make test-race
+# without make:
+MSYS_NO_PATHCONV=1 docker run --rm --network studya_default -v "$(pwd -W):/src" -w /src \
+  -v studya-gomod:/go/pkg/mod -v studya-gobuild:/root/.cache/go-build \
+  -e TEST_DATABASE_URL="postgres://study:study@postgres:5432/study?sslmode=disable" -e GEMINI_API_KEY= \
+  golang:1.27.5 go test -race -count=1 ./...
+```
+
+The network is named after the repo's folder: `studya_default` for a folder
+named `studya`. If yours has another name, `docker network ls` shows it:
+`make test-race COMPOSE_NETWORK=<name>`.
+
+### Fuzz tests
+
+The code that reads input from outside has fuzz tests (`Fuzz…`), which `go
+test` runs on their seed inputs. `make fuzz` feeds each one random input for
+10 seconds (`make fuzz FUZZTIME=1m` for longer). An input that fails is saved
+in that package's `testdata/fuzz` folder: commit it, and `go test` runs it
+from then on.
+
+```bash
+make fuzz
+# without make:
+go test -run='^$' -fuzz='^FuzzNormalize$' -fuzztime=10s ./internal/question
+go test -run='^$' -fuzz='^FuzzContentDisposition$' -fuzztime=10s ./internal/question
+go test -run='^$' -fuzz='^FuzzDetectType$' -fuzztime=10s ./internal/resource
+go test -run='^$' -fuzz='^FuzzResetToken$' -fuzztime=10s ./internal/auth
+go test -run='^$' -fuzz='^FuzzAcceptToken$' -fuzztime=10s ./internal/invite
+go test -run='^$' -fuzz='^FuzzFromPDF$' -fuzztime=10s ./internal/extract
+```
+
+### Coverage
+
+`make cover` runs all tests on the database and writes `coverage.out` and
+`coverage.html`: open the HTML file in a browser to see each file, with what
+ran in green and the rest in red. It counts, in every package, what every
+test runs (`-coverpkg`): code that only the router tests reach counts too.
+`go test -cover ./...` gives the number of each package's own tests instead.
+
+```bash
+make cover
+# without make:
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+go tool cover -html=coverage.out -o coverage.html
+```
+
+### Lint
+
+`make lint` runs golangci-lint with `.golangci.yml`: errcheck, govet,
+staticcheck, ineffassign, unused and gosec. A `//nolint` comment in the code
+always says why. golangci-lint is a tool, not a dependency of the module:
+`go run` builds the pinned version with your Go, and the first run
+downloads it.
+
+```bash
+make lint
+# without make:
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
+```
+
+### Migrations up and down
+
+`make migrate-cycle` runs the migrations up, down to 0 and up again, on a
+throwaway database that it makes in the compose Postgres and drops at the
+end: each migration's Down must undo its Up. Never do this on
+`DATABASE_URL`: down to 0 drops every table.
+
+```bash
+make migrate-cycle
+# without make:
+docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE IF EXISTS studya_migrate_cycle" -c "CREATE DATABASE studya_migrate_cycle"
+CYCLE_URL="postgres://study:study@localhost:5432/studya_migrate_cycle?sslmode=disable"
+go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
+go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" down-to 0
+go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
+docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE studya_migrate_cycle"
+```
+
+### Generated code
+
+`make sqlc-check` fails when `internal/db` is not what sqlc makes from
+`migrations/` and `queries/`, as after a query change without `make sqlc`.
+It changes no file.
+
+```bash
+make sqlc-check
+# without make:
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src sqlc/sqlc:1.29.0 diff
+```
 
 ## Writing tests
 
 The helpers that the tests share are in two packages:
 
 - `internal/testutil`: the test database, factories that put rows in it,
-  and helpers that send a request to a router and check the answer. Every
-  test can use it.
+  helpers that send a request to a router and check the answer, and
+  `GoroutineCheck`, which fails a test that leaves goroutines running.
+  Every test can use it.
 - `internal/server/servertest`: the real router (`server.NewRouter`), built
   as `cmd/api` builds it, with fakes for what is outside the app: miniredis
   for Redis, the `aitest` fakes for Gemini and the AI model, a mailbox that
   keeps the emails, and a fake Google sign-in. The rate limits are off
   unless the test turns them on. It imports every feature package, so only
   external test packages (`package workspace_test`) can use it.
+
+Every new protected route must be added to the isolation matrix,
+`internal/server/isolation_test.go`, or that test fails: see `CLAUDE.md`,
+which also explains the child-row pattern that keeps workspaces apart.
 
 A test uses the database in one of two ways. Both skip the test without
 `TEST_DATABASE_URL`.
@@ -229,18 +382,6 @@ The test database may be your own (`make test-db` uses `DATABASE_URL`), and
 the tests of other packages run at the same time: a test never counts or
 changes rows that it did not make.
 
-The code that reads input from outside has fuzz tests (`Fuzz…`), which
-`go test` runs on their seed inputs. `make fuzz` feeds each one random input
-for 10 seconds (`make fuzz FUZZTIME=1m` for longer). Without make, run each
-line of the Makefile's `fuzz` target, for example:
-
-```bash
-go test -run='^$' -fuzz='^FuzzNormalize$' -fuzztime=10s ./internal/question
-```
-
-An input that fails is saved in that package's `testdata/fuzz` folder:
-commit it, and `go test` runs it from then on.
-
 A test that is killed (a timeout, Ctrl+C) skips its cleanup, and may leave
 its users behind. Their emails start with `integration-` or `checklist-` and
 end with `@example.com`. This deletes them, and all that hangs off them:
@@ -257,52 +398,65 @@ header `Authorization: Bearer <access token>`; sign up, sign in and refresh
 give you the token. Every route but `GET /health` also counts against a global
 limit of 100 requests per minute per IP.
 
-| Method | Path | Access | Rate limit |
-| --- | --- | --- | --- |
-| GET | `/health` | public | none |
-| POST | `/api/v1/auth/register` | public | 10 per hour per IP |
-| POST | `/api/v1/auth/login` | public | 5 per minute per IP |
-| POST | `/api/v1/auth/google` | public | 10 per minute per IP |
-| POST | `/api/v1/auth/refresh` | public (needs the refresh token) | 30 per minute per IP |
-| POST | `/api/v1/auth/forgot-password` | public | 3 per 15 minutes per IP |
-| POST | `/api/v1/auth/reset-password` | public (needs the emailed token) | 10 per 15 minutes per IP |
-| POST | `/api/v1/auth/logout` | protected | 300 per minute per user |
-| GET | `/api/v1/auth/me` | protected | 300 per minute per user |
-| GET | `/api/v1/settings/profile` | protected | 300 per minute per user |
-| PATCH | `/api/v1/settings/profile` | protected | 300 per minute per user |
-| POST | `/api/v1/workspaces` | protected | 300 per minute per user |
-| GET | `/api/v1/workspaces` | protected | 300 per minute per user |
-| GET | `/api/v1/workspaces/:id/overview` | protected | 300 per minute per user |
-| PATCH | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
-| DELETE | `/api/v1/workspaces/:id` | protected | 300 per minute per user |
-| GET | `/api/v1/workspaces/:id/members` | protected | 300 per minute per user |
-| PATCH | `/api/v1/workspaces/:id/members/:memberId` | protected | 300 per minute per user |
-| DELETE | `/api/v1/workspaces/:id/members/:memberId` | protected | 300 per minute per user |
-| DELETE | `/api/v1/workspaces/:id/members/me` | protected | 300 per minute per user |
-| POST | `/api/v1/workspaces/:id/invites` | protected | 300 per minute, and 20 per hour, per user |
-| POST | `/api/v1/invites/accept` | protected | 300 per minute per user |
-| POST | `/api/v1/workbenches` | protected | 300 per minute per user |
-| GET | `/api/v1/workbenches?workspaceId=` | protected | 300 per minute per user |
-| PATCH | `/api/v1/workbenches/:id` | protected | 300 per minute per user |
-| DELETE | `/api/v1/workbenches/:id` | protected | 300 per minute per user |
-| GET | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
-| PUT | `/api/v1/workbenches/:id/resources` | protected | 300 per minute per user |
-| POST | `/api/v1/resources/upload?workspaceId=` | protected | 300 per minute, and 30 per hour, per user |
-| GET | `/api/v1/resources?workspaceId=` | protected | 300 per minute per user |
-| GET | `/api/v1/resources/:id/content` | protected | 300 per minute per user |
-| DELETE | `/api/v1/resources/:id` | protected | 300 per minute per user |
-| POST | `/api/v1/resource-groups` | protected | 300 per minute per user |
-| GET | `/api/v1/resource-groups?workspaceId=` | protected | 300 per minute per user |
-| PATCH | `/api/v1/resource-groups/:id` | protected | 300 per minute per user |
-| DELETE | `/api/v1/resource-groups/:id` | protected | 300 per minute per user |
-| POST | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
-| DELETE | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
-| POST | `/api/v1/questions` | protected | 300 per minute, and 10 generations per hour, per user (counted only once its checks pass) |
-| GET | `/api/v1/questions?workbenchId=` | protected | 300 per minute per user |
-| PATCH | `/api/v1/questions/:id` | protected | 300 per minute per user |
-| DELETE | `/api/v1/questions/:id` | protected | 300 per minute per user |
-| POST | `/api/v1/questions/:id/regenerate` | protected | 300 per minute, and 30 regenerations per hour, per user (counted only once its checks pass) |
-| GET | `/api/v1/questions/export/pdf?workbenchId=&answers=` | protected | 300 per minute, and 30 exports per hour, per user (counted only once the workbench has questions) |
+"Who" says who may call a route. A route of a workspace answers 404 to a
+user who is not in the workspace, and 403 to a member whose role may not:
+
+- public: anyone, signed in or not;
+- signed in: any signed-in user (the route names no workspace);
+- member: any member of the workspace: the owner, an editor or a member;
+- editor: the owner or an editor;
+- owner: the owner only.
+
+Besides the tests that "Tests" lists (under `internal/`),
+`server/router_test.go` checks that every route exists, and
+`server/isolation_test.go` sends every protected route as five users.
+
+| Method | Path | Who | Rate limit | Tests |
+| --- | --- | --- | --- | --- |
+| GET | `/health` | public | none | `server/router_test` |
+| POST | `/api/v1/auth/register` | public | 10 per hour per IP | `auth/handler_test`, `auth/cookie_test` |
+| POST | `/api/v1/auth/login` | public | 5 per minute per IP | `auth/handler_test`, `server/security_test` |
+| POST | `/api/v1/auth/google` | public | 10 per minute per IP | `auth/handler_test`, `auth/google_test` |
+| POST | `/api/v1/auth/refresh` | public (needs the refresh token) | 30 per minute per IP | `auth/handler_test`, `server/security_test` |
+| POST | `/api/v1/auth/forgot-password` | public | 3 per 15 minutes per IP | `auth/handler_test`, `server/shutdown_test` |
+| POST | `/api/v1/auth/reset-password` | public (needs the emailed token) | 10 per 15 minutes per IP | `auth/handler_test`, `auth/reset_test` |
+| POST | `/api/v1/auth/logout` | signed in | 300 per minute per user | `auth/handler_test`, `server/security_test` |
+| GET | `/api/v1/auth/me` | signed in | 300 per minute per user | `auth/handler_test`, `server/security_test` |
+| GET | `/api/v1/settings/profile` | signed in | 300 per minute per user | `settings/handler_test` |
+| PATCH | `/api/v1/settings/profile` | signed in | 300 per minute per user | `settings/handler_test` |
+| POST | `/api/v1/workspaces` | signed in | 300 per minute per user | `workspace/handler_test`, `workspace/integration_test` |
+| GET | `/api/v1/workspaces` | signed in (their own) | 300 per minute per user | `workspace/handler_test`, `workspace/integration_test` |
+| GET | `/api/v1/workspaces/:id/overview` | member | 300 per minute per user | `workspace/handler_test`, `workspace/integration_test` |
+| PATCH | `/api/v1/workspaces/:id` | editor | 300 per minute per user | `workspace/handler_test` |
+| DELETE | `/api/v1/workspaces/:id` | owner | 300 per minute per user | `workspace/handler_test`, `server/checklist_test`, `server/processing_test` |
+| GET | `/api/v1/workspaces/:id/members` | member | 300 per minute per user | `workspace/members_handler_test`, `workspace/members_integration_test` |
+| PATCH | `/api/v1/workspaces/:id/members/:memberId` | owner | 300 per minute per user | `workspace/members_handler_test` |
+| DELETE | `/api/v1/workspaces/:id/members/:memberId` | owner | 300 per minute per user | `workspace/members_handler_test` |
+| DELETE | `/api/v1/workspaces/:id/members/me` | member, but not the owner | 300 per minute per user | `workspace/members_handler_test` |
+| POST | `/api/v1/workspaces/:id/invites` | owner | 300 per minute, and 20 per hour, per user | `invite/handler_test`, `invite/integration_test`, `server/invite_limit_test`, `server/shutdown_test` |
+| POST | `/api/v1/invites/accept` | signed in, with the invited email | 300 per minute per user | `invite/handler_test`, `invite/integration_test` |
+| POST | `/api/v1/workbenches` | editor | 300 per minute per user | `workbench/handler_test`, `workbench/integration_test`, `workbench/roles_test` |
+| GET | `/api/v1/workbenches?workspaceId=` | member | 300 per minute per user | `workbench/handler_test`, `workbench/integration_test`, `workbench/roles_test` |
+| PATCH | `/api/v1/workbenches/:id` | editor | 300 per minute per user | `workbench/handler_test` |
+| DELETE | `/api/v1/workbenches/:id` | editor | 300 per minute per user | `workbench/handler_test`, `workbench/integration_test` |
+| GET | `/api/v1/workbenches/:id/resources` | member | 300 per minute per user | `workbench/handler_test` |
+| PUT | `/api/v1/workbenches/:id/resources` | editor | 300 per minute per user | `workbench/handler_test`, `workbench/integration_test` |
+| POST | `/api/v1/resources/upload?workspaceId=` | editor | 300 per minute, and 30 per hour, per user | `resource/handler_test`, `server/upload_limit_test`, `server/security_test`, `server/checklist_test` |
+| GET | `/api/v1/resources?workspaceId=` | member | 300 per minute per user | `resource/handler_test`, `resource/integration_test`, `resource/roles_test` |
+| GET | `/api/v1/resources/:id/content` | member | 300 per minute per user | `resource/handler_test`, `server/processing_test` |
+| DELETE | `/api/v1/resources/:id` | editor | 300 per minute per user | `resource/handler_test`, `resource/roles_test`, `server/checklist_test` |
+| POST | `/api/v1/resource-groups` | editor | 300 per minute per user | `resourcegroup/handler_test`, `resourcegroup/integration_test`, `resourcegroup/roles_test` |
+| GET | `/api/v1/resource-groups?workspaceId=` | member | 300 per minute per user | `resourcegroup/handler_test`, `resourcegroup/integration_test`, `resourcegroup/roles_test` |
+| PATCH | `/api/v1/resource-groups/:id` | editor | 300 per minute per user | `resourcegroup/handler_test` |
+| DELETE | `/api/v1/resource-groups/:id` | editor | 300 per minute per user | `resourcegroup/handler_test` |
+| POST | `/api/v1/resource-groups/:id/resources/:resourceId` | editor | 300 per minute per user | `resourcegroup/handler_test`, `server/checklist_test` |
+| DELETE | `/api/v1/resource-groups/:id/resources/:resourceId` | editor | 300 per minute per user | `resourcegroup/handler_test` |
+| POST | `/api/v1/questions` | editor | 300 per minute, and 10 generations per hour, per user (counted only once its checks pass) | `question/handler_test`, `server/questions_test` |
+| GET | `/api/v1/questions?workbenchId=` | member | 300 per minute per user | `question/handler_test` |
+| PATCH | `/api/v1/questions/:id` | editor | 300 per minute per user | `question/handler_test`, `server/questions_test` |
+| DELETE | `/api/v1/questions/:id` | editor | 300 per minute per user | `question/handler_test`, `server/questions_test` |
+| POST | `/api/v1/questions/:id/regenerate` | editor | 300 per minute, and 30 regenerations per hour, per user (counted only once its checks pass) | `question/handler_test`, `server/regenerate_export_test` |
+| GET | `/api/v1/questions/export/pdf?workbenchId=&answers=` | member | 300 per minute, and 30 exports per hour, per user (counted only once the workbench has questions) | `question/handler_test`, `server/regenerate_export_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

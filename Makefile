@@ -12,7 +12,7 @@ GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down run build test test-db test-race fuzz lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check
+.PHONY: up down run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -26,7 +26,12 @@ run:           ## start the API
 build:
 	go build -o bin/study ./cmd/api
 
-test:
+# The tests run with GEMINI_API_KEY and RUN_GEMINI_TESTS empty, whatever .env
+# and the shell say: then no test calls the real Gemini API.
+test test-db cover: export GEMINI_API_KEY =
+test test-db cover: export RUN_GEMINI_TESTS =
+
+test:          ## all tests; those against the database skip without it
 	go test ./...
 
 # A target-specific exported variable instead of `VAR=x cmd`, so it works in cmd.exe too.
@@ -63,6 +68,14 @@ fuzz:          ## each fuzz test for FUZZTIME (default 10s)
 	$(FUZZ) -fuzz='^FuzzResetToken$$' ./internal/auth
 	$(FUZZ) -fuzz='^FuzzAcceptToken$$' ./internal/invite
 	$(FUZZ) -fuzz='^FuzzFromPDF$$' ./internal/extract
+
+# All tests with the database. -coverpkg counts, in every package, what every
+# test runs: code that only the router tests reach counts too. Open
+# coverage.html in a browser: each file, what ran in green, the rest in red.
+cover: export TEST_DATABASE_URL = $(DATABASE_URL)
+cover:         ## coverage of all tests: coverage.out and coverage.html (needs make up + migrate-up)
+	go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+	go tool cover -html=coverage.out -o coverage.html
 
 # golangci-lint is a tool, not a dependency of the module: go run builds the
 # pinned version with your Go, so it understands this module's Go version (a
