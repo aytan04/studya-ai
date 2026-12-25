@@ -7,7 +7,9 @@ package response
 
 import (
 	"context"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -63,8 +65,13 @@ func Error(c *gin.Context, err error) {
 	c.Abort()
 }
 
-// Abort writes an AppError as a Failure body right now.
+// Abort writes an AppError as a Failure body right now, with a Retry-After
+// header when the AppError has a RetryAfter.
 func Abort(c *gin.Context, e *AppError) {
+	if e.RetryAfter > 0 {
+		// Whole seconds, rounded up, so a client that waits that long gets in.
+		c.Header("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
+	}
 	c.AbortWithStatusJSON(e.Status, Failure{
 		Success:    false,
 		StatusCode: e.Status,

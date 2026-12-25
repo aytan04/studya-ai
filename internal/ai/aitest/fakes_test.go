@@ -133,6 +133,40 @@ func TestFakeGeneratorJSON(t *testing.T) {
 	}
 }
 
+// An answer's Usage is added to the Request's, as Gemini adds the tokens it
+// reports: two calls sum up. A Request without Usage asks for nothing.
+func TestFakeGeneratorReportsUsage(t *testing.T) {
+	ctx := context.Background()
+	g := &FakeGenerator{Answers: []Answer{
+		{Text: `{"n": 1}`, Usage: ai.Usage{InputTokens: 100, OutputTokens: 20, ThinkingTokens: 3}},
+		{Text: "not JSON", Usage: ai.Usage{InputTokens: 50, OutputTokens: 10, ThinkingTokens: 1}},
+		{Text: `{"n": 3}`, Usage: ai.Usage{InputTokens: 7}},
+	}}
+	schema := &ai.Schema{Type: ai.TypeObject, Fields: []ai.Field{{Name: "n", Schema: &ai.Schema{Type: ai.TypeInteger}}}}
+	var usage ai.Usage
+	var out struct{ N int }
+	_ = g.GenerateJSON(ctx, ai.Request{Prompt: "p", Usage: &usage}, schema, &out)
+	_ = g.GenerateJSON(ctx, ai.Request{Prompt: "p", Usage: &usage}, schema, &out)
+	if want := (ai.Usage{InputTokens: 150, OutputTokens: 30, ThinkingTokens: 4}); usage != want {
+		t.Errorf("usage = %+v, want %+v", usage, want)
+	}
+	if err := g.GenerateJSON(ctx, ai.Request{Prompt: "p"}, schema, &out); err != nil || out.N != 3 {
+		t.Errorf("without Usage: %v, %d", err, out.N)
+	}
+}
+
+// A schema with a mistake is refused, as Gemini refuses it, before anything
+// is recorded: so a service's tests check its schema too.
+func TestFakeGeneratorChecksTheSchema(t *testing.T) {
+	g := &FakeGenerator{Text: `{"n": 3}`}
+	var out struct{ N int }
+	bad := &ai.Schema{Type: ai.TypeObject} // an object without fields
+	err := g.GenerateJSON(context.Background(), ai.Request{Prompt: "p"}, bad, &out)
+	if err == nil || err.Error() != "ai: schema: the answer is an object without fields" || len(g.Calls()) != 0 {
+		t.Errorf("err = %v, %d calls; want the schema's mistake, no call", err, len(g.Calls()))
+	}
+}
+
 // A call whose context has ended does nothing, as with Gemini.
 func TestFakesWithAContextThatEnded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

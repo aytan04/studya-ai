@@ -67,6 +67,17 @@ type Request struct {
 	FileURIs        []FileRef // the files the model reads with the question
 	Temperature     *float32  // how much answers may vary; nil: the model's default
 	MaxOutputTokens int32     // the longest answer, in tokens; 0: the model's own limit
+	// Usage, when not nil, gets the tokens of the call added to it, as the API
+	// counts them, also when the answer cannot be used: a feature that asks
+	// twice sums both calls, for its log.
+	Usage *Usage
+}
+
+// Usage is how many tokens calls used, as the API reports them.
+type Usage struct {
+	InputTokens    int // the prompt, with its files
+	OutputTokens   int // the answer
+	ThinkingTokens int // the model's thinking before the answer, which counts as output
 }
 
 // The errors of this package. The Gemini code turns every error of the SDK

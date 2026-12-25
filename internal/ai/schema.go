@@ -37,9 +37,11 @@ const (
 	TypeBoolean Type = "boolean"
 )
 
-// check finds the mistakes in a schema before anything is sent, so a bug in
+// Check finds the mistakes in a schema before anything is sent, so a bug in
 // a service's schema is a clear error here, not a 400 from the API.
-func (s *Schema) check() error {
+// GenerateJSON runs it first, and so does aitest's FakeGenerator: a
+// service's tests check its schema too.
+func (s *Schema) Check() error {
 	return s.checkAt("the answer")
 }
 

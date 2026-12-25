@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis_rate/v10"
@@ -34,7 +35,12 @@ func ByIP(c *gin.Context) string { return c.ClientIP() }
 // ByUser counts requests per signed-in user. Use it only behind RequireAuth:
 // anywhere else MustCurrentUser panics.
 func ByUser(c *gin.Context) string {
-	return strconv.FormatInt(auth.MustCurrentUser(c).UserID, 10)
+	return UserKey(auth.MustCurrentUser(c).UserID)
+}
+
+// UserKey is the key ByUser counts a user's requests under: their id.
+func UserKey(userID int64) string {
+	return strconv.FormatInt(userID, 10)
 }
 
 // Middleware lets a request through while its key is within limit, counted
@@ -81,4 +87,35 @@ func (b Builder) For(rule Rule) gin.HandlerFunc {
 		return func(c *gin.Context) { c.Next() }
 	}
 	return Middleware(b.Limiter, rule.Name, rule.Limit, rule.Key, b.Logger)
+}
+
+// ForUser is For for a service that counts a user's request itself, once its
+// own checks have passed: the question service counts a generation, not a
+// request that gets a 404 or a 409 first (see AIGenerate). The function it
+// returns counts one request of the user under the key that Middleware with
+// ByUser uses, so a rule counts the same either way. Within the limit it
+// returns nil; over it, a 429 AppError whose RetryAfter response.Abort sends
+// as Retry-After. Like Middleware, it lets the request through when Redis
+// does not answer, and with Enabled false it counts nothing. It sends no
+// X-RateLimit headers: it has no response to put them on.
+func (b Builder) ForUser(rule Rule) func(ctx context.Context, userID int64) error {
+	if !b.Enabled {
+		return func(context.Context, int64) error { return nil }
+	}
+	return func(ctx context.Context, userID int64) error {
+		res, err := b.Limiter.Allow(ctx, "rl:"+rule.Name+":"+UserKey(userID), rule.Limit)
+		if err != nil {
+			// Fail open, as Middleware does, for the same reason.
+			b.Logger.WarnContext(ctx, "rate limiter unavailable, request let through",
+				"limit", rule.Name, "request_id", response.RequestIDFrom(ctx), "error", err)
+			return nil
+		}
+		if res.Allowed == 0 {
+			e := response.TooManyRequests()
+			e.Err = errors.New("rate limit " + rule.Name + " exceeded") // for the request log
+			e.RetryAfter = max(res.RetryAfter, time.Second)
+			return e
+		}
+		return nil
+	}
 }

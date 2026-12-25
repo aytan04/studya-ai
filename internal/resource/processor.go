@@ -41,6 +41,11 @@ const (
 	// own, and after the API refused the key or the model.
 	rateLimitPause = time.Minute
 	badConfigPause = 10 * time.Minute
+	// refuseFor: a file whose Gemini copy failed for a reason that trying
+	// again at once would not fix (Gemini refused it, say) is not tried again
+	// for this long. Not for ever: the reason may have been a passing one,
+	// like a database that did not answer.
+	refuseFor = time.Hour
 )
 
 // The extraction_status values that filetype.go does not set.
@@ -104,9 +109,9 @@ type Processor struct {
 	sweepInterval time.Duration
 
 	mu          sync.Mutex
-	queued      map[int64]bool // in the queue, or being worked on: Enqueue skips them
-	refused     map[int64]bool // Gemini refused their file: not tried again until a restart
-	pausedUntil time.Time      // no Gemini steps before this time
+	queued      map[int64]bool      // in the queue, or being worked on: Enqueue skips them
+	refused     map[int64]time.Time // their Gemini copy failed for good (see geminiFailed): not tried again before this time
+	pausedUntil time.Time           // no Gemini steps before this time
 
 	stop   chan struct{}      // closed by Stop, under mu: take no new work
 	cancel context.CancelFunc // ends the running jobs; Start sets it
@@ -115,6 +120,12 @@ type Processor struct {
 
 // errCopyPanicked: making a Gemini copy panicked. The stack is in the log.
 var errCopyPanicked = errors.New("making the Gemini copy panicked")
+
+// ErrRefused: EnsureGeminiFile did not try. Making the resource's Gemini copy
+// failed within the last refuseFor, for a reason that trying again at once
+// would not fix, like a file that Gemini refuses. A feature leaves such a
+// file out.
+var ErrRefused = errors.New("the resource's Gemini copy failed a moment ago")
 
 // NewProcessor returns a Processor with this many workers (cfg.AIWorkers).
 // It does nothing until Start. gemini may have no key (ai.Gemini reports it
@@ -136,7 +147,7 @@ func NewProcessor(repo ProcessorRepository, files storage.Storage, gemini ai.Fil
 		jobTimeout:    jobTimeout,
 		sweepInterval: sweepInterval,
 		queued:        map[int64]bool{},
-		refused:       map[int64]bool{},
+		refused:       map[int64]time.Time{},
 		stop:          make(chan struct{}),
 	}
 }
@@ -448,13 +459,19 @@ func (p *Processor) copyToGemini(ctx context.Context, res Resource) {
 // EnsureGeminiFile returns a Gemini copy of res's file that lasts at least
 // freshFor more: the copy it has, or a new one, uploaded from the storage.
 // Without a key it is ai.ErrNotConfigured; for a resource that is gone,
-// ErrNotFound; otherwise the errors of package ai.
+// ErrNotFound; for one whose copy failed a moment ago for good, ErrRefused,
+// without a new try; otherwise the errors of package ai.
 func (p *Processor) EnsureGeminiFile(ctx context.Context, res Resource) (ai.FileRef, error) {
 	if ref, ok := freshCopy(res, time.Now()); ok {
 		return ref, nil
 	}
 	if !p.withGemini {
 		return ai.FileRef{}, ai.ErrNotConfigured
+	}
+	// Gemini would only refuse the file again: each new try would cost an
+	// upload, which may take two minutes.
+	if p.isRefused(res.ID) {
+		return ai.FileRef{}, ErrRefused
 	}
 	ref, err := p.copyOf(ctx, res.ID)
 	if err != nil {
@@ -547,8 +564,10 @@ func freshCopy(res Resource, now time.Time) (ai.FileRef, bool) {
 // the next ones. A 429 pauses all Gemini steps for as long as the API asked
 // (or rateLimitPause): its limits are per project, so the next files would
 // only get a 429 too. A key or model that the API refuses pauses them for
-// badConfigPause. A file that Gemini refuses is not tried again until a
-// restart. Anything else the sweeper tries again.
+// badConfigPause. A file that Gemini refuses, or whose copy failed in
+// another way that a new try at once would not fix, is not tried again for
+// refuseFor, by the sweeper or by EnsureGeminiFile. Anything else the
+// sweeper tries again.
 func (p *Processor) geminiFailed(ctx context.Context, id int64, err error) {
 	class := ai.ErrorClass(err)
 	switch {
@@ -591,13 +610,20 @@ func (p *Processor) geminiPaused() bool {
 func (p *Processor) refuse(id int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.refused[id] = true
+	p.refused[id] = time.Now().Add(refuseFor)
 }
 
+// isRefused reports whether the resource's copy failed for good within the
+// last refuseFor. An older refusal is forgotten, and the file is tried again.
 func (p *Processor) isRefused(id int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.refused[id]
+	until, ok := p.refused[id]
+	if ok && !time.Now().Before(until) {
+		delete(p.refused, id)
+		return false
+	}
+	return ok
 }
 
 // DeleteCopies deletes Gemini copies in the background, once their rows are

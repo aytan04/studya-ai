@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
@@ -15,6 +16,7 @@ import (
 	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
+	"github.com/aytan04/studya/internal/question"
 	"github.com/aytan04/studya/internal/ratelimit"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/resourcegroup"
@@ -39,7 +41,8 @@ type Deps struct {
 	Google       auth.GoogleVerifier // checks the access tokens of Google sign-in
 	Storage      storage.Storage     // the uploaded files; an interface, so S3 can replace the folder later
 	Processor    *resource.Processor // the work on new files in the background (text, Gemini copies); nil: none
-	Redis        *redis.Client
+	AI           ai.Generator        // the AI model, which every AI feature shares (main limits its calls at once); nil: none
+	Redis        *redis.Client       // the locks of question generation
 	HealthChecks map[string]health.Checker
 }
 
@@ -62,7 +65,8 @@ func NewRouter(d Deps) *gin.Engine {
 
 	// limit builds the middleware for one rate limit (see ratelimit/limits.go).
 	// With RATE_LIMIT_ENABLED=false it only calls c.Next.
-	limit := ratelimit.Builder{Limiter: d.Limiter, Logger: d.Logger, Enabled: d.Config.RateLimitEnabled}.For
+	limits := ratelimit.Builder{Limiter: d.Limiter, Logger: d.Logger, Enabled: d.Config.RateLimitEnabled}
+	limit := limits.For
 
 	// Order matters. CORS comes right after RequestID, so every answer carries
 	// its headers, even a 401, 429 or 500: without them the browser hides the
@@ -126,6 +130,11 @@ func NewRouter(d Deps) *gin.Engine {
 		workbench.RegisterRoutes(api, workbench.NewHandler(workbench.NewService(workbench.NewRepository(d.DB))), protected)
 		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Processor, d.Logger, d.Config.MaxUploadBytes())
 		resource.RegisterRoutes(api, resource.NewHandler(resourceService), protected, limit(ratelimit.Upload))
+		// The question service makes the Gemini copies through the resource
+		// service, and counts the "ai-generate" limit itself, after its checks.
+		questionService := question.NewService(question.NewRepository(d.DB), resourceService, d.AI,
+			question.NewRedisLocker(d.Redis, d.Logger), limits.ForUser(ratelimit.AIGenerate), d.Logger)
+		question.RegisterRoutes(api, question.NewHandler(questionService), protected)
 		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
 	}
 
