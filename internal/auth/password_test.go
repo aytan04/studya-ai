@@ -83,7 +83,7 @@ func TestDummyHashCostsTheSameAsAUserHash(t *testing.T) {
 	if *dummyParams != *userParams {
 		t.Errorf("dummy hash params %+v, user hash params %+v", *dummyParams, *userParams)
 	}
-	if dummyHash() != dummyHash() {
+	if first, later := dummyHash(), dummyHash(); first != later {
 		t.Error("dummyHash made a new hash on a later call")
 	}
 }

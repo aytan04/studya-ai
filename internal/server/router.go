@@ -10,6 +10,7 @@ import (
 
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
@@ -44,6 +45,9 @@ type Deps struct {
 	AI           ai.Generator        // the AI model, which every AI feature shares (main limits its calls at once); nil: none
 	Redis        *redis.Client       // the locks of question generation
 	HealthChecks map[string]health.Checker
+	// Background runs the emails that requests start; main waits for it
+	// before the server stops. nil: NewRouter makes one that nobody waits for.
+	Background *background.Jobs
 }
 
 // NewRouter registers the middleware and every route. Without d.Queries it
@@ -103,12 +107,17 @@ func NewRouter(d Deps) *gin.Engine {
 	protected := gin.HandlersChain{authn.RequireAuth(), limit(ratelimit.User)}
 
 	if d.Queries != nil {
+		jobs := d.Background
+		if jobs == nil {
+			jobs = &background.Jobs{}
+		}
 		authService := auth.NewService(d.Queries, d.Tokens, d.Blocklist, auth.PasswordReset{
 			Store:       d.ResetStore,
 			Mailer:      d.Mailer,
 			TTL:         d.Config.PasswordResetTTL,
 			FrontendURL: d.Config.FrontendURL,
 		}, d.Google, d.Logger)
+		authService.SetBackground(jobs)
 		auth.RegisterRoutes(api, auth.NewHandler(authService, d.Config), protected, auth.RouteLimits{
 			Register:       limit(ratelimit.Register),
 			Login:          limit(ratelimit.Login),
@@ -126,6 +135,7 @@ func NewRouter(d Deps) *gin.Engine {
 		workspace.RegisterRoutes(api, workspace.NewHandler(workspace.NewService(workspace.NewRepository(d.DB), d.Storage, copies, d.Logger)), protected)
 		workspace.RegisterMemberRoutes(api, workspace.NewMemberHandler(workspace.NewMemberService(workspace.NewMemberRepository(d.DB))), protected)
 		inviteService := invite.NewService(invite.NewRepository(d.DB), d.Mailer, d.Config.FrontendURL, d.Logger)
+		inviteService.SetBackground(jobs)
 		invite.RegisterRoutes(api, invite.NewHandler(inviteService), protected, limit(ratelimit.Invite))
 		workbench.RegisterRoutes(api, workbench.NewHandler(workbench.NewService(workbench.NewRepository(d.DB))), protected)
 		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Processor, d.Logger, d.Config.MaxUploadBytes())

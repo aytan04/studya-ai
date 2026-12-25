@@ -1,0 +1,680 @@
+package server_test
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/config"
+	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/invite"
+	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/question"
+	"github.com/aytan04/studya/internal/resource"
+	"github.com/aytan04/studya/internal/resourcegroup"
+	"github.com/aytan04/studya/internal/server/servertest"
+	"github.com/aytan04/studya/internal/testutil"
+	"github.com/aytan04/studya/internal/workbench"
+	"github.com/aytan04/studya/internal/workspace"
+)
+
+// The isolation matrix: every protected route, called by every kind of
+// user, with the ids of W1 and with the ids of W2, through the real router
+// on the real database. Its rules:
+//
+//   - Who is not in the workspace (the outsider, the other workspace's
+//     owner) gets 404 "<Thing> not found", as for an id that does not
+//     exist: never 403, and never 200.
+//   - A member may view; an editor may view and edit; the owner may view,
+//     edit and manage. Anything else is 403.
+//   - The routes that name no workspace (the account, the settings, the
+//     list and the creation of workspaces) work for everyone signed in.
+//
+// Two routes have rules of their own: the owner cannot leave their
+// workspace (400), and only the person an invite was sent to can accept it
+// (403 for anyone else).
+//
+// A request that is refused, or that only reads, runs in one shared world,
+// which must be exactly as it was when the matrix ends. A request that
+// succeeds and writes runs in a fresh world of its own.
+
+// perm is who may call a route.
+type perm int
+
+const (
+	signedIn perm = iota // anyone signed in: the route names no workspace
+	view
+	edit
+	manage
+)
+
+// may is what each role may do. It is written out here, not taken from
+// package workspace: the matrix checks that package's table too.
+var may = map[string]map[perm]bool{
+	"owner":  {view: true, edit: true, manage: true},
+	"editor": {view: true, edit: true},
+	"member": {view: true},
+}
+
+// roles are the users of a world: W1's owner, editor and member, W2's
+// owner, and the outsider, who is in no workspace.
+var roles = []string{"owner", "editor", "member", "owner2", "outsider"}
+
+// things are the ids of one workspace's rows that the routes name.
+type things struct {
+	workspace    int64
+	workbench    int64 // with resource linked to it, and two questions
+	resource     int64 // in group, and linked to workbench
+	freeResource int64 // in no group, and linked to nothing
+	group        int64
+	question     int64 // a true_false question of medium difficulty
+	member       int64 // the member id (not the user id) of a member who is not the owner
+}
+
+// world is the data that the matrix's requests run on. W1 has its owner, an
+// editor and a member; W2 has its owner and a member; the outsider is in no
+// workspace, but has an invite to W1 that waits for them.
+type world struct {
+	users       map[string]db.User // by the names in roles
+	w1, w2      things
+	inviteToken string   // the token of the outsider's invite, from its email
+	secrets     []string // values that no answer may hold
+}
+
+func (w world) of(inW1 bool) things {
+	if inW1 {
+		return w.w1
+	}
+	return w.w2
+}
+
+// newWorld makes a world on the test database. Its users, and so all of
+// it, are deleted when the test ends.
+func newWorld(t *testing.T, srv *servertest.Server) world {
+	t.Helper()
+	pool := srv.Pool
+	w := world{users: map[string]db.User{}}
+	user := func(change ...func(*db.User)) db.User {
+		u := testutil.NewUser(t, pool, append(change, testutil.WithPassword("correct horse"))...)
+		w.secrets = append(w.secrets, *u.PasswordHash)
+		return u
+	}
+	for _, who := range []string{"owner", "editor", "member", "owner2"} {
+		w.users[who] = user()
+	}
+	w1 := testutil.NewWorkspace(t, pool, w.users["owner"].ID)
+	testutil.AddMember(t, pool, w1.ID, w.users["editor"].ID, "editor")
+	w.w1 = w.fill(t, pool, w1.ID, w.users["owner"].ID)
+	w.w1.member = testutil.AddMember(t, pool, w1.ID, w.users["member"].ID, "member").ID
+	w2 := testutil.NewWorkspace(t, pool, w.users["owner2"].ID)
+	w.w2 = w.fill(t, pool, w2.ID, w.users["owner2"].ID)
+	w.w2.member = testutil.AddMember(t, pool, w2.ID, user().ID, "member").ID
+
+	// The outsider is invited to W1 before they have an account, so the
+	// invite waits for them, with a token in its email.
+	email := testutil.Email()
+	testutil.MustStatus(t, testutil.Do(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/workspaces/%d/invites", w1.ID),
+		srv.Token(t, w.users["owner"].ID), invite.InviteRequest{Email: email, Role: workspace.RoleMember}), http.StatusCreated)
+	w.inviteToken = inviteToken(t, srv.Mail.WaitFor(t, email))
+	w.secrets = append(w.secrets, w.inviteToken)
+	w.users["outsider"] = user(func(u *db.User) { u.Email = email })
+	return w
+}
+
+// fill puts in the workspace the rows that the routes name, made by
+// ownerID.
+func (w *world) fill(t *testing.T, pool *pgxpool.Pool, workspaceID, ownerID int64) things {
+	t.Helper()
+	ctx := context.Background()
+	q := db.New(pool)
+	th := things{workspace: workspaceID}
+	th.workbench = testutil.NewWorkbench(t, pool, workspaceID, func(wb *db.Workbench) { wb.CreatedByID = &ownerID }).ID
+	// resource makes a file that is done, with its text and a Gemini copy
+	// for two days: the AI routes can use it at once.
+	resource := func(name string) int64 {
+		html, key := "<p>Cells divide.</p>", strings.ToLower(rand.Text())
+		gemini, uri, expires := "files/"+key, "https://gemini.test/files/"+key, time.Now().Add(47*time.Hour)
+		r := testutil.NewResource(t, pool, workspaceID, "done", func(r *db.Resource) {
+			r.OriginalName, r.UploadedByID, r.ContentHtml = name, &ownerID, &html
+			r.GeminiFileName, r.GeminiFileUri, r.GeminiExpiresAt = &gemini, &uri, &expires
+		})
+		w.secrets = append(w.secrets, r.FilePath, gemini, uri)
+		return r.ID
+	}
+	th.resource, th.freeResource = resource("cells.pdf"), resource("genes.pdf")
+	if _, err := q.LinkWorkbenchResources(ctx, db.LinkWorkbenchResourcesParams{
+		WorkbenchID: th.workbench, ResourceIds: []int64{th.resource}, WorkspaceID: workspaceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := q.CreateGroup(ctx, db.CreateGroupParams{WorkspaceID: workspaceID, Name: "Week 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.AddResourceToGroup(ctx, db.AddResourceToGroupParams{GroupID: g.ID, ResourceID: th.resource}); err != nil {
+		t.Fatal(err)
+	}
+	th.group = g.ID
+	th.question = testutil.NewQuestion(t, pool, th.workbench, "true_false").ID
+	testutil.NewQuestion(t, pool, th.workbench, "multiple_choice")
+	return th
+}
+
+// inviteToken is the token in the link of an invite email.
+func inviteToken(t *testing.T, m mail.Message) string {
+	t.Helper()
+	_, link, found := strings.Cut(m.Text, servertest.Origin+"/invites/accept?token=")
+	if !found {
+		t.Fatalf("the invite email has no link: %s", m.Text)
+	}
+	token, err := url.QueryUnescape(strings.Fields(link)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+// aiAnswer is the fake AI model's answer to the two AI routes: one
+// true_false question of medium difficulty, as the generation and the
+// regeneration in the matrix ask for.
+const aiAnswer = `{"questions":[{"type":"true_false","difficulty":"medium","text":"Is the cell the unit of life?",` +
+	`"options":["True","False"],"correctAnswer":"True","explanation":"The notes say so."}]}`
+
+// call is one request of the matrix: as the user of token, with the ids of
+// one workspace (of).
+type call struct {
+	t     *testing.T
+	srv   *servertest.Server
+	w     world
+	of    things
+	token string
+}
+
+func (c call) do(method, path string, body any) testutil.Result {
+	c.t.Helper()
+	return testutil.Do(c.t, c.srv, method, path, c.token, body)
+}
+
+// matrixRoute is one row of the matrix: a protected route as
+// router.Routes() names it, who may call it, what its 404 names, the status
+// of a success, and how to call it.
+type matrixRoute struct {
+	name   string
+	perm   perm
+	thing  string // the 404 says "<thing> not found"
+	status int
+	send   func(c call) testutil.Result
+}
+
+// writes reports whether a success of the route changes rows.
+func (r matrixRoute) writes() bool { return !strings.HasPrefix(r.name, "GET ") }
+
+// matrix is every protected route. A route added later must be added here
+// too: TestIsolationMatrix fails until it is.
+var matrix = []matrixRoute{
+	{"POST /api/v1/auth/logout", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/auth/logout", nil)
+	}},
+	{"GET /api/v1/auth/me", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, "/api/v1/auth/me", nil)
+	}},
+	{"GET /api/v1/settings/profile", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, "/api/v1/settings/profile", nil)
+	}},
+	{"PATCH /api/v1/settings/profile", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, "/api/v1/settings/profile", `{"name":"Ana"}`)
+	}},
+	{"POST /api/v1/workspaces", signedIn, "", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/workspaces", `{"name":"Chemistry"}`)
+	}},
+	{"GET /api/v1/workspaces", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, "/api/v1/workspaces", nil)
+	}},
+	{"GET /api/v1/workspaces/:id/overview", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/workspaces/%d/overview", c.of.workspace), nil)
+	}},
+	{"PATCH /api/v1/workspaces/:id", edit, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/workspaces/%d", c.of.workspace), `{"name":"Cells"}`)
+	}},
+	{"DELETE /api/v1/workspaces/:id", manage, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%d", c.of.workspace), nil)
+	}},
+	{"GET /api/v1/workspaces/:id/members", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/workspaces/%d/members", c.of.workspace), nil)
+	}},
+	{"PATCH /api/v1/workspaces/:id/members/:memberId", manage, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/workspaces/%d/members/%d", c.of.workspace, c.of.member), `{"role":"editor"}`)
+	}},
+	{"DELETE /api/v1/workspaces/:id/members/:memberId", manage, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%d/members/%d", c.of.workspace, c.of.member), nil)
+	}},
+	{"DELETE /api/v1/workspaces/:id/members/me", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%d/members/me", c.of.workspace), nil)
+	}},
+	{"POST /api/v1/workspaces/:id/invites", manage, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/workspaces/%d/invites", c.of.workspace),
+			invite.InviteRequest{Email: testutil.Email(), Role: workspace.RoleMember})
+	}},
+	{"POST /api/v1/invites/accept", signedIn, "", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/invites/accept", invite.AcceptRequest{Token: c.w.inviteToken})
+	}},
+	{"POST /api/v1/workbenches", edit, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/workbenches", map[string]any{"workspaceId": c.of.workspace, "name": "Genetics"})
+	}},
+	{"GET /api/v1/workbenches", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/workbenches?workspaceId=%d", c.of.workspace), nil)
+	}},
+	{"PATCH /api/v1/workbenches/:id", edit, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/workbenches/%d", c.of.workbench), `{"name":"Genetics"}`)
+	}},
+	{"DELETE /api/v1/workbenches/:id", edit, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/workbenches/%d", c.of.workbench), nil)
+	}},
+	{"GET /api/v1/workbenches/:id/resources", view, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/workbenches/%d/resources", c.of.workbench), nil)
+	}},
+	{"PUT /api/v1/workbenches/:id/resources", edit, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPut, fmt.Sprintf("/api/v1/workbenches/%d/resources", c.of.workbench),
+			map[string][]int64{"resourceIds": {c.of.resource, c.of.freeResource}})
+	}},
+	{"POST /api/v1/resources/upload", edit, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.srv.Upload(c.t, c.token, c.of.workspace, "notes.txt", "Cells divide.")
+	}},
+	{"GET /api/v1/resources", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/resources?workspaceId=%d", c.of.workspace), nil)
+	}},
+	{"GET /api/v1/resources/:id/content", view, "Resource", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/resources/%d/content", c.of.resource), nil)
+	}},
+	{"DELETE /api/v1/resources/:id", edit, "Resource", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/resources/%d", c.of.resource), nil)
+	}},
+	{"POST /api/v1/resource-groups", edit, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/resource-groups", map[string]any{"workspaceId": c.of.workspace, "name": "Week 2"})
+	}},
+	{"GET /api/v1/resource-groups", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/resource-groups?workspaceId=%d", c.of.workspace), nil)
+	}},
+	{"PATCH /api/v1/resource-groups/:id", edit, "Resource group", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/resource-groups/%d", c.of.group), `{"name":"Week 3"}`)
+	}},
+	{"DELETE /api/v1/resource-groups/:id", edit, "Resource group", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/resource-groups/%d", c.of.group), nil)
+	}},
+	{"POST /api/v1/resource-groups/:id/resources/:resourceId", edit, "Resource group", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/resource-groups/%d/resources/%d", c.of.group, c.of.freeResource), nil)
+	}},
+	{"DELETE /api/v1/resource-groups/:id/resources/:resourceId", edit, "Resource group", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/resource-groups/%d/resources/%d", c.of.group, c.of.resource), nil)
+	}},
+	{"POST /api/v1/questions", edit, "Workbench", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/questions", map[string]any{
+			"workbenchId": c.of.workbench, "count": 1, "types": []string{"true_false"}, "difficulty": "medium",
+		})
+	}},
+	{"GET /api/v1/questions", view, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/questions?workbenchId=%d", c.of.workbench), nil)
+	}},
+	{"GET /api/v1/questions/export/pdf", view, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/questions/export/pdf?workbenchId=%d", c.of.workbench), nil)
+	}},
+	{"PATCH /api/v1/questions/:id", edit, "Question", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/questions/%d", c.of.question), `{"text":"Which process copies a cell?"}`)
+	}},
+	{"DELETE /api/v1/questions/:id", edit, "Question", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/questions/%d", c.of.question), nil)
+	}},
+	{"POST /api/v1/questions/:id/regenerate", edit, "Question", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/questions/%d/regenerate", c.of.question), nil)
+	}},
+}
+
+// roleIn is the role that the user named who has in W1 (inW1) or in W2;
+// "" when they are not in that workspace.
+func roleIn(who string, inW1 bool) string {
+	switch {
+	case inW1 && (who == "owner" || who == "editor" || who == "member"):
+		return who
+	case !inW1 && who == "owner2":
+		return "owner"
+	}
+	return ""
+}
+
+// outcome is what a call must get: its status, and for an error, its
+// message.
+type outcome struct {
+	status  int
+	message string
+}
+
+// want is what the user named who must get from r, with the ids of W1
+// (inW1) or of W2.
+func want(r matrixRoute, who string, inW1 bool) outcome {
+	if r.name == "POST /api/v1/invites/accept" {
+		if who == "outsider" { // the invite was sent to them
+			return outcome{status: r.status}
+		}
+		return outcome{http.StatusForbidden, "This invite was sent to a different email address"}
+	}
+	if r.perm == signedIn {
+		return outcome{status: r.status}
+	}
+	role := roleIn(who, inW1)
+	switch {
+	case role == "":
+		return outcome{http.StatusNotFound, r.thing + " not found"}
+	case !may[role][r.perm]:
+		return outcome{http.StatusForbidden, "You don't have permission to do this"}
+	case role == "owner" && r.name == "DELETE /api/v1/workspaces/:id/members/me":
+		return outcome{http.StatusBadRequest, "The owner cannot leave. Delete the workspace instead."}
+	}
+	return outcome{status: r.status}
+}
+
+// answer is the body of one answer that the matrix got, and the values that
+// the world it ran in must keep to itself.
+type answer struct {
+	label   string
+	body    []byte
+	secrets []string
+}
+
+// check sends r as the user named who, with the ids of W1 or W2, and reports
+// an answer that is not want.
+func check(t *testing.T, srv *servertest.Server, r matrixRoute, w world, who string, inW1 bool, want outcome) answer {
+	t.Helper()
+	label := fmt.Sprintf("%s as %s with the ids of %s", r.name, who, map[bool]string{true: "W1", false: "W2"}[inW1])
+	res := r.send(call{t: t, srv: srv, w: w, of: w.of(inW1), token: srv.Token(t, w.users[who].ID)})
+	if res.Status != want.status || (want.message != "" && (res.Message != want.message || res.Success)) {
+		t.Errorf("%s: %v; want %d %s", label, res, want.status, want.message)
+	}
+	return answer{label, res.Body, w.secrets}
+}
+
+// snapshotQueries read what the world's two workspaces ($1) hold.
+var snapshotQueries = []string{
+	"SELECT id, name, owner_id, updated_at FROM workspaces WHERE id = ANY($1) ORDER BY id",
+	"SELECT id, workspace_id, user_id, role FROM workspace_members WHERE workspace_id = ANY($1) ORDER BY id",
+	"SELECT id, workspace_id, email, role, status, token_hash FROM workspace_invites WHERE workspace_id = ANY($1) ORDER BY id",
+	"SELECT id, workspace_id, name, updated_at FROM workbenches WHERE workspace_id = ANY($1) ORDER BY id",
+	`SELECT l.workbench_id, l.resource_id FROM workbench_resources l JOIN workbenches wb ON wb.id = l.workbench_id
+		WHERE wb.workspace_id = ANY($1) ORDER BY 1, 2`,
+	"SELECT id, workspace_id, original_name, extraction_status FROM resources WHERE workspace_id = ANY($1) ORDER BY id",
+	"SELECT id, workspace_id, name, updated_at FROM resource_groups WHERE workspace_id = ANY($1) ORDER BY id",
+	`SELECT i.group_id, i.resource_id FROM resource_group_items i JOIN resource_groups g ON g.id = i.group_id
+		WHERE g.workspace_id = ANY($1) ORDER BY 1, 2`,
+	`SELECT q.id, q.workbench_id, q.type, q.text, q.correct_answer, q.updated_at FROM questions q
+		JOIN workbenches wb ON wb.id = q.workbench_id WHERE wb.workspace_id = ANY($1) ORDER BY q.id`,
+}
+
+// snapshot is what the world's two workspaces hold, as text: their rows,
+// and their files in the storage.
+func snapshot(t *testing.T, srv *servertest.Server, w world) string {
+	t.Helper()
+	ids := []int64{w.w1.workspace, w.w2.workspace}
+	var b strings.Builder
+	for _, sql := range snapshotQueries {
+		rows, err := srv.Pool.Query(context.Background(), sql, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			values, err := rows.Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintln(&b, values...)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&b, "--")
+	}
+	for _, id := range ids {
+		files, err := os.ReadDir(filepath.Join(srv.Files.Root(), strconv.FormatInt(id, 10)))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			fmt.Fprintln(&b, "file", id, f.Name())
+		}
+	}
+	return b.String()
+}
+
+// secretKeys are the names of columns that no answer may hold, as the API
+// would name them and as the database does.
+var secretKeys = []string{
+	"passwordHash", "password_hash", "refreshTokenHash", "refresh_token_hash",
+	"filePath", "file_path", "geminiFileUri", "gemini_file_uri",
+	"geminiFileName", "gemini_file_name", "tokenHash", "token_hash",
+}
+
+func TestIsolationMatrix(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{})
+	srv.AI.Text = aiAnswer
+	shared := newWorld(t, srv)
+	before := snapshot(t, srv, shared)
+	var answers []answer // every answer, for the last check
+
+	// The safety net: a protected route that the matrix does not test fails
+	// here, so that each route of the days to come joins the matrix.
+	t.Run("every protected route is in the matrix", func(t *testing.T) {
+		public := map[string]bool{
+			"GET /health":                       true,
+			"POST /api/v1/auth/register":        true,
+			"POST /api/v1/auth/login":           true,
+			"POST /api/v1/auth/refresh":         true,
+			"POST /api/v1/auth/google":          true,
+			"POST /api/v1/auth/forgot-password": true,
+			"POST /api/v1/auth/reset-password":  true,
+		}
+		inMatrix := map[string]bool{}
+		for _, r := range matrix {
+			if inMatrix[r.name] {
+				t.Errorf("%s is in the matrix twice", r.name)
+			}
+			inMatrix[r.name] = true
+		}
+		routes := map[string]bool{}
+		for _, r := range srv.Router.Routes() {
+			name := r.Method + " " + r.Path
+			routes[name] = true
+			if public[name] && inMatrix[name] {
+				t.Errorf("%s is public, and in the matrix too", name)
+			}
+			if !public[name] && !inMatrix[name] {
+				t.Errorf("%s is a protected route that the isolation matrix does not test: add it to the matrix", name)
+			}
+		}
+		for name := range inMatrix {
+			if !routes[name] {
+				t.Errorf("the matrix tests %s, which is not a route", name)
+			}
+		}
+		for name := range public {
+			if !routes[name] {
+				t.Errorf("%s is listed as public, but is not a route", name)
+			}
+		}
+	})
+
+	// Every protected route refuses a request without a valid access token,
+	// before it reads anything.
+	t.Run("without a valid access token", func(t *testing.T) {
+		owner := shared.users["owner"].ID
+		expired, err := auth.NewTokenManager(&config.Config{
+			JWTAccessSecret: srv.Config.JWTAccessSecret, JWTRefreshSecret: srv.Config.JWTRefreshSecret,
+			JWTAccessTTL: -time.Hour, JWTRefreshTTL: time.Hour,
+		}).Issue(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := srv.Tokens.Issue(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range matrix {
+			for _, tt := range []struct{ label, token, message string }{
+				{"no token", "", "Missing or invalid Authorization header"},
+				{"an expired access token", expired.AccessToken, "Invalid or expired token"},
+				{"a refresh token", fresh.RefreshToken, "Invalid or expired token"},
+			} {
+				res := r.send(call{t: t, srv: srv, w: shared, of: shared.w1, token: tt.token})
+				if res.Status != http.StatusUnauthorized || res.Message != tt.message {
+					t.Errorf("%s with %s: %v; want 401 %s", r.name, tt.label, res, tt.message)
+				}
+			}
+		}
+	})
+
+	t.Run("the matrix", func(t *testing.T) {
+		for _, r := range matrix {
+			for _, inW1 := range []bool{true, false} {
+				if r.perm == signedIn && !inW1 {
+					continue // the route names no workspace
+				}
+				for _, who := range roles {
+					want := want(r, who, inW1)
+					if want.status < 300 && r.writes() {
+						t.Run(fmt.Sprintf("%s as %s in %v", r.name, who, map[bool]string{true: "W1", false: "W2"}[inW1]), func(t *testing.T) {
+							answers = append(answers, check(t, srv, r, newWorld(t, srv), who, inW1, want))
+						})
+						continue
+					}
+					answers = append(answers, check(t, srv, r, shared, who, inW1, want))
+				}
+			}
+		}
+	})
+
+	// A request that mixes the ids of two workspaces is refused, and changes
+	// nothing.
+	t.Run("mixed ids", func(t *testing.T) {
+		owner := srv.Token(t, shared.users["owner"].ID)
+		w1, w2 := shared.w1, shared.w2
+		for _, tt := range []struct {
+			label, method, path string
+			body                any
+			want                outcome
+		}{
+			{"W1's workbench with W2's resource", http.MethodPut, fmt.Sprintf("/api/v1/workbenches/%d/resources", w1.workbench),
+				map[string][]int64{"resourceIds": {w1.freeResource, w2.resource}},
+				outcome{http.StatusBadRequest, "Some resources do not exist in this workspace"}},
+			{"W1's group with W2's resource", http.MethodPost, fmt.Sprintf("/api/v1/resource-groups/%d/resources/%d", w1.group, w2.resource),
+				nil, outcome{http.StatusNotFound, "Resource not found"}},
+			{"W1's group without W2's resource", http.MethodDelete, fmt.Sprintf("/api/v1/resource-groups/%d/resources/%d", w1.group, w2.resource),
+				nil, outcome{http.StatusOK, ""}}, // a resource that is not in the group is fine, and changes nothing
+			{"W1's workspace with W2's member, a new role", http.MethodPatch, fmt.Sprintf("/api/v1/workspaces/%d/members/%d", w1.workspace, w2.member),
+				`{"role":"editor"}`, outcome{http.StatusNotFound, "Member not found"}},
+			{"W1's workspace with W2's member, removed", http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%d/members/%d", w1.workspace, w2.member),
+				nil, outcome{http.StatusNotFound, "Member not found"}},
+		} {
+			res := testutil.Do(t, srv, tt.method, tt.path, owner, tt.body)
+			if res.Status != tt.want.status || res.Message != tt.want.message {
+				t.Errorf("%s: %v; want %d %s", tt.label, res, tt.want.status, tt.want.message)
+			}
+			answers = append(answers, answer{tt.label, res.Body, shared.secrets})
+		}
+	})
+
+	// The lists hold the rows of the workspace they name, and only those;
+	// GET /workspaces holds the user's own workspaces only.
+	t.Run("lists", func(t *testing.T) {
+		get := func(who, path string) testutil.Result {
+			t.Helper()
+			res := testutil.MustOK(t, testutil.Do(t, srv, http.MethodGet, path, srv.Token(t, shared.users[who].ID), nil))
+			answers = append(answers, answer{"GET " + path + " as " + who, res.Body, shared.secrets})
+			return res
+		}
+		for who, want := range map[string][]int64{
+			"owner": {shared.w1.workspace}, "editor": {shared.w1.workspace}, "member": {shared.w1.workspace},
+			"owner2": {shared.w2.workspace}, "outsider": nil,
+		} {
+			var ids []int64
+			for _, ws := range testutil.Data[[]workspace.WorkspaceResponse](t, get(who, "/api/v1/workspaces")) {
+				ids = append(ids, ws.ID)
+			}
+			if !slices.Equal(ids, want) {
+				t.Errorf("GET /workspaces as %s: %v, want %v", who, ids, want)
+			}
+		}
+		for who, th := range map[string]things{"owner": shared.w1, "member": shared.w1, "owner2": shared.w2} {
+			var workbenches, resources, groups, questions []int64
+			for _, wb := range testutil.Data[[]workbench.WorkbenchResponse](t, get(who, fmt.Sprintf("/api/v1/workbenches?workspaceId=%d", th.workspace))) {
+				workbenches = append(workbenches, wb.ID)
+				if wb.WorkspaceID != th.workspace {
+					t.Errorf("%s lists workbench %d of workspace %d, want only workspace %d's", who, wb.ID, wb.WorkspaceID, th.workspace)
+				}
+			}
+			for _, r := range testutil.Data[[]resource.ResourceResponse](t, get(who, fmt.Sprintf("/api/v1/resources?workspaceId=%d", th.workspace))) {
+				resources = append(resources, r.ID)
+				if r.WorkspaceID != th.workspace {
+					t.Errorf("%s lists resource %d of workspace %d, want only workspace %d's", who, r.ID, r.WorkspaceID, th.workspace)
+				}
+			}
+			for _, g := range testutil.Data[[]resourcegroup.GroupResponse](t, get(who, fmt.Sprintf("/api/v1/resource-groups?workspaceId=%d", th.workspace))) {
+				groups = append(groups, g.ID)
+				if g.WorkspaceID != th.workspace {
+					t.Errorf("%s lists group %d of workspace %d, want only workspace %d's", who, g.ID, g.WorkspaceID, th.workspace)
+				}
+			}
+			for _, q := range testutil.Data[[]question.QuestionResponse](t, get(who, fmt.Sprintf("/api/v1/questions?workbenchId=%d", th.workbench))) {
+				questions = append(questions, q.ID)
+				if q.WorkbenchID != th.workbench {
+					t.Errorf("%s lists question %d of workbench %d, want only workbench %d's", who, q.ID, q.WorkbenchID, th.workbench)
+				}
+			}
+			// The counts of the world, so that an empty list cannot pass.
+			slices.Sort(resources)
+			if !slices.Equal(workbenches, []int64{th.workbench}) || !slices.Equal(resources, []int64{th.resource, th.freeResource}) ||
+				!slices.Equal(groups, []int64{th.group}) || len(questions) != 2 || !slices.Contains(questions, th.question) {
+				t.Errorf("the lists of %s: workbenches %v, resources %v, groups %v, questions %v; want the world's",
+					who, workbenches, resources, groups, questions)
+			}
+		}
+	})
+
+	// Nothing that was refused, or only read, changed the shared world: not
+	// a row of its workspaces, and not a file.
+	t.Run("the refused requests changed nothing", func(t *testing.T) {
+		if after := snapshot(t, srv, shared); after != before {
+			t.Errorf("the shared world changed.\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	})
+
+	// No answer of all of the above holds a secret column, by its name or by
+	// its value: password and token hashes, storage paths, Gemini copies,
+	// and the invite's token, which only its email may hold.
+	t.Run("no answer holds a secret", func(t *testing.T) {
+		if len(answers) < 300 {
+			t.Fatalf("only %d answers to look at", len(answers))
+		}
+		for _, a := range answers {
+			for _, key := range secretKeys {
+				if strings.Contains(string(a.body), `"`+key+`"`) {
+					t.Errorf("%s: the answer holds the key %q: %.300s", a.label, key, a.body)
+				}
+			}
+			for _, secret := range a.secrets {
+				if strings.Contains(string(a.body), secret) {
+					t.Errorf("%s: the answer holds the secret %q: %.300s", a.label, secret, a.body)
+				}
+			}
+		}
+	})
+}

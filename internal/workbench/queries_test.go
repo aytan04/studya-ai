@@ -2,105 +2,32 @@ package workbench
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
-	"os"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/testutil"
 	"github.com/aytan04/studya/internal/workspace"
 )
 
 // These tests check the SQL of queries/workbenches.sql on a real, migrated
 // database (repository_test.go checks the repository on it). They run only
 // when TEST_DATABASE_URL is set (make test-db sets it to DATABASE_URL).
+// Their rows come from package testutil: in testutil.Tx, which is rolled
+// back when the test ends, or on the pool (testutil.DB), where the users
+// that testutil made are deleted when the test ends, and with them the
+// rest.
 
-// testPool connects to the test database, or skips the test without one.
-func testPool(t *testing.T) *pgxpool.Pool {
+// newWorkbench creates a workbench named name in the workspace, made by
+// createdByID, and returns its id.
+func newWorkbench(t *testing.T, conn db.DBTX, workspaceID, createdByID int64, name string) int64 {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set; run make test-db")
-	}
-	pool, err := database.NewPostgres(context.Background(), url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
-
-// testTx returns a transaction that is rolled back when the test ends, so the
-// test leaves no data behind.
-func testTx(t *testing.T) pgx.Tx {
-	t.Helper()
-	tx, err := testPool(t).Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-	return tx
-}
-
-// randomEmail cannot clash with a real account the database may hold.
-func randomEmail() string {
-	return "integration-" + strings.ToLower(rand.Text()) + "@example.com"
-}
-
-// newUser creates a user, and returns their id.
-func newUser(t *testing.T, q *db.Queries) int64 {
-	t.Helper()
-	u, err := q.CreateUser(context.Background(), db.CreateUserParams{Email: randomEmail(), Name: "Test user"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return u.ID
-}
-
-// committedUser creates a user for a test that commits for real (on
-// testPool), and deletes them when the test ends, which deletes their
-// workspaces, and all in them, too.
-func committedUser(t *testing.T, pool *pgxpool.Pool) int64 {
-	t.Helper()
-	id := newUser(t, db.New(pool))
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", id) })
-	return id
-}
-
-// newWorkspace creates a workspace owned by ownerID, who is its first member.
-func newWorkspace(t *testing.T, q *db.Queries, ownerID int64) int64 {
-	t.Helper()
-	ctx := context.Background()
-	ws, err := q.CreateWorkspace(ctx, db.CreateWorkspaceParams{Name: "Biology", OwnerID: ownerID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	joinAs(t, q, ws.ID, ownerID, workspace.RoleOwner)
-	return ws.ID
-}
-
-// joinAs adds the user to the workspace with role.
-func joinAs(t *testing.T, q *db.Queries, workspaceID, userID int64, role workspace.Role) {
-	t.Helper()
-	if _, err := q.AddMember(context.Background(), db.AddMemberParams{WorkspaceID: workspaceID, UserID: userID, Role: string(role)}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// newWorkbench creates a workbench in the workspace, made by createdByID.
-func newWorkbench(t *testing.T, q *db.Queries, workspaceID, createdByID int64, name string) int64 {
-	t.Helper()
-	w, err := q.CreateWorkbench(context.Background(), db.CreateWorkbenchParams{WorkspaceID: workspaceID, Name: name, CreatedByID: createdByID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return w.ID
+	return testutil.NewWorkbench(t, conn, workspaceID, func(wb *db.Workbench) {
+		wb.Name, wb.CreatedByID = name, &createdByID
+	}).ID
 }
 
 // The internal columns newResource fills in. No answer may hold them.
@@ -112,19 +39,15 @@ const (
 	resourceStatus = "done"
 )
 
-// newResource inserts a resource of the workspace straight into the table:
-// uploads come on Day 10.
+// newResource inserts a resource of the workspace named name, a PDF of 2048
+// bytes with every internal column filled in, and returns its id.
 func newResource(t *testing.T, conn db.DBTX, workspaceID int64, name string) int64 {
 	t.Helper()
-	var id int64
-	err := conn.QueryRow(context.Background(), `INSERT INTO resources
-		(workspace_id, original_name, file_path, mime_type, size_bytes, gemini_file_name, gemini_file_uri, content_html, extraction_status)
-		VALUES ($1, $2, $3, 'application/pdf', 2048, $4, $5, $6, $7) RETURNING id`,
-		workspaceID, name, secretPath, secretGemini, secretURI, secretHTML, resourceStatus).Scan(&id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	gemini, uri, html := secretGemini, secretURI, secretHTML
+	return testutil.NewResource(t, conn, workspaceID, resourceStatus, func(r *db.Resource) {
+		r.OriginalName, r.FilePath, r.MimeType, r.SizeBytes = name, secretPath, "application/pdf", 2048
+		r.GeminiFileName, r.GeminiFileUri, r.ContentHtml = &gemini, &uri, &html
+	}).ID
 }
 
 // linked returns the ids of the resources linked to the workbench, in order.
@@ -154,14 +77,19 @@ type roleWorkspace struct {
 	workbench                       int64
 }
 
-func newRoleWorkspace(t *testing.T, q *db.Queries) roleWorkspace {
+func newRoleWorkspace(t *testing.T, conn db.DBTX) roleWorkspace {
 	t.Helper()
-	w := roleWorkspace{owner: newUser(t, q), editor: newUser(t, q), member: newUser(t, q), outsider: newUser(t, q)}
-	w.ws = newWorkspace(t, q, w.owner)
-	joinAs(t, q, w.ws, w.editor, workspace.RoleEditor)
-	joinAs(t, q, w.ws, w.member, workspace.RoleMember)
-	w.otherWS = newWorkspace(t, q, w.outsider)
-	w.workbench = newWorkbench(t, q, w.ws, w.owner, "Cells")
+	w := roleWorkspace{
+		owner:    testutil.NewUser(t, conn).ID,
+		editor:   testutil.NewUser(t, conn).ID,
+		member:   testutil.NewUser(t, conn).ID,
+		outsider: testutil.NewUser(t, conn).ID,
+	}
+	w.ws = testutil.NewWorkspace(t, conn, w.owner).ID
+	testutil.AddMember(t, conn, w.ws, w.editor, string(workspace.RoleEditor))
+	testutil.AddMember(t, conn, w.ws, w.member, string(workspace.RoleMember))
+	w.otherWS = testutil.NewWorkspace(t, conn, w.outsider).ID
+	w.workbench = newWorkbench(t, conn, w.ws, w.owner, "Cells")
 	return w
 }
 
@@ -169,9 +97,10 @@ func newRoleWorkspace(t *testing.T, q *db.Queries) roleWorkspace {
 // an outsider, even one who owns another workspace, and for an id that does
 // not exist, it finds nothing, in the same way.
 func TestGetWorkbenchForUserWithPostgres(t *testing.T) {
-	q := db.New(testTx(t))
+	tx := testutil.Tx(t)
+	q := db.New(tx)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 
 	for user, want := range map[int64]workspace.Role{w.owner: workspace.RoleOwner, w.editor: workspace.RoleEditor, w.member: workspace.RoleMember} {
 		got, err := q.GetWorkbenchForUser(ctx, db.GetWorkbenchForUserParams{ID: w.workbench, UserID: user})
@@ -194,10 +123,10 @@ func TestGetWorkbenchForUserWithPostgres(t *testing.T) {
 // with a bug in Go a member, an outsider, or the owner of another workspace
 // changes nothing.
 func TestWritesCheckTheRoleInSQLWithPostgres(t *testing.T) {
-	tx := testTx(t)
+	tx := testutil.Tx(t)
 	q := db.New(tx)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 
 	type who struct{ workspaceID, userID int64 }
 	refused := map[string]who{
@@ -242,19 +171,19 @@ func TestWritesCheckTheRoleInSQLWithPostgres(t *testing.T) {
 // updated first, and by id when two were updated at the same moment, each with
 // its resource count.
 func TestListWorkbenchesWithPostgres(t *testing.T) {
-	tx := testTx(t)
+	tx := testutil.Tx(t)
 	q := db.New(tx)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 
 	// The trigger sets updated_at only on UPDATE, so an INSERT can date one
-	// back. Within testTx, now() is the same moment for the others.
+	// back. Within the transaction, now() is the same moment for the others.
 	var older int64
 	if err := tx.QueryRow(ctx, "INSERT INTO workbenches (workspace_id, name, updated_at) VALUES ($1, 'Older', now() - interval '1 hour') RETURNING id", w.ws).Scan(&older); err != nil {
 		t.Fatal(err)
 	}
-	newer := newWorkbench(t, q, w.ws, w.editor, "Newer")
-	newWorkbench(t, q, w.otherWS, w.outsider, "Not listed")
+	newer := newWorkbench(t, tx, w.ws, w.editor, "Newer")
+	newWorkbench(t, tx, w.otherWS, w.outsider, "Not listed")
 	a, b := newResource(t, tx, w.ws, "a.pdf"), newResource(t, tx, w.ws, "b.pdf")
 	if _, err := q.LinkWorkbenchResources(ctx, db.LinkWorkbenchResourcesParams{WorkbenchID: w.workbench, ResourceIds: []int64{a, b}, WorkspaceID: w.ws}); err != nil {
 		t.Fatal(err)
@@ -276,10 +205,10 @@ func TestListWorkbenchesWithPostgres(t *testing.T) {
 // ListWorkbenchResources lists the linked resources only, by name and then
 // by id, with the public columns.
 func TestListWorkbenchResourcesWithPostgres(t *testing.T) {
-	tx := testTx(t)
+	tx := testutil.Tx(t)
 	q := db.New(tx)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 	b, a1, a2 := newResource(t, tx, w.ws, "b.pdf"), newResource(t, tx, w.ws, "a.pdf"), newResource(t, tx, w.ws, "a.pdf")
 	newResource(t, tx, w.ws, "not linked.pdf")
 	if _, err := q.LinkWorkbenchResources(ctx, db.LinkWorkbenchResourcesParams{WorkbenchID: w.workbench, ResourceIds: []int64{b, a2, a1}, WorkspaceID: w.ws}); err != nil {
@@ -307,10 +236,10 @@ func TestListWorkbenchResourcesWithPostgres(t *testing.T) {
 // nothing. An id that comes twice is linked once, so the service must remove
 // repeats before it compares the count.
 func TestLinkWorkbenchResourcesWithPostgres(t *testing.T) {
-	tx := testTx(t)
+	tx := testutil.Tx(t)
 	q := db.New(tx)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 	a, b := newResource(t, tx, w.ws, "a.pdf"), newResource(t, tx, w.ws, "b.pdf")
 	foreign := newResource(t, tx, w.otherWS, "foreign.pdf")
 

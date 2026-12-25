@@ -154,7 +154,7 @@ func (r queriesRepository) GetWorkbenchForExport(ctx context.Context, workbenchI
 }
 
 func (r queriesRepository) ListForExport(ctx context.Context, workbenchID int64, limit int) ([]db.ListQuestionsForExportRow, error) {
-	return r.q.ListQuestionsForExport(ctx, db.ListQuestionsForExportParams{WorkbenchID: workbenchID, Limit: int32(limit)})
+	return r.q.ListQuestionsForExport(ctx, db.ListQuestionsForExportParams{WorkbenchID: workbenchID, Limit: int32(limit)}) //nolint:gosec // G115: limit is maxExportQuestions, 500, far below the int32 limit
 }
 
 // Delete gives ErrNotFound when it deleted nothing: there is no such

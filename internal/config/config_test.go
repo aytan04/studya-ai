@@ -2,11 +2,85 @@ package config
 
 import (
 	"maps"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/caarlos0/env/v11"
 )
+
+// envNames are the environment variables that Config reads: the names in
+// its env tags, in the order of its fields.
+func envNames(t *testing.T) []string {
+	t.Helper()
+	var names []string
+	for field := range reflect.TypeFor[Config]().Fields() {
+		tag, ok := field.Tag.Lookup("env")
+		if !ok {
+			t.Fatalf("Config.%s has no env tag", field.Name)
+		}
+		names = append(names, strings.Split(tag, ",")[0])
+	}
+	return names
+}
+
+// .env.example lists each variable that Config reads, once, and nothing
+// else (a NAME=value line), so that it never falls behind the code.
+func TestEnvExampleListsEveryVariable(t *testing.T) {
+	b, err := os.ReadFile("../../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]int{}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line) // a checkout with CRLF ends each line with \r
+		if name, _, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			listed[name]++
+		}
+	}
+	for _, name := range envNames(t) {
+		if listed[name] != 1 {
+			t.Errorf(".env.example has %s %d times, want once", name, listed[name])
+		}
+		delete(listed, name)
+	}
+	for name := range listed {
+		t.Errorf(".env.example has %s, which config does not read", name)
+	}
+}
+
+// Load reads the environment and checks it, and says "load config:" in
+// front of what it refuses. Every variable that the shell running the test
+// may have set is unset first, and put back when the test ends.
+func TestLoad(t *testing.T) {
+	for _, name := range envNames(t) {
+		t.Setenv(name, "") // remembers the shell's value, to put it back
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/study")
+	t.Setenv("REDIS_URL", "redis://localhost:6379/0")
+	t.Setenv("JWT_ACCESS_SECRET", strings.Repeat("a", minSecretLength))
+	t.Setenv("JWT_REFRESH_SECRET", strings.Repeat("b", minSecretLength))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load = %v", err)
+	}
+	if cfg.AppEnv != "development" || cfg.Port != "3000" || cfg.AIProvider != AIProviderGemini || cfg.MaxUploadMB != 20 {
+		t.Errorf("Load = %+v, want the defaults", cfg)
+	}
+
+	t.Setenv("AI_PROVIDER", "openai")
+	if _, err := Load(); err == nil || err.Error() != `load config: AI_PROVIDER must be gemini or fake, got "openai"` {
+		t.Errorf("a value that validate refuses: %v", err)
+	}
+	t.Setenv("DATABASE_URL", "")
+	if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "load config: ") || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Errorf("an empty DATABASE_URL: %v", err)
+	}
+}
 
 func TestValidateJWTSecrets(t *testing.T) {
 	long := strings.Repeat("a", minSecretLength)
@@ -82,6 +156,7 @@ func validConfig(production bool) *Config {
 		GeminiAPIKey:     "gemini-key",
 		GeminiModel:      "gemini-3.1-flash-lite",
 		AIWorkers:        2,
+		AIProvider:       AIProviderGemini,
 		UploadDir:        "./uploads",
 		MaxUploadMB:      20,
 	}
@@ -227,6 +302,51 @@ func TestValidateAI(t *testing.T) {
 	}
 }
 
+// AI_PROVIDER is gemini, or fake in development only: the fake makes up the
+// AI's answers. Anything else is refused, in any case.
+func TestValidateAIProvider(t *testing.T) {
+	const production = "AI_PROVIDER=fake makes up the AI's answers: it is for development, and refused when APP_ENV=production"
+	tests := []struct {
+		name       string
+		provider   string
+		production bool
+		wantErr    string // "" for no error
+	}{
+		{"gemini", "gemini", false, ""},
+		{"gemini in production", "gemini", true, ""},
+		{"the fake", "fake", false, ""},
+		{"the fake in production", "fake", true, production},
+		{"another provider", "openai", false, `AI_PROVIDER must be gemini or fake, got "openai"`},
+		{"in capitals", "FAKE", false, `AI_PROVIDER must be gemini or fake, got "FAKE"`},
+		{"nothing", "", false, `AI_PROVIDER must be gemini or fake, got ""`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(tt.production)
+			c.AIProvider = tt.provider
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+// In production the fake is refused first, even when other settings are
+// wrong as well: its message is the one that shows.
+func TestTheFakeIsRefusedFirst(t *testing.T) {
+	c := validConfig(true)
+	c.AIProvider = AIProviderFake
+	c.BrevoAPIKey, c.GeminiAPIKey = "", ""
+	c.AllowedOrigins = []string{"http://localhost:5173"} // not https: refused in production too
+	if err := c.validate(); err == nil || !strings.HasPrefix(err.Error(), "AI_PROVIDER=fake makes up the AI's answers") {
+		t.Errorf("validate() = %v, want the fake refused first", err)
+	}
+}
+
 // The AI settings take their defaults when .env leaves them out or sets them
 // to nothing, and GEMINI_API_KEY stays empty: development without a key.
 func TestAISettingsDefaults(t *testing.T) {
@@ -241,7 +361,7 @@ func TestAISettingsDefaults(t *testing.T) {
 		vars map[string]string
 	}{
 		{"left out", nil},
-		{"set to nothing", map[string]string{"GEMINI_API_KEY": "", "GEMINI_MODEL": "", "AI_WORKERS": ""}},
+		{"set to nothing", map[string]string{"GEMINI_API_KEY": "", "GEMINI_MODEL": "", "AI_WORKERS": "", "AI_PROVIDER": ""}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -253,9 +373,9 @@ func TestAISettingsDefaults(t *testing.T) {
 			if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if c.GeminiAPIKey != "" || c.GeminiModel != "gemini-3.1-flash-lite" || c.AIWorkers != 2 {
-				t.Errorf("GeminiAPIKey, GeminiModel, AIWorkers = %q, %q, %d; want \"\", %q, 2",
-					c.GeminiAPIKey, c.GeminiModel, c.AIWorkers, "gemini-3.1-flash-lite")
+			if c.GeminiAPIKey != "" || c.GeminiModel != "gemini-3.1-flash-lite" || c.AIWorkers != 2 || c.AIProvider != AIProviderGemini {
+				t.Errorf("GeminiAPIKey, GeminiModel, AIWorkers, AIProvider = %q, %q, %d, %q; want \"\", %q, 2, gemini",
+					c.GeminiAPIKey, c.GeminiModel, c.AIWorkers, c.AIProvider, "gemini-3.1-flash-lite")
 			}
 			if err := c.validate(); err != nil {
 				t.Errorf("validate() = %v, want nil: development may run without a key", err)

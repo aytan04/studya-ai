@@ -359,8 +359,11 @@ func TestLoginFailuresTakeAsLongAsAWrongPassword(t *testing.T) {
 		fastest := time.Hour
 		for range 3 {
 			start := time.Now()
-			login(svc, email, "password124")
+			_, err := login(svc, email, "password124")
 			fastest = min(fastest, time.Since(start))
+			if err == nil {
+				t.Fatalf("login as %s with a wrong password worked", email)
+			}
 		}
 		return fastest
 	}
@@ -512,7 +515,9 @@ func TestRefreshWithAnOldSHA256Hash(t *testing.T) {
 	svc, users := newTestService(t)
 	s := mustRegister(t, svc, "ann@example.com", "password123")
 	old := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-	users.SetRefreshTokenHash(context.Background(), db.SetRefreshTokenHashParams{ID: s.User.ID, RefreshTokenHash: &old})
+	if err := users.SetRefreshTokenHash(context.Background(), db.SetRefreshTokenHashParams{ID: s.User.ID, RefreshTokenHash: &old}); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := svc.Refresh(context.Background(), s.Tokens.RefreshToken)
 	wantRefreshRefused(t, err)
@@ -547,7 +552,10 @@ func TestRefreshLosesARaceWithAnotherRefresh(t *testing.T) {
 
 	users.beforeRotate = func() {
 		winner := "hash stored by the refresh that got there first"
-		users.SetRefreshTokenHash(context.Background(), db.SetRefreshTokenHashParams{ID: s.User.ID, RefreshTokenHash: &winner})
+		// Refresh calls this on the test's goroutine, so Fatal may stop it.
+		if err := users.SetRefreshTokenHash(context.Background(), db.SetRefreshTokenHashParams{ID: s.User.ID, RefreshTokenHash: &winner}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_, err := svc.Refresh(context.Background(), s.Tokens.RefreshToken)
 	wantRefreshRefused(t, err)

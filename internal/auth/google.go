@@ -48,7 +48,7 @@ type GoogleVerifier interface {
 }
 
 const (
-	googleTokenInfoURL = "https://oauth2.googleapis.com/tokeninfo"
+	googleTokenInfoURL = "https://oauth2.googleapis.com/tokeninfo" //nolint:gosec // G101: a URL whose name has "Token" in it, not a secret
 	googleUserInfoURL  = "https://www.googleapis.com/oauth2/v3/userinfo"
 )
 

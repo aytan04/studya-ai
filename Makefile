@@ -1,14 +1,18 @@
-# Load .env so DATABASE_URL is available to goose.
+# Load .env so DATABASE_URL is available to goose. A variable that .env sets
+# wins over one set before make in the shell: APP_ENV=production make run
+# still gets the APP_ENV of .env. Put it after the target instead:
+# make run APP_ENV=production.
 -include .env
 export
 
-GOOSE = go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$(DATABASE_URL)"
+GOOSE_CMD = go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations
+GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
 # sqlc runs in Docker so it works on Windows too. MSYS_NO_PATHCONV stops Git Bash
 # from turning /src into a Windows path (C:/Program Files/Git/src); elsewhere it does nothing.
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down run build test test-db tidy migrate-up migrate-down migrate-status migrate-new sqlc
+.PHONY: up down run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -22,7 +26,12 @@ run:           ## start the API
 build:
 	go build -o bin/study ./cmd/api
 
-test:
+# The tests run with GEMINI_API_KEY and RUN_GEMINI_TESTS empty, whatever .env
+# and the shell say: then no test calls the real Gemini API.
+test test-db cover: export GEMINI_API_KEY =
+test test-db cover: export RUN_GEMINI_TESTS =
+
+test:          ## all tests; those against the database skip without it
 	go test ./...
 
 # A target-specific exported variable instead of `VAR=x cmd`, so it works in cmd.exe too.
@@ -30,6 +39,52 @@ test:
 test-db: export TEST_DATABASE_URL = $(DATABASE_URL)
 test-db:       ## all tests, plus those against the real database (needs make up + migrate-up)
 	go test -count=1 ./...
+
+# The race detector needs cgo and a C compiler, which Windows often lacks: so
+# the tests run in the golang image instead, on the compose network, against
+# the compose Postgres (named "postgres" there). The two volumes keep the
+# downloaded modules and the build cache from one run to the next.
+GO_IMAGE ?= golang:1.27.5
+COMPOSE_NETWORK ?= studya_default
+RACE_DATABASE_URL ?= postgres://study:study@postgres:5432/study?sslmode=disable
+
+test-race:     ## all tests with the race detector, in Docker (needs make up + migrate-up)
+	docker run --rm --network $(COMPOSE_NETWORK) -v "$(CURDIR):/src" -w /src \
+		-v studya-gomod:/go/pkg/mod -v studya-gobuild:/root/.cache/go-build \
+		-e TEST_DATABASE_URL="$(RACE_DATABASE_URL)" -e GEMINI_API_KEY= \
+		$(GO_IMAGE) go test -race -count=1 ./...
+
+# Each fuzz test runs on random input for FUZZTIME (make fuzz FUZZTIME=1m for
+# longer). go test fuzzes one test of one package at a time. An input that
+# fails is saved in that package's testdata/fuzz: commit it, and go test runs
+# it from then on. ($$ is how a Makefile writes $.)
+FUZZTIME ?= 10s
+FUZZ = go test -run='^$$' -fuzztime=$(FUZZTIME)
+
+fuzz:          ## each fuzz test for FUZZTIME (default 10s)
+	$(FUZZ) -fuzz='^FuzzNormalize$$' ./internal/question
+	$(FUZZ) -fuzz='^FuzzContentDisposition$$' ./internal/question
+	$(FUZZ) -fuzz='^FuzzDetectType$$' ./internal/resource
+	$(FUZZ) -fuzz='^FuzzResetToken$$' ./internal/auth
+	$(FUZZ) -fuzz='^FuzzAcceptToken$$' ./internal/invite
+	$(FUZZ) -fuzz='^FuzzFromPDF$$' ./internal/extract
+
+# All tests with the database. -coverpkg counts, in every package, what every
+# test runs: code that only the router tests reach counts too. Open
+# coverage.html in a browser: each file, what ran in green, the rest in red.
+cover: export TEST_DATABASE_URL = $(DATABASE_URL)
+cover:         ## coverage of all tests: coverage.out and coverage.html (needs make up + migrate-up)
+	go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+	go tool cover -html=coverage.out -o coverage.html
+
+# golangci-lint is a tool, not a dependency of the module: go run builds the
+# pinned version with your Go, so it understands this module's Go version (a
+# release binary built with an older Go refuses it). The first run downloads
+# it into the module cache. .golangci.yml says which linters run.
+GOLANGCI = go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+lint:          ## the linters of .golangci.yml
+	$(GOLANGCI) run ./...
 
 tidy:
 	go mod tidy
@@ -44,7 +99,25 @@ migrate-status:
 	$(GOOSE) status
 
 migrate-new:   ## usage: make migrate-new name=create_workspaces
-	go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations create $(name) sql
+	$(GOOSE_CMD) create $(name) sql
+
+# Up, down to 0, and up again, from an empty database: each migration's Down
+# must undo its Up, or the second up fails (no migration uses IF NOT EXISTS).
+# Never on DATABASE_URL, since down to 0 drops every table: the cycle runs on
+# a throwaway database in the compose Postgres, made and dropped here.
+CYCLE_DB = studya_migrate_cycle
+CYCLE_URL = postgres://study:study@localhost:5432/$(CYCLE_DB)?sslmode=disable
+PSQL = docker compose exec -T postgres psql -U study -d study -v ON_ERROR_STOP=1 -q
+
+migrate-cycle: ## migrations up, down to 0 and up again, on a throwaway database
+	$(PSQL) -c "DROP DATABASE IF EXISTS $(CYCLE_DB)" -c "CREATE DATABASE $(CYCLE_DB)"
+	$(GOOSE_CMD) postgres "$(CYCLE_URL)" up
+	$(GOOSE_CMD) postgres "$(CYCLE_URL)" down-to 0
+	$(GOOSE_CMD) postgres "$(CYCLE_URL)" up
+	$(PSQL) -c "DROP DATABASE $(CYCLE_DB)"
 
 sqlc:          ## regenerate internal/db from migrations/ and queries/ (never edit internal/db by hand)
 	$(SQLC) generate
+
+sqlc-check:    ## fail if internal/db is not what sqlc makes from migrations/ and queries/
+	$(SQLC) diff

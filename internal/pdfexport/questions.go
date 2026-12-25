@@ -218,10 +218,14 @@ func answerText(q Question) string {
 	return q.CorrectAnswer
 }
 
+// letters name the options, in order. An option after the 26th gets its
+// number instead.
+const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
 // letter is the letter of option i: A, B, C, D, and on.
 func letter(i int) string {
-	if i < 26 {
-		return string(rune('A' + i))
+	if i >= 0 && i < len(letters) {
+		return letters[i : i+1]
 	}
 	return fmt.Sprint(i + 1)
 }

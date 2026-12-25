@@ -14,7 +14,9 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/aytan04/studya/internal/ai"
+	"github.com/aytan04/studya/internal/ai/fakeai"
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
@@ -79,24 +81,16 @@ func run() error {
 	defer rdb.Close()
 	logger.Info("connected to redis")
 
-	// One Gemini client for the whole app. Without a key it sends nothing:
-	// the Gemini steps are skipped, and the text of PDF and text files is
-	// extracted all the same.
-	gemini, err := ai.NewGemini(ctx, cfg.GeminiAPIKey, cfg.GeminiModel, logger)
+	model, files, err := newAI(ctx, cfg, logger)
 	if err != nil {
 		return err
-	}
-	if gemini.Configured() {
-		logger.Info("gemini ready", "model", gemini.Model())
-	} else {
-		logger.Warn("GEMINI_API_KEY is not set: the Gemini steps are skipped, and text extraction still works")
 	}
 
 	// The processor works on each uploaded file in the background. Its
 	// context never ends, so Ctrl+C does not cut its jobs short: the deferred
 	// Stop lets them finish first. It runs before the defers above, so the
 	// database and Redis are still there for the jobs.
-	processor := resource.NewProcessor(resource.NewRepository(pool), uploads, gemini, logger, cfg.AIWorkers)
+	processor := resource.NewProcessor(resource.NewRepository(pool), uploads, files, logger, cfg.AIWorkers)
 	processor.Start(context.Background())
 	defer func() {
 		logger.Info("stopping the processor, waiting up to 10s for its jobs")
@@ -106,6 +100,10 @@ func run() error {
 			logger.Warn("the processor's jobs did not end in time; their files are taken again at the next start")
 		}
 	}()
+
+	// The emails that requests start (invites, reset links) run on jobs, so
+	// the server can wait for them when it stops.
+	jobs := &background.Jobs{}
 
 	router := server.NewRouter(server.Deps{
 		Config:     cfg,
@@ -122,12 +120,13 @@ func run() error {
 		Processor:  processor,
 		// Every AI feature asks the model through this one Generator, so all
 		// of them together make at most maxAICalls calls at the same time.
-		AI:    ai.WithConcurrencyLimit(gemini, maxAICalls),
+		AI:    ai.WithConcurrencyLimit(model, maxAICalls),
 		Redis: rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
+		Background: jobs,
 	})
 	srv := server.NewHTTPServer(cfg.Port, router)
 
@@ -148,7 +147,41 @@ func run() error {
 	logger.Info("shutting down, waiting up to 10s for open requests")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+
+	// The last requests may have started emails that are still on their
+	// way. They need the database and Redis, which the defers above close:
+	// so wait for them first.
+	logger.Info("waiting up to 10s for the emails being sent")
+	jobsCtx, cancelJobs := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelJobs()
+	if werr := jobs.Wait(jobsCtx); werr != nil {
+		logger.Warn("some emails were still being sent after 10s; they may be lost")
+	}
+	return err
+}
+
+// newAI returns the model that writes the AI answers, and the store of the
+// files it reads. With AI_PROVIDER=gemini both are one Gemini client for the
+// whole app; without a key it sends nothing: the Gemini steps are skipped,
+// and the text of PDF and text files is extracted all the same. With
+// AI_PROVIDER=fake both are package fakeai's stand-ins, which make up the
+// answers and keep no files (config.Load refuses them in production).
+func newAI(ctx context.Context, cfg *config.Config, logger *slog.Logger) (ai.Generator, ai.FileStore, error) {
+	if cfg.AIProvider == config.AIProviderFake {
+		logger.Warn("!!! AI_PROVIDER=fake: EVERY AI ANSWER IS MADE UP, and no file goes to Gemini. For development only, never for real users. !!!")
+		return fakeai.NewGenerator(), fakeai.NewFileStore(), nil
+	}
+	gemini, err := ai.NewGemini(ctx, cfg.GeminiAPIKey, cfg.GeminiModel, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	if gemini.Configured() {
+		logger.Info("gemini ready", "model", gemini.Model())
+	} else {
+		logger.Warn("GEMINI_API_KEY is not set: the Gemini steps are skipped, and text extraction still works")
+	}
+	return gemini, gemini, nil
 }
 
 func newLogger(cfg *config.Config) *slog.Logger {

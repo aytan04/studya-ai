@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/testutil"
 )
 
 // These tests send HTTP requests through the whole stack, to Postgres and
@@ -29,10 +30,9 @@ func idsBody(ids ...int64) string {
 // The workbench routes, from the first workbench to the last delete: in one
 // workspace, with resources put in straight with SQL.
 func TestWorkbenchesWithPostgres(t *testing.T) {
-	tx := testTx(t)
-	q := db.New(tx)
+	tx := testutil.Tx(t)
 	api := newTestAPI(t, NewRepository(tx))
-	w := newRoleWorkspace(t, q) // with the workbench "Cells", made by the owner
+	w := newRoleWorkspace(t, tx) // with the workbench "Cells", made by the owner
 	a, b, c := newResource(t, tx, w.ws, "a.pdf"), newResource(t, tx, w.ws, "b.pdf"), newResource(t, tx, w.ws, "c.pdf")
 	foreign := newResource(t, tx, w.otherWS, "foreign.pdf")
 	cells := fmt.Sprintf("/workbenches/%d", w.workbench)
@@ -150,19 +150,19 @@ func TestWorkbenchesWithPostgres(t *testing.T) {
 // questions out of the quiz, which stays. The resources stay, and so does
 // everything of the other workbench.
 func TestDeleteTakesQuestionsAndChatsWithPostgres(t *testing.T) {
-	tx := testTx(t)
+	tx := testutil.Tx(t)
 	q := db.New(tx)
 	ctx := context.Background()
 	api := newTestAPI(t, NewRepository(tx))
-	w := newRoleWorkspace(t, q)
-	kept := newWorkbench(t, q, w.ws, w.owner, "Kept")
+	w := newRoleWorkspace(t, tx)
+	kept := newWorkbench(t, tx, w.ws, w.owner, "Kept")
 	a := newResource(t, tx, w.ws, "a.pdf")
 	quiz := insertID(t, tx, "INSERT INTO quizzes (workspace_id, title) VALUES ($1, 'Mixed') RETURNING id", w.ws)
 	for i, wb := range []int64{w.workbench, kept} {
 		if _, err := q.LinkWorkbenchResources(ctx, db.LinkWorkbenchResourcesParams{WorkbenchID: wb, ResourceIds: []int64{a}, WorkspaceID: w.ws}); err != nil {
 			t.Fatal(err)
 		}
-		question := insertID(t, tx, "INSERT INTO questions (workbench_id, type, text, correct_answer) VALUES ($1, 'true_false', 'Cells have walls?', 'false') RETURNING id", wb)
+		question := testutil.NewQuestion(t, tx, wb, "true_false").ID
 		if _, err := tx.Exec(ctx, "INSERT INTO quiz_questions (quiz_id, question_id, position) VALUES ($1, $2, $3)", quiz, question, i); err != nil {
 			t.Fatal(err)
 		}
@@ -209,11 +209,10 @@ func insertID(t *testing.T, conn db.DBTX, sql string, args ...any) int64 {
 // Once the user who made a workbench deletes their account, the workbench
 // stays, with createdById null.
 func TestCreatedByIsNullOnceTheCreatorIsGoneWithPostgres(t *testing.T) {
-	tx := testTx(t)
-	q := db.New(tx)
+	tx := testutil.Tx(t)
 	api := newTestAPI(t, NewRepository(tx))
-	w := newRoleWorkspace(t, q)
-	byEditor := newWorkbench(t, q, w.ws, w.editor, "By the editor")
+	w := newRoleWorkspace(t, tx)
+	byEditor := newWorkbench(t, tx, w.ws, w.editor, "By the editor")
 	if _, err := tx.Exec(context.Background(), "DELETE FROM users WHERE id = $1", w.editor); err != nil {
 		t.Fatal(err)
 	}
@@ -234,14 +233,13 @@ func TestCreatedByIsNullOnceTheCreatorIsGoneWithPostgres(t *testing.T) {
 
 // A PUT that works marks the workbench as changed: its updatedAt moves, and it
 // comes first in the list, which shows the most recently updated first. On
-// the pool: within testTx, now() would be the same moment all along.
+// the pool: within testutil.Tx, now() would be the same moment all along.
 func TestPutMovesTheWorkbenchToTheTopWithPostgres(t *testing.T) {
-	pool := testPool(t)
-	q := db.New(pool)
-	owner := committedUser(t, pool)
-	ws := newWorkspace(t, q, owner)
-	older := newWorkbench(t, q, ws, owner, "Older")
-	newer := newWorkbench(t, q, ws, owner, "Newer")
+	pool := testutil.DB(t)
+	owner := testutil.NewUser(t, pool).ID
+	ws := testutil.NewWorkspace(t, pool, owner).ID
+	older := newWorkbench(t, pool, ws, owner, "Older")
+	newer := newWorkbench(t, pool, ws, owner, "Newer")
 	a := newResource(t, pool, ws, "a.pdf")
 	api := newTestAPI(t, NewRepository(pool))
 	// list returns the workbenches of the workspace, and their ids, in order.
@@ -278,11 +276,10 @@ func TestPutMovesTheWorkbenchToTheTopWithPostgres(t *testing.T) {
 // TestTwoSetResourcesAtOnceWithPostgres shows that they really wait for the
 // lock.
 func TestManySetResourcesAtOnceWithPostgres(t *testing.T) {
-	pool := testPool(t)
-	q := db.New(pool)
-	owner := committedUser(t, pool)
-	ws := newWorkspace(t, q, owner)
-	wb := newWorkbench(t, q, ws, owner, "Cells")
+	pool := testutil.DB(t)
+	owner := testutil.NewUser(t, pool).ID
+	ws := testutil.NewWorkspace(t, pool, owner).ID
+	wb := newWorkbench(t, pool, ws, owner, "Cells")
 	const requests = 10
 	ids := make([]int64, requests+1)
 	for i := range ids {

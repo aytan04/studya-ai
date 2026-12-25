@@ -14,26 +14,26 @@ import (
 
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/testutil"
 )
 
 // These tests check the repository on a real, migrated database. Like
 // queries_test.go, they run only when TEST_DATABASE_URL is set.
 //
 // The tests of what a failure undoes, and of two changes at the same moment,
-// run on the pool and commit for real. In testTx a savepoint would undo even a
-// statement that wrongly ran outside SetResources' transaction, as all of it
-// runs on one connection. Deleting the user they made, when they end, deletes
-// the rest.
+// run on the pool and commit for real. In testutil.Tx a savepoint would undo
+// even a statement that wrongly ran outside SetResources' transaction, as all
+// of it runs on one connection. When they end, testutil deletes the users
+// they made, and with them the rest.
 
 // SetResources replaces the whole list, and answers with the new one, by
 // name: after a and b, a change to c and b leaves exactly b and c. Its own SQL
 // refuses who may not change the workbench (ErrNotFound), and an id of
 // another workspace (ErrInvalidResources), and then the old list stays.
 func TestSetResourcesWithPostgres(t *testing.T) {
-	tx := testTx(t)
-	q := db.New(tx)
+	tx := testutil.Tx(t)
 	ctx := context.Background()
-	w := newRoleWorkspace(t, q)
+	w := newRoleWorkspace(t, tx)
 	a, b, c := newResource(t, tx, w.ws, "a.pdf"), newResource(t, tx, w.ws, "b.pdf"), newResource(t, tx, w.ws, "c.pdf")
 	foreign := newResource(t, tx, w.otherWS, "foreign.pdf")
 	repo := NewRepository(tx)
@@ -75,12 +75,12 @@ type committedWorkbench struct {
 
 func newCommittedWorkbench(t *testing.T, pool *pgxpool.Pool) committedWorkbench {
 	t.Helper()
-	q := db.New(pool)
-	w := committedWorkbench{owner: committedUser(t, pool)}
-	w.ws = newWorkspace(t, q, w.owner)
-	w.workbench = newWorkbench(t, q, w.ws, w.owner, "Cells")
+	w := committedWorkbench{owner: testutil.NewUser(t, pool).ID}
+	w.ws = testutil.NewWorkspace(t, pool, w.owner).ID
+	w.workbench = newWorkbench(t, pool, w.ws, w.owner, "Cells")
 	w.a, w.b, w.c = newResource(t, pool, w.ws, "a.pdf"), newResource(t, pool, w.ws, "b.pdf"), newResource(t, pool, w.ws, "c.pdf")
-	w.foreign = newResource(t, pool, newWorkspace(t, q, committedUser(t, pool)), "foreign.pdf")
+	other := testutil.NewWorkspace(t, pool, testutil.NewUser(t, pool).ID)
+	w.foreign = newResource(t, pool, other.ID, "foreign.pdf")
 	return w
 }
 
@@ -99,7 +99,7 @@ func updatedAt(t *testing.T, conn db.DBTX, workbenchID int64) time.Time {
 // the good ids linked, inside the transaction that was undone. A change that
 // works moves updated_at. On the pool; see the top of the file.
 func TestSetResourcesIsAllOrNothingWithPostgres(t *testing.T) {
-	pool := testPool(t)
+	pool := testutil.DB(t)
 	ctx := context.Background()
 	w := newCommittedWorkbench(t, pool)
 	repo := NewRepository(pool)
@@ -143,7 +143,7 @@ func TestSetResourcesIsAllOrNothingWithPostgres(t *testing.T) {
 // the old links: the first one's. So c alone is left, not a, b and c. On the
 // pool: the two changes need sessions of their own.
 func TestTwoSetResourcesAtOnceWithPostgres(t *testing.T) {
-	pool := testPool(t)
+	pool := testutil.DB(t)
 	ctx := context.Background()
 	w := newCommittedWorkbench(t, pool)
 

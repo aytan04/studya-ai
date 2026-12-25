@@ -17,6 +17,7 @@ import (
 	"github.com/aytan04/studya/internal/ai/aitest"
 	"github.com/aytan04/studya/internal/extract/extracttest"
 	"github.com/aytan04/studya/internal/storage"
+	"github.com/aytan04/studya/internal/testutil"
 )
 
 // fakeProcessorRepo is the ProcessorRepository in memory, and keeps to the
@@ -318,7 +319,7 @@ func TestProcessPDF(t *testing.T) {
 		t.Errorf("the row's copy is %q, want the uploaded %q", name, ups[0].File.Name)
 	}
 	logs := pt.logs.String()
-	for _, want := range []string{"a resource's text is extracted", "resource_id=" + strconv.FormatInt(id, 10), "a resource's Gemini copy is made"} {
+	for _, want := range []string{"a resource's text is extracted", "resource_id=" + strconv.FormatInt(id, 10), "a resource's AI copy is made"} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("the logs lack %q:\n%s", want, logs)
 		}
@@ -842,6 +843,22 @@ func TestStartAndStop(t *testing.T) {
 	pt.stop()
 	pt.wantCopy(early, true)
 	pt.wantCopy(late, true)
+}
+
+// Once Stop has returned, no goroutine of the Processor is left: no worker,
+// no sweeper, no copy still being deleted. (extract.FromPDF's own goroutine
+// may outlive a job that timed out, until the PDF library is done: the
+// library takes no context. No job times out here.)
+func TestStopLeavesNoGoroutine(t *testing.T) {
+	check := testutil.GoroutineCheck(t, "github.com/aytan04/studya/internal/resource.(*Processor)")
+	pt := newProcTest(t)
+	id := pt.add("application/pdf", statusPending, extracttest.PDF("Hello"))
+	pt.p.Start(context.Background())
+	pt.p.Enqueue(id)
+	pt.p.DeleteCopies(context.Background(), []string{"files/a", "files/b"}, "resource_id", id)
+	waitFor(t, "the job", func() bool { return pt.repo.row(id).ExtractionStatus == statusDone })
+	pt.stop()
+	check()
 }
 
 // A worker forgets an id once its job is done, so the sweeper can queue it

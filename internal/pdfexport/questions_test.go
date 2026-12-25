@@ -407,3 +407,12 @@ func TestQuestionsOf500LongQuestions(t *testing.T) {
 	}
 	t.Logf("500 long questions: %d KB in %v", len(b)/1024, time.Since(start).Round(time.Millisecond))
 }
+
+// The options are A to Z, and the ones after Z get their number.
+func TestLetter(t *testing.T) {
+	for i, want := range map[int]string{0: "A", 1: "B", 25: "Z", 26: "27", 99: "100"} {
+		if got := letter(i); got != want {
+			t.Errorf("letter(%d) = %q, want %q", i, got, want)
+		}
+	}
+}

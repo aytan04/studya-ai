@@ -1,0 +1,53 @@
+# golangci-lint v2. Run it with `make lint`, which pins the version.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck # an error return that nobody looks at
+    - govet # what go vet finds
+    - staticcheck # bugs, simplifications and deprecated calls
+    - ineffassign # a value given to a variable and never used
+    - unused # code that nothing calls
+    - gosec # security: secrets in code, file paths, integer overflows, cookies
+
+  settings:
+    staticcheck:
+      checks:
+        - all
+        # golangci-lint's defaults turn these off: rules about comments and
+        # names that this code does not follow.
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        # QF1001 wants !a && !b for !(a || b). That is a matter of taste, and
+        # "not a letter, a digit or a dash" reads better as it is.
+        - -QF1001
+
+  exclusions:
+    presets:
+      # The usual Go way of calls whose error does not matter: defer
+      # f.Close() on a file or a response body that was only read,
+      # fmt.Fprintf to the terminal, os.Remove of a temp file, os.Setenv.
+      - std-error-handling
+    rules:
+      # The tests write fake secrets, golden files and random test data on
+      # purpose: gosec looks at the app's code only.
+      - path: _test\.go
+        linters:
+          - gosec
+      # Two test helpers check the error themselves, then hand back the
+      # *response.AppError for the tests that look further into it. A line
+      # that only calls them has nothing left to check.
+      - path: _test\.go
+        linters:
+          - errcheck
+        source: '^\s*(wantError|wantAppError)\('
+
+issues:
+  # Show every finding, not only the first ones of each kind.
+  max-issues-per-linter: 0
+  max-same-issues: 0

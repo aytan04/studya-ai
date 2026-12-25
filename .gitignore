@@ -1,7 +1,6 @@
-
 .env
 bin/
 uploads/
 *.exe
 coverage.out
- 
+coverage.html
