@@ -8,7 +8,7 @@ GOOSE = go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations post
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down run build test test-db tidy migrate-up migrate-down migrate-status migrate-new sqlc
+.PHONY: up down run build test test-db fuzz tidy migrate-up migrate-down migrate-status migrate-new sqlc
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -30,6 +30,21 @@ test:
 test-db: export TEST_DATABASE_URL = $(DATABASE_URL)
 test-db:       ## all tests, plus those against the real database (needs make up + migrate-up)
 	go test -count=1 ./...
+
+# Each fuzz test runs on random input for FUZZTIME (make fuzz FUZZTIME=1m for
+# longer). go test fuzzes one test of one package at a time. An input that
+# fails is saved in that package's testdata/fuzz: commit it, and go test runs
+# it from then on. ($$ is how a Makefile writes $.)
+FUZZTIME ?= 10s
+FUZZ = go test -run='^$$' -fuzztime=$(FUZZTIME)
+
+fuzz:          ## each fuzz test for FUZZTIME (default 10s)
+	$(FUZZ) -fuzz='^FuzzNormalize$$' ./internal/question
+	$(FUZZ) -fuzz='^FuzzContentDisposition$$' ./internal/question
+	$(FUZZ) -fuzz='^FuzzDetectType$$' ./internal/resource
+	$(FUZZ) -fuzz='^FuzzResetToken$$' ./internal/auth
+	$(FUZZ) -fuzz='^FuzzAcceptToken$$' ./internal/invite
+	$(FUZZ) -fuzz='^FuzzFromPDF$$' ./internal/extract
 
 tidy:
 	go mod tidy

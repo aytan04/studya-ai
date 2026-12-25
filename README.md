@@ -229,6 +229,18 @@ The test database may be your own (`make test-db` uses `DATABASE_URL`), and
 the tests of other packages run at the same time: a test never counts or
 changes rows that it did not make.
 
+The code that reads input from outside has fuzz tests (`Fuzz…`), which
+`go test` runs on their seed inputs. `make fuzz` feeds each one random input
+for 10 seconds (`make fuzz FUZZTIME=1m` for longer). Without make, run each
+line of the Makefile's `fuzz` target, for example:
+
+```bash
+go test -run='^$' -fuzz='^FuzzNormalize$' -fuzztime=10s ./internal/question
+```
+
+An input that fails is saved in that package's `testdata/fuzz` folder:
+commit it, and `go test` runs it from then on.
+
 A test that is killed (a timeout, Ctrl+C) skips its cleanup, and may leave
 its users behind. Their emails start with `integration-` or `checklist-` and
 end with `@example.com`. This deletes them, and all that hangs off them:
