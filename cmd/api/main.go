@@ -25,6 +25,11 @@ import (
 	"github.com/aytan04/studya/internal/storage"
 )
 
+// maxAICalls is how many AI calls the whole server makes at the same time,
+// for every feature together. The free tier allows only a few requests a
+// minute, and one answer may take many seconds.
+const maxAICalls = 3
+
 // Day 19 adds Swagger, whose general API info goes in this comment. It must
 // declare the BearerAuth security definition that the handlers' @Security
 // BearerAuth refers to: an API key named Authorization, sent in the header as
@@ -115,7 +120,10 @@ func run() error {
 		Google:     auth.NewHTTPGoogleVerifier(cfg.GoogleClientID),
 		Storage:    uploads,
 		Processor:  processor,
-		Redis:      rdb,
+		// Every AI feature asks the model through this one Generator, so all
+		// of them together make at most maxAICalls calls at the same time.
+		AI:    ai.WithConcurrencyLimit(gemini, maxAICalls),
+		Redis: rdb,
 		HealthChecks: map[string]health.Checker{
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },

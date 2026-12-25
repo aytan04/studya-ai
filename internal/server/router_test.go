@@ -300,6 +300,12 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodDelete, "/api/v1/resource-groups/1", true, ratelimit.User, "42"},
 		{http.MethodPost, "/api/v1/resource-groups/1/resources/2", true, ratelimit.User, "42"},
 		{http.MethodDelete, "/api/v1/resource-groups/1/resources/2", true, ratelimit.User, "42"},
+		// POST /questions counts ai-generate too, but in its service, after
+		// its checks: see questions_test.go.
+		{http.MethodPost, "/api/v1/questions", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/questions?workbenchId=1", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/questions/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/questions/1", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

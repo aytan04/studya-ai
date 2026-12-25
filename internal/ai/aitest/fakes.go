@@ -119,9 +119,12 @@ type FakeGenerator struct {
 
 // Answer is the answer to one call. For GenerateJSON, Text is the JSON that
 // is unmarshalled into out. Err may come with Text: ai.ErrTruncated does.
+// Usage is added to the Request's Usage, when it has one, as Gemini adds the
+// tokens it reports.
 type Answer struct {
-	Text string
-	Err  error
+	Text  string
+	Err   error
+	Usage ai.Usage
 }
 
 // Call is one call of a FakeGenerator.
@@ -144,8 +147,13 @@ func (g *FakeGenerator) GenerateText(ctx context.Context, req ai.Request) (strin
 
 // GenerateJSON records the call, and unmarshals the next answer's Text into
 // out. Text that is not JSON for out is ai.ErrInvalidOutput, as with Gemini.
+// A schema with a mistake is refused first, as Gemini refuses it, and the
+// call is not recorded: nothing would have been sent.
 func (g *FakeGenerator) GenerateJSON(ctx context.Context, req ai.Request, schema *ai.Schema, out any) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := schema.Check(); err != nil {
 		return err
 	}
 	a := g.next(Call{JSON: true, Request: req, Schema: schema})
@@ -158,17 +166,23 @@ func (g *FakeGenerator) GenerateJSON(ctx context.Context, req ai.Request, schema
 	return nil
 }
 
-// next records the call and takes its answer.
+// next records the call and takes its answer, whose Usage it adds to the
+// call's.
 func (g *FakeGenerator) next(c Call) Answer {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls = append(g.calls, c)
+	a := Answer{Text: g.Text, Err: g.Err}
 	if len(g.Answers) > 0 {
-		a := g.Answers[0]
+		a = g.Answers[0]
 		g.Answers = g.Answers[1:]
-		return a
 	}
-	return Answer{Text: g.Text, Err: g.Err}
+	if u := c.Request.Usage; u != nil {
+		u.InputTokens += a.Usage.InputTokens
+		u.OutputTokens += a.Usage.OutputTokens
+		u.ThinkingTokens += a.Usage.ThinkingTokens
+	}
+	return a
 }
 
 // Calls returns the calls so far, in order.

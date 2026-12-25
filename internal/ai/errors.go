@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,10 +15,10 @@ import (
 	"google.golang.org/genai"
 )
 
-// apiError is an error that mapError made. kind is one of the package's
-// errors, err is what the SDK returned, and retryAfter is how long a 429
-// asked to wait. errors.Is finds kind, and errors.As still finds the SDK's
-// genai.APIError inside err.
+// apiError is an error that mapError made, or WithConcurrencyLimit. kind is
+// one of the package's errors, err is what the SDK (or the context) returned,
+// and retryAfter is how long a 429 asked to wait. errors.Is finds kind, and
+// errors.As still finds the SDK's genai.APIError inside err.
 type apiError struct {
 	kind       error
 	err        error
@@ -69,9 +70,14 @@ func mapError(ctx context.Context, err, notFound error) error {
 		}
 	}
 	// The call's timeout passed, or the caller's deadline. The SDK does not
-	// always wrap the context's error (see below), so ctx is asked too.
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	// always wrap the context's error (see below), so ctx is asked too, and
+	// the error then always holds context.DeadlineExceeded: a service can
+	// tell "too slow" from "down".
+	if errors.Is(err, context.DeadlineExceeded) {
 		return &apiError{kind: ErrUnavailable, err: err}
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &apiError{kind: ErrUnavailable, err: fmt.Errorf("%w (%w)", err, context.DeadlineExceeded)}
 	}
 	// The caller gave up, for example because the server is stopping: no
 	// fault of the API, and no reason to try again. The error stays as it

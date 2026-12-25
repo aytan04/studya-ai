@@ -40,11 +40,11 @@ func TestSchemaCheck(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got string
-			if err := tt.schema.check(); err != nil {
+			if err := tt.schema.Check(); err != nil {
 				got = err.Error()
 			}
 			if got != tt.wantErr {
-				t.Errorf("check() = %q, want %q", got, tt.wantErr)
+				t.Errorf("Check() = %q, want %q", got, tt.wantErr)
 			}
 		})
 	}

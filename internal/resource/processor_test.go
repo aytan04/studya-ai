@@ -434,7 +434,7 @@ func (panicStorage) Open(context.Context, string) (io.ReadCloser, error) {
 }
 
 // A panic while a Gemini copy is made is caught too, though that work runs in
-// a goroutine of singleflight's: the file is not tried again until a restart,
+// a goroutine of singleflight's: the file is not tried again for refuseFor,
 // and the processor goes on.
 func TestProcessRecoversFromAPanicInTheGeminiStep(t *testing.T) {
 	pt := newProcTest(t)

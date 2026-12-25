@@ -673,6 +673,49 @@ func TestGenerateJSONThatCannotBeUsed(t *testing.T) {
 	}
 }
 
+// The error of an answer that is not the JSON asked for says what is wrong,
+// and where, but holds nothing the model wrote, for it goes into the logs.
+// errors.As still finds encoding/json's own error.
+func TestGenerateJSONErrorHoldsNoAnswer(t *testing.T) {
+	type small struct {
+		N int8 `json:"n"`
+	}
+	tests := []struct {
+		name, text, secret, want string
+		out                      any // a pointer to unmarshal into; nil: a *[]question
+	}{
+		{"not JSON", "Zebra! Here are your questions:", "Z", "not valid JSON at byte 1", nil},
+		{"a number where a text is wanted", `[{"question": 4242, "options": ["3", "4"]}]`, "4242",
+			"a JSON number at 0.question, where string is wanted", nil},
+		// encoding/json quotes a number that does not fit its field.
+		{"a number too big for its field", `[{"n": 4242}]`, "4242", "a JSON number at 0.n, where int8 is wanted", &[]small{}},
+		{"an object where a list is wanted", `{"question": "2 + 2?"}`, "2 + 2",
+			"a JSON object at the top, where []ai.question is wanted", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g, api, _ := newTestGemini(t)
+			api.answer = okAnswer(tt.text, "STOP")
+			var out any = &[]question{}
+			if tt.out != nil {
+				out = tt.out
+			}
+			err := g.GenerateJSON(context.Background(), Request{Prompt: "p"}, questionsSchema, out)
+			if !errors.Is(err, ErrInvalidOutput) || !strings.HasSuffix(err.Error(), ": "+tt.want) {
+				t.Errorf("err = %v, want ErrInvalidOutput that ends with %q", err, tt.want)
+			}
+			if err != nil && strings.Contains(err.Error(), tt.secret) {
+				t.Errorf("err = %v, which holds %q of the model's answer", err, tt.secret)
+			}
+			var syntax *json.SyntaxError
+			var wrongType *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &wrongType) {
+				t.Errorf("err = %v, which lost encoding/json's error", err)
+			}
+		})
+	}
+}
+
 // Our own mistakes are found before a request is spent on them.
 func TestGenerateJSONChecksBeforeSending(t *testing.T) {
 	g, api, _ := newTestGemini(t)

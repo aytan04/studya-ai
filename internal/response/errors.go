@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
@@ -23,6 +24,10 @@ type AppError struct {
 	Message string
 	Fields  []FieldError
 	Err     error // the real cause, logged but never sent to the client
+	// RetryAfter, when more than 0, is how long the client should wait before
+	// it tries again: Abort sends it as the Retry-After header, in whole
+	// seconds. A 429 or a 503 may have one.
+	RetryAfter time.Duration
 }
 
 type FieldError struct {

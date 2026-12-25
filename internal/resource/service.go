@@ -198,8 +198,9 @@ func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 // storage. The features that ask Gemini about a resource (questions on day
 // 12, chat on day 18) call it before each prompt, after they have checked
 // that the user may see the resource. It returns ai.ErrNotConfigured without
-// a key, ErrNotFound for a resource that is gone, and otherwise the errors of
-// package ai: the caller's service maps them.
+// a key, ErrNotFound for a resource that is gone, ErrRefused for one whose
+// copy failed a moment ago for good (Gemini refused the file), and otherwise
+// the errors of package ai: the caller's service maps them.
 func (s *Service) EnsureGeminiFile(ctx context.Context, res Resource) (ai.FileRef, error) {
 	if s.proc == nil {
 		return ai.FileRef{}, ai.ErrNotConfigured

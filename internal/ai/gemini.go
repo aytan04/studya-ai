@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -265,7 +266,7 @@ func (g *Gemini) GenerateJSON(ctx context.Context, req Request, schema *Schema, 
 		return ErrNotConfigured
 	}
 	// Our own mistakes, found before a request is spent on them.
-	if err := schema.check(); err != nil {
+	if err := schema.Check(); err != nil {
 		return err
 	}
 	if v := reflect.ValueOf(out); v.Kind() != reflect.Pointer || v.IsNil() {
@@ -321,7 +322,18 @@ func (g *Gemini) generate(ctx context.Context, req Request, schema *Schema) (*ge
 	if resp == nil {
 		return nil, &apiError{kind: ErrUnavailable, err: errors.New("the model answered with nothing")}
 	}
+	addUsage(req.Usage, resp.UsageMetadata)
 	return resp, nil
+}
+
+// addUsage adds the tokens of an answer to u, when the caller asked for them.
+func addUsage(u *Usage, m *genai.GenerateContentResponseUsageMetadata) {
+	if u == nil || m == nil {
+		return
+	}
+	u.InputTokens += int(m.PromptTokenCount)
+	u.OutputTokens += int(m.CandidatesTokenCount)
+	u.ThinkingTokens += int(m.ThoughtsTokenCount)
 }
 
 // answerText takes the text out of the answer. A blocked question, or no
@@ -358,10 +370,33 @@ func decodeJSON(resp *genai.GenerateContentResponse, out any) error {
 		return err
 	}
 	if err := json.Unmarshal([]byte(text), out); err != nil {
-		return fmt.Errorf("%w: the answer is not the JSON that was asked for: %w", ErrInvalidOutput, err)
+		return fmt.Errorf("%w: the answer is not the JSON that was asked for: %w", ErrInvalidOutput, &jsonError{err})
 	}
 	return nil
 }
+
+// jsonError is why an answer is not the JSON that was asked for. Its text
+// says what kind of mistake it is, and where, but not what the model wrote
+// there: encoding/json quotes the character it could not read, or the
+// number it found, and an error goes into the logs, where the model's
+// answers must never go. errors.As still finds encoding/json's own error.
+type jsonError struct{ err error }
+
+func (e *jsonError) Error() string {
+	var syntax *json.SyntaxError
+	var wrongType *json.UnmarshalTypeError
+	switch {
+	case errors.As(e.err, &syntax):
+		return fmt.Sprintf("not valid JSON at byte %d", syntax.Offset)
+	case errors.As(e.err, &wrongType):
+		kind, _, _ := strings.Cut(wrongType.Value, " ") // "number 5": only "number"
+		where := cmp.Or(wrongType.Field, "the top")
+		return fmt.Sprintf("a JSON %s at %s, where %s is wanted", kind, where, wrongType.Type)
+	}
+	return "JSON that does not fit"
+}
+
+func (e *jsonError) Unwrap() error { return e.err }
 
 // toGenaiSchema turns our Schema into the SDK's. The fields keep their
 // order (PropertyOrdering), so the model writes them in that order, a

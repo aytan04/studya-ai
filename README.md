@@ -41,9 +41,23 @@ What works now:
   can be in many groups. The owner and editors make, rename and delete
   groups and choose their files; every member sees them. Deleting a group
   keeps its files.
+- AI questions: `POST /questions` asks Gemini for questions from the files
+  linked to a workbench (multiple choice, true/false and short answer; 10 by
+  default, up to 20), saves them, and answers `{requested, created,
+  questions}`. It reads at most 10 files, and waits until all of them are
+  processed; files that failed are left out. Gemini gets the files
+  themselves, never their extracted text, which would cost the same tokens
+  twice. Every question the model writes is checked (`question.Normalize`):
+  those that break a rule, or repeat a question of the workbench, are left
+  out, and when too few are left, the model is asked once more for the
+  missing ones. An answer that leaves nothing to save is a 502 that saves
+  nothing. A generation may take up to 90 seconds. The owner and editors
+  generate, edit and delete questions; every member lists them. To spare
+  the free tier, each user may generate 10 times an hour, one generation per
+  workbench runs at a time, and the server makes at most 3 AI calls at once.
 
-The database already has the tables that later days will use: questions,
-quizzes, flashcards and chats.
+The database already has the tables that later days will use: quizzes,
+flashcards and chats.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -123,13 +137,15 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    TEST_DATABASE_URL="$DATABASE_URL" go test -count=1 ./...
    ```
 
-   No test talks to the real Gemini API, except one that you start on
-   purpose, with `GEMINI_API_KEY` in the shell: it uploads a tiny file,
-   checks it, and deletes it.
+   No test talks to the real Gemini API, except two that you start on
+   purpose, with `GEMINI_API_KEY` in the shell. Each uploads a tiny text
+   file and deletes it again; the one in `internal/question` also asks the
+   model for 3 questions about it, and checks that they all follow the
+   rules. Together they use 2 uploads and 1 question of the free tier.
 
    ```bash
    set -a; . ./.env; set +a
-   RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/
+   RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/
    ```
 
 ## Routes
@@ -179,6 +195,10 @@ limit of 100 requests per minute per IP.
 | DELETE | `/api/v1/resource-groups/:id` | protected | 300 per minute per user |
 | POST | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
 | DELETE | `/api/v1/resource-groups/:id/resources/:resourceId` | protected | 300 per minute per user |
+| POST | `/api/v1/questions` | protected | 300 per minute, and 10 generations per hour, per user (counted only once its checks pass) |
+| GET | `/api/v1/questions?workbenchId=` | protected | 300 per minute per user |
+| PATCH | `/api/v1/questions/:id` | protected | 300 per minute per user |
+| DELETE | `/api/v1/questions/:id` | protected | 300 per minute per user |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by
