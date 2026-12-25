@@ -131,9 +131,13 @@ func NewRouter(d Deps) *gin.Engine {
 		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Processor, d.Logger, d.Config.MaxUploadBytes())
 		resource.RegisterRoutes(api, resource.NewHandler(resourceService), protected, limit(ratelimit.Upload))
 		// The question service makes the Gemini copies through the resource
-		// service, and counts the "ai-generate" limit itself, after its checks.
+		// service, and counts its own limits itself, after its checks.
 		questionService := question.NewService(question.NewRepository(d.DB), resourceService, d.AI,
-			question.NewRedisLocker(d.Redis, d.Logger), limits.ForUser(ratelimit.AIGenerate), d.Logger)
+			question.NewRedisLocker(d.Redis, d.Logger), question.Limits{
+				Generate:   limits.ForUser(ratelimit.AIGenerate),
+				Regenerate: limits.ForUser(ratelimit.AIRegenerate),
+				Export:     limits.ForUser(ratelimit.Export),
+			}, d.Logger)
 		question.RegisterRoutes(api, question.NewHandler(questionService), protected)
 		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
 	}

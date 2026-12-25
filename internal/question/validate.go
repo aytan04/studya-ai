@@ -195,11 +195,12 @@ func accept(written []Question, p plan, seen map[string]string, limit int, dropp
 }
 
 // dedupKey is what two questions are compared by to find a repeat: the text
-// in lower case, without spaces and punctuation, so that "What is DNA?" and
-// "what is DNA" are the same question.
+// in lower case (see fold), without spaces and punctuation, so that "What is
+// DNA?" and "what is DNA" are the same question, and so are "BAKI" and
+// "Bakı".
 func dedupKey(text string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(text) {
+	for _, r := range fold(text) {
 		if !unicode.IsSpace(r) && !unicode.IsPunct(r) {
 			b.WriteRune(r)
 		}
@@ -207,10 +208,27 @@ func dedupKey(text string) string {
 	return b.String()
 }
 
-// loose is s in lower case, without its spaces: what an option is compared
-// by.
+// loose is s in lower case (see fold), without its spaces: what an option is
+// compared by.
 func loose(s string) string {
-	return strings.Join(strings.Fields(strings.ToLower(s)), "")
+	return strings.Join(strings.Fields(fold(s)), "")
+}
+
+// fold is s in lower case, with the dotless ı of Azerbaijani and Turkish the
+// same as i. Go lowers both "I" and "İ" to "i", but leaves "ı" as it is:
+// without fold, "BAKI" and "Bakı" would differ. A dot above that is written
+// as a character of its own (U+0307: "İ" typed as I and a dot) is left out,
+// so that İ is i however it was typed.
+func fold(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case 'ı':
+			return 'i'
+		case '\u0307':
+			return -1
+		}
+		return r
+	}, strings.ToLower(s))
 }
 
 // length is the number of characters in s, not of bytes: "é" counts once.

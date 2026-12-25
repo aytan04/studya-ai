@@ -55,6 +55,26 @@ What works now:
   generate, edit and delete questions; every member lists them. To spare
   the free tier, each user may generate 10 times an hour, one generation per
   workbench runs at a time, and the server makes at most 3 AI calls at once.
+- Regenerate one question: `POST /questions/:id/regenerate` asks Gemini for
+  one new question from the workbench's files, and writes it over the old
+  one in place: the id stays, so the quizzes that use the question keep it.
+  The body is optional, `{instructions, type, difficulty}`; by default the
+  new question keeps the old one's type, difficulty and language. It repeats
+  neither the old question nor any other of the workbench. When the model's
+  answer cannot be used, it is asked once more; still nothing usable is a
+  502, and the old question stays as it was. An edit of the question made
+  meanwhile wins (409). One regeneration per question runs at a time, and
+  each user may regenerate 30 times an hour.
+- PDF export: `GET /questions/export/pdf?workbenchId=&answers=` downloads a
+  workbench's questions as an A4 PDF. `answers` is `end` (an answer key on
+  pages of its own, the default), `inline` (each answer under its question)
+  or `none`. At most 500 questions go in one PDF. The PDF embeds the font
+  DejaVu Sans Condensed (`internal/pdfexport/fonts`, with its license), which
+  has every Azerbaijani letter; an emoji prints as "?". The answer is the
+  file itself (`Content-Disposition: attachment`), not JSON; errors are JSON
+  as always. A plain download link sends no `Authorization` header, so the
+  frontend must `fetch` the file with the token and save it as a blob. Every
+  member may export, 30 times an hour.
 
 The database already has the tables that later days will use: quizzes,
 flashcards and chats.
@@ -199,6 +219,8 @@ limit of 100 requests per minute per IP.
 | GET | `/api/v1/questions?workbenchId=` | protected | 300 per minute per user |
 | PATCH | `/api/v1/questions/:id` | protected | 300 per minute per user |
 | DELETE | `/api/v1/questions/:id` | protected | 300 per minute per user |
+| POST | `/api/v1/questions/:id/regenerate` | protected | 300 per minute, and 30 regenerations per hour, per user (counted only once its checks pass) |
+| GET | `/api/v1/questions/export/pdf?workbenchId=&answers=` | protected | 300 per minute, and 30 exports per hour, per user (counted only once the workbench has questions) |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

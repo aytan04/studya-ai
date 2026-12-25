@@ -18,8 +18,9 @@ import (
 
 const (
 	// generateBudget is the time for the copies and the AI's answers (the
-	// retry's too) together. The route's own write deadline (writeDeadline)
-	// is longer, and the lock lasts longer still (lockTTL).
+	// retry's too) together, in a generation and in a regeneration. The
+	// routes' write deadline (writeDeadline) is longer, and so are the locks
+	// (generationLockTTL, regenerationLockTTL).
 	generateBudget = 90 * time.Second
 	// minRetryTime: a retry is not started with less time left than this. It
 	// would most likely not finish, and would still spend a request of the
@@ -185,17 +186,24 @@ func stopsGeneration(err error) bool {
 // the files hold. err is nil for one that saved questions, and the error of
 // the AI or of the save for one that did not.
 func (s *Service) logGeneration(ctx context.Context, workbenchID int64, files int, p plan, o outcome, created int, start time.Time, err error) {
-	args := []any{"workbench_id", workbenchID, "files", files, "requested", p.count, "created", created,
-		"written", o.written, "dropped", o.dropped, "unusable_answers", o.unusable,
+	args := append([]any{"workbench_id", workbenchID, "files", files, "requested", p.count, "created", created}, o.logArgs(start)...)
+	if err != nil {
+		s.logger.Log(ctx, slog.LevelWarn, "question generation failed", append(args, "error_class", ai.ErrorClass(err))...)
+		return
+	}
+	s.logger.InfoContext(ctx, "questions generated", args...)
+}
+
+// logArgs are what the log of an AI job says about how it went: how many
+// questions the AI wrote, and why it left some out (by rule), whether it
+// asked twice, its tokens, and the time since start.
+func (o outcome) logArgs(start time.Time) []any {
+	args := []any{"written", o.written, "dropped", o.dropped, "unusable_answers", o.unusable,
 		"retried", o.retried, "retry_skipped", o.retrySkipped,
 		"input_tokens", o.usage.InputTokens, "output_tokens", o.usage.OutputTokens, "thinking_tokens", o.usage.ThinkingTokens,
 		"duration", time.Since(start).Round(time.Millisecond)}
 	if o.retryErr != nil {
 		args = append(args, "retry_error_class", ai.ErrorClass(o.retryErr))
 	}
-	if err != nil {
-		s.logger.Log(ctx, slog.LevelWarn, "question generation failed", append(args, "error_class", ai.ErrorClass(err))...)
-		return
-	}
-	s.logger.InfoContext(ctx, "questions generated", args...)
+	return args
 }

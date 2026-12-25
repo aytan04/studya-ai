@@ -8,7 +8,8 @@ import (
 )
 
 // The request and response bodies of the question endpoints. Times go out in
-// UTC. All the names are the day 12 spec's (PART 1, 6 and 7).
+// UTC. All the names are those of the specs: day 12 (PART 1, 6 and 7) and
+// day 13 (PART 1 and 2).
 
 // GenerateRequest is the body of POST /questions. Only workbenchId is
 // required; newPlan fills in the rest: 10 questions, of every type, of mixed
@@ -58,6 +59,24 @@ type UpdateRequest struct {
 func (r UpdateRequest) empty() bool {
 	return r.Type == nil && r.Difficulty == nil && r.Text == nil && r.Options == nil &&
 		r.CorrectAnswer == nil && r.Explanation == nil
+}
+
+// RegenerateRequest is the body of POST /questions/:id/regenerate. Every
+// field may be left out, and so may the whole body: the new question then
+// has the old one's type and difficulty. Instructions are the teacher's
+// wishes for the new question, as in GenerateRequest, but shorter.
+type RegenerateRequest struct {
+	Instructions string `json:"instructions" binding:"omitempty,max=300"`
+	Type         string `json:"type" binding:"omitempty,oneof=multiple_choice true_false short_answer"`
+	Difficulty   string `json:"difficulty" binding:"omitempty,oneof=easy medium hard"`
+}
+
+// ExportQuery is the query of GET /questions/export/pdf. Answers says where
+// the PDF shows the correct answers: "end" (the default) in an answer key
+// after the questions, "inline" under each question, "none" nowhere.
+type ExportQuery struct {
+	WorkbenchID int64  `form:"workbenchId" binding:"required,gt=0"`
+	Answers     string `form:"answers" binding:"omitempty,oneof=end inline none"`
 }
 
 // QuestionResponse is a question as the API sends one. Options are the 4

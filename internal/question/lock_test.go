@@ -23,24 +23,25 @@ func newTestLocker(t *testing.T) (*RedisLocker, *miniredis.Miniredis, *bytes.Buf
 	return NewRedisLocker(rdb, slog.New(slog.NewTextHandler(logs, nil))), mr, logs
 }
 
-// lock takes the workbench's lock, and fails the test unless ok is want.
+// lock takes the lock of workbench id's generation, and fails the test
+// unless ok is want.
 func lock(t *testing.T, l *RedisLocker, workbenchID int64, want bool) func() {
 	t.Helper()
-	unlock, ok, err := l.Lock(context.Background(), workbenchID)
+	unlock, ok, err := l.Lock(context.Background(), generationLockKey(workbenchID), generationLockTTL)
 	if err != nil || ok != want {
-		t.Fatalf("Lock(%d) = %v, %v; want %v", workbenchID, ok, err, want)
+		t.Fatalf("Lock(workbench %d) = %v, %v; want %v", workbenchID, ok, err, want)
 	}
 	return unlock
 }
 
 // One generation per workbench: a second Lock waits for the first one's
 // unlock, and another workbench has a lock of its own. The key expires by
-// itself after lockTTL.
+// itself after generationLockTTL.
 func TestRedisLockerLocksOneWorkbench(t *testing.T) {
 	l, mr, _ := newTestLocker(t)
 	unlock := lock(t, l, 12, true)
-	if ttl := mr.TTL("ai:gen:workbench:12"); ttl != lockTTL {
-		t.Errorf("TTL = %v, want %v", ttl, lockTTL)
+	if ttl := mr.TTL("ai:gen:workbench:12"); ttl != generationLockTTL {
+		t.Errorf("TTL = %v, want %v", ttl, generationLockTTL)
 	}
 	lock(t, l, 12, false)
 	unlockOther := lock(t, l, 13, true)
@@ -53,12 +54,37 @@ func TestRedisLockerLocksOneWorkbench(t *testing.T) {
 	unlockOther()
 }
 
-// A lock that expired and was taken by another generation stays when the
-// first one gives its lock back late: only the token's owner deletes it.
+// A question's regeneration has a lock of its own, "ai:regen:question:<id>",
+// for 2 minutes: it does not stop the generation of a workbench with the same
+// id, nor the regeneration of another question.
+func TestRedisLockerLocksOneQuestion(t *testing.T) {
+	l, mr, _ := newTestLocker(t)
+	unlock, ok, err := l.Lock(context.Background(), regenerationLockKey(12), regenerationLockTTL)
+	if err != nil || !ok {
+		t.Fatalf("Lock = %v, %v", ok, err)
+	}
+	if ttl := mr.TTL("ai:regen:question:12"); ttl != 2*time.Minute {
+		t.Errorf("TTL = %v, want 2 minutes", ttl)
+	}
+	if _, ok, _ := l.Lock(context.Background(), regenerationLockKey(12), regenerationLockTTL); ok {
+		t.Error("a second regeneration of question 12 got the lock")
+	}
+	if _, ok, _ := l.Lock(context.Background(), regenerationLockKey(13), regenerationLockTTL); !ok {
+		t.Error("question 13 did not get its own lock")
+	}
+	lock(t, l, 12, true) // workbench 12
+	unlock()
+	if mr.Exists("ai:regen:question:12") {
+		t.Error("the unlock left the lock")
+	}
+}
+
+// A lock that expired and was taken by another job stays when the first one
+// gives its lock back late: only the token's owner deletes it.
 func TestRedisLockerUnlocksOnlyItsOwnLock(t *testing.T) {
 	l, mr, _ := newTestLocker(t)
 	late := lock(t, l, 12, true)
-	mr.FastForward(lockTTL + time.Second)
+	mr.FastForward(generationLockTTL + time.Second)
 	if mr.Exists("ai:gen:workbench:12") {
 		t.Fatal("the lock did not expire")
 	}
@@ -79,7 +105,7 @@ func TestRedisLockerUnlocksOnlyItsOwnLock(t *testing.T) {
 func TestRedisLockerUnlocksAfterTheRequestEnded(t *testing.T) {
 	l, mr, _ := newTestLocker(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	unlock, ok, err := l.Lock(ctx, 12)
+	unlock, ok, err := l.Lock(ctx, generationLockKey(12), generationLockTTL)
 	if err != nil || !ok {
 		t.Fatalf("Lock = %v, %v", ok, err)
 	}
@@ -97,12 +123,13 @@ func TestRedisLockerWhenRedisIsDown(t *testing.T) {
 	unlock := lock(t, l, 12, true)
 	mr.Close()
 
-	if _, ok, err := l.Lock(context.Background(), 13); err == nil || ok {
+	if _, ok, err := l.Lock(context.Background(), generationLockKey(13), generationLockTTL); err == nil || ok {
 		t.Errorf("Lock = %v, %v; want an error", ok, err)
 	}
 	unlock()
-	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "key=ai:gen:workbench:12") {
-		t.Errorf("got log %q, want a warning that names the key", log)
+	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "key=ai:gen:workbench:12") ||
+		!strings.Contains(log, "expires_in=3m0s") {
+		t.Errorf("got log %q, want a warning that names the key and its expiry", log)
 	}
 }
 
@@ -110,7 +137,7 @@ func TestRedisLockerWhenRedisIsDown(t *testing.T) {
 // instead of panicking.
 func TestRedisLockerWithoutRedis(t *testing.T) {
 	l := NewRedisLocker(nil, slog.New(slog.DiscardHandler))
-	if _, ok, err := l.Lock(context.Background(), 12); err == nil || ok {
+	if _, ok, err := l.Lock(context.Background(), generationLockKey(12), generationLockTTL); err == nil || ok {
 		t.Errorf("Lock = %v, %v; want an error", ok, err)
 	}
 }

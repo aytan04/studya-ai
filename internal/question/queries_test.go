@@ -419,3 +419,152 @@ func TestDeleteWithPostgres(t *testing.T) {
 		t.Errorf("the quiz holds %d questions, %d quizzes (%v); want 2, and the quiz kept", inQuiz, quizzes, err)
 	}
 }
+
+// committedUser creates a user on the pool, for real, and deletes them when
+// the test ends: their workspaces, and all in them, go with them (ON DELETE
+// CASCADE).
+func committedUser(t *testing.T, pool *pgxpool.Pool) int64 {
+	t.Helper()
+	id := newUser(t, db.New(pool))
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", id) })
+	return id
+}
+
+// ReplaceQuestion writes a regenerated question in place: the same id, which
+// a quiz keeps. Only the editor and the owner may, and only with the
+// updated_at of the question as it is: once it has changed (an edit, or the
+// replace itself), the old updated_at finds nothing, and the change stays.
+// On the real pool: in one test transaction now() never moves, so neither
+// would updated_at.
+func TestReplaceWithPostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	q := db.New(pool)
+	owner, editor, member, outsider := committedUser(t, pool), committedUser(t, pool), committedUser(t, pool), committedUser(t, pool)
+	ws := newWorkspace(t, q, owner)
+	joinAs(t, q, ws, editor, workspace.RoleEditor)
+	joinAs(t, q, ws, member, workspace.RoleMember)
+	newWorkspace(t, q, outsider)
+	wb := newWorkbench(t, q, ws, owner)
+	repo := NewRepository(pool)
+	created, err := repo.CreateMany(ctx, wb, ws, owner, threeQuestions[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created[0].ID
+	var quiz int64
+	if err := pool.QueryRow(ctx, "INSERT INTO quizzes (workspace_id, title) VALUES ($1, 'Week 1') RETURNING id", ws).Scan(&quiz); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO quiz_questions (quiz_id, question_id, position) VALUES ($1, $2, 0)", quiz, id); err != nil {
+		t.Fatal(err)
+	}
+	read, err := repo.GetForUser(ctx, id, editor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := Question{Type: TrueFalse, Difficulty: "hard", Text: "Mitoz iki hüceyrə yaradır.", Options: []string{"True", "False"},
+		CorrectAnswer: "True", Explanation: "İkinci fəsil."}
+
+	for name, tt := range map[string]struct {
+		userID    int64
+		updatedAt time.Time
+	}{
+		"a member":          {member, read.UpdatedAt},
+		"an outsider":       {outsider, read.UpdatedAt},
+		"another updatedAt": {editor, read.UpdatedAt.Add(-time.Microsecond)},
+	} {
+		if _, err := repo.Replace(ctx, id, tt.userID, tt.updatedAt, fresh); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: err = %v, want ErrNotFound", name, err)
+		}
+	}
+	if got, err := repo.GetForUser(ctx, id, owner); err != nil || got.Text != threeQuestions[0].Text || !got.UpdatedAt.Equal(read.UpdatedAt) {
+		t.Fatalf("after the refused replaces: %+v, %v; want the question as it was", got, err)
+	}
+
+	replaced, err := repo.Replace(ctx, id, editor, read.UpdatedAt, fresh)
+	if err != nil || replaced.ID != id || replaced.WorkbenchID != wb || replaced.Type != "true_false" || replaced.Difficulty != "hard" ||
+		replaced.Text != fresh.Text || !slices.Equal(optionsOf(replaced.Options), fresh.Options) || replaced.CorrectAnswer != "True" ||
+		replaced.Explanation != fresh.Explanation || !replaced.CreatedAt.Equal(created[0].CreatedAt) || !replaced.UpdatedAt.After(read.UpdatedAt) {
+		t.Fatalf("the editor's replace: %+v, %v", replaced, err)
+	}
+	if _, err := repo.Replace(ctx, id, editor, read.UpdatedAt, threeQuestions[2]); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a second replace with the first updatedAt: err = %v, want ErrNotFound", err)
+	}
+
+	// An edit between the read and the replace wins.
+	before, err := repo.GetForUser(ctx, id, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Update(ctx, id, owner, threeQuestions[2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Replace(ctx, id, owner, before.UpdatedAt, fresh); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a replace after an edit: err = %v, want ErrNotFound", err)
+	}
+	if got, err := repo.GetForUser(ctx, id, owner); err != nil || got.Text != threeQuestions[2].Text {
+		t.Errorf("after the edit: %q, %v; want the edit kept", got.Text, err)
+	}
+
+	var inQuiz int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM quiz_questions WHERE quiz_id = $1 AND question_id = $2", quiz, id).Scan(&inQuiz); err != nil || inQuiz != 1 {
+		t.Errorf("the quiz holds the question %d times (%v), want once: the id stays", inQuiz, err)
+	}
+}
+
+// GetWorkbenchForExport finds the workbench with its workspace's name and
+// the user's role; for an outsider, or an id that is not there, it is
+// workbench.ErrNotFound.
+func TestGetWorkbenchForExportWithPostgres(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	for userID, role := range map[int64]string{w.owner: "owner", w.editor: "editor", w.member: "member"} {
+		got, err := w.repo.GetWorkbenchForExport(ctx, w.wb, userID)
+		if err != nil || got.ID != w.wb || got.Name != "Cells" || got.WorkspaceName != "Biology" || got.Role != role {
+			t.Errorf("as %s: %+v, %v", role, got, err)
+		}
+	}
+	for name, tt := range map[string]struct{ id, userID int64 }{
+		"an outsider":                   {w.wb, w.outsider},
+		"a workbench that is not there": {w.wb + 1000, w.owner},
+	} {
+		if _, err := w.repo.GetWorkbenchForExport(ctx, tt.id, tt.userID); !errors.Is(err, workbench.ErrNotFound) {
+			t.Errorf("%s: err = %v, want workbench.ErrNotFound", name, err)
+		}
+	}
+}
+
+// ListQuestionsForExport gives the workbench's first questions, oldest first,
+// at most limit, each row with how many the workbench has; none of another
+// workbench's.
+func TestListForExportWithPostgres(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	created, err := w.repo.CreateMany(ctx, w.wb, w.ws, w.owner, threeQuestions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := newWorkbench(t, w.q, w.ws, w.owner)
+	if _, err := w.repo.CreateMany(ctx, other, w.ws, w.owner, threeQuestions[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := w.repo.ListForExport(ctx, w.wb, 2)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("ListForExport(2) = %d rows, %v; want 2", len(rows), err)
+	}
+	for i, row := range rows {
+		if row.ID != created[i].ID || row.Text != threeQuestions[i].Text || row.Total != 3 ||
+			!slices.Equal(optionsOf(row.Options), threeQuestions[i].Options) {
+			t.Errorf("row %d = %+v, want question %d of 3", i, row, i+1)
+		}
+	}
+	if rows, err := w.repo.ListForExport(ctx, w.wb, 500); err != nil || len(rows) != 3 || rows[2].ID != created[2].ID || rows[2].Total != 3 {
+		t.Errorf("ListForExport(500) = %d rows, %v; want all 3", len(rows), err)
+	}
+	empty := newWorkbench(t, w.q, w.ws, w.owner)
+	if rows, err := w.repo.ListForExport(ctx, empty, 500); err != nil || len(rows) != 0 {
+		t.Errorf("an empty workbench: %d rows, %v; want none", len(rows), err)
+	}
+}

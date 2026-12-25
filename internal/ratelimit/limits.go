@@ -37,6 +37,14 @@ var (
 	// checks, so a 404, a 400 or a 409 uses none up. Each counted request
 	// asks Gemini, whose free tier allows only a few.
 	AIGenerate = Rule{"ai-generate", redis_rate.PerHour(10), ByUser}
+	// POST /questions/:id/regenerate, after User. Counted like AIGenerate, by
+	// the question service. One question costs less than a generation, but
+	// the AI still reads every linked file for it.
+	AIRegenerate = Rule{"ai-regenerate", redis_rate.PerHour(30), ByUser}
+	// GET /questions/export/pdf, after User. Counted like AIGenerate, by the
+	// question service, once it has found questions to export. Each export
+	// makes a PDF in the server's memory.
+	Export = Rule{"export", redis_rate.PerHour(30), ByUser}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come

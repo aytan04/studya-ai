@@ -158,9 +158,61 @@ func (f *fakeRepo) Update(_ context.Context, id, userID int64, q Question) (db.Q
 		return db.Question{}, ErrNotFound
 	}
 	row.Type, row.Difficulty, row.Text, row.Options = string(q.Type), q.Difficulty, q.Text, optionsJSON(q.Options)
-	row.CorrectAnswer, row.Explanation, row.UpdatedAt = q.CorrectAnswer, q.Explanation, time.Now()
+	row.CorrectAnswer, row.Explanation, row.UpdatedAt = q.CorrectAnswer, q.Explanation, later(row.UpdatedAt)
 	f.questions[id] = row
 	return row, nil
+}
+
+// Replace writes the question in place, only while its updated_at is still
+// updatedAt and the user may edit, as the SQL checks it.
+func (f *fakeRepo) Replace(ctx context.Context, id, userID int64, updatedAt time.Time, q Question) (db.Question, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saveCtx, f.saveErr = ctx, ctx.Err()
+	if err := f.called("Replace"); err != nil {
+		return db.Question{}, err
+	}
+	row, ok := f.questions[id]
+	if !ok || !row.UpdatedAt.Equal(updatedAt) || !f.roles[userID].Can(workspace.PermEdit) {
+		return db.Question{}, ErrNotFound
+	}
+	row.Type, row.Difficulty, row.Text, row.Options = string(q.Type), q.Difficulty, q.Text, optionsJSON(q.Options)
+	row.CorrectAnswer, row.Explanation, row.UpdatedAt = q.CorrectAnswer, q.Explanation, later(row.UpdatedAt)
+	f.questions[id] = row
+	return row, nil
+}
+
+// GetWorkbenchForExport finds the workbenches of workspace 7, for its
+// members.
+func (f *fakeRepo) GetWorkbenchForExport(_ context.Context, workbenchID, userID int64) (db.GetWorkbenchForExportRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("GetWorkbenchForExport"); err != nil {
+		return db.GetWorkbenchForExportRow{}, err
+	}
+	role, ok := f.roles[userID]
+	if !ok || !f.benches[workbenchID] {
+		return db.GetWorkbenchForExportRow{}, workbench.ErrNotFound
+	}
+	return db.GetWorkbenchForExportRow{ID: workbenchID, Name: "Hüceyrə bölünməsi", WorkspaceName: "Biologiya 9-cu sinif", Role: string(role)}, nil
+}
+
+// ListForExport gives the first limit questions of the workbench, by id,
+// each with how many it has, as the query does.
+func (f *fakeRepo) ListForExport(_ context.Context, workbenchID int64, limit int) ([]db.ListQuestionsForExportRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("ListForExport"); err != nil {
+		return nil, err
+	}
+	all := f.questionsOfLocked(workbenchID)
+	rows := []db.ListQuestionsForExportRow{}
+	for _, q := range all[:min(limit, len(all))] {
+		rows = append(rows, db.ListQuestionsForExportRow{ID: q.ID, WorkbenchID: q.WorkbenchID, Type: q.Type, Difficulty: q.Difficulty,
+			Text: q.Text, Options: q.Options, CorrectAnswer: q.CorrectAnswer, Explanation: q.Explanation,
+			CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt, Total: int64(len(all))})
+	}
+	return rows, nil
 }
 
 func (f *fakeRepo) Delete(_ context.Context, id, userID int64) error {
@@ -255,37 +307,42 @@ func refOf(res resource.Resource) ai.FileRef {
 }
 
 // fakeLocker is the Locker in memory. attempts counts the calls of Lock,
-// locked those that took the lock, and unlocks the locks given back.
+// locked those that took the lock, and unlocks the locks given back; keys
+// and ttls are what each call asked for.
 type fakeLocker struct {
 	mu       sync.Mutex
-	held     map[int64]bool
+	held     map[string]bool
 	err      error
 	attempts int
 	locked   int
 	unlocks  int
+	keys     []string
+	ttls     []time.Duration
 }
 
-func (l *fakeLocker) Lock(_ context.Context, workbenchID int64) (func(), bool, error) {
+func (l *fakeLocker) Lock(_ context.Context, key string, ttl time.Duration) (func(), bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.attempts++
+	l.keys, l.ttls = append(l.keys, key), append(l.ttls, ttl)
 	if l.err != nil {
 		return nil, false, l.err
 	}
-	if l.held[workbenchID] {
+	if l.held[key] {
 		return nil, false, nil
 	}
-	l.held[workbenchID] = true
+	l.held[key] = true
 	l.locked++
 	return func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		delete(l.held, workbenchID)
+		delete(l.held, key)
 		l.unlocks++
 	}, true, nil
 }
 
-// fakeCounter counts the generations of the users, and answers err.
+// fakeCounter counts the requests of the users against one limit, and
+// answers err.
 type fakeCounter struct {
 	mu    sync.Mutex
 	users []int64
@@ -343,32 +400,42 @@ func (s *syncBuffer) String() string {
 
 // svcTest is the Service on the fakes above. The workbench bench has one
 // linked PDF that is done, and the AI answers every call with ten good
-// questions.
+// questions. count counts the generations, regens the regenerations, and
+// exports the PDF exports.
 type svcTest struct {
-	t     *testing.T
-	repo  *fakeRepo
-	files *fakeFiles
-	gen   *spyGenerator
-	locks *fakeLocker
-	count *fakeCounter
-	logs  *syncBuffer
-	svc   *Service
+	t       *testing.T
+	repo    *fakeRepo
+	files   *fakeFiles
+	gen     *spyGenerator
+	locks   *fakeLocker
+	count   *fakeCounter
+	regens  *fakeCounter
+	exports *fakeCounter
+	logs    *syncBuffer
+	svc     *Service
 }
 
 func newSvcTest(t *testing.T) *svcTest {
 	t.Helper()
 	st := &svcTest{
-		t:     t,
-		repo:  newFakeRepo(),
-		files: &fakeFiles{},
-		gen:   &spyGenerator{FakeGenerator: &aitest.FakeGenerator{Text: answerOf(goodQuestions(1, 10))}},
-		locks: &fakeLocker{held: map[int64]bool{}},
-		count: &fakeCounter{},
-		logs:  &syncBuffer{},
+		t:       t,
+		repo:    newFakeRepo(),
+		files:   &fakeFiles{},
+		gen:     &spyGenerator{FakeGenerator: &aitest.FakeGenerator{Text: answerOf(goodQuestions(1, 10))}},
+		locks:   &fakeLocker{held: map[string]bool{}},
+		count:   &fakeCounter{},
+		regens:  &fakeCounter{},
+		exports: &fakeCounter{},
+		logs:    &syncBuffer{},
 	}
 	st.repo.files[bench] = []resource.Resource{pdf(200, "done")}
-	st.svc = NewService(st.repo, st.files, st.gen, st.locks, st.count.count, slog.New(slog.NewTextHandler(st.logs, nil)))
+	st.svc = NewService(st.repo, st.files, st.gen, st.locks, st.limits(), slog.New(slog.NewTextHandler(st.logs, nil)))
 	return st
+}
+
+// limits are the service's limits on the counters of st.
+func (st *svcTest) limits() Limits {
+	return Limits{Generate: st.count.count, Regenerate: st.regens.count, Export: st.exports.count}
 }
 
 // generate asks for questions of bench as userID, with req's other values.
@@ -474,4 +541,31 @@ func answerOf(qs []Question) string {
 // short.
 func broken(n int) Question {
 	return Question{Type: ShortAnswer, Difficulty: "easy", Text: fmt.Sprintf("Q%d?", n), CorrectAnswer: "Yes"}
+}
+
+// later is the updated_at of a row that changes now: always after t, as in
+// Postgres. Two calls of time.Now in a row may give the same time.
+func later(t time.Time) time.Time {
+	if now := time.Now(); now.After(t) {
+		return now
+	}
+	return t.Add(time.Microsecond)
+}
+
+// question returns the question with this id, as it is saved now.
+func (f *fakeRepo) question(id int64) db.Question {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.questions[id]
+}
+
+// setRole gives the user role in workspace 7; "" takes them out of it.
+func (f *fakeRepo) setRole(userID int64, role workspace.Role) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if role == "" {
+		delete(f.roles, userID)
+		return
+	}
+	f.roles[userID] = role
 }

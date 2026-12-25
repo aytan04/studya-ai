@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -14,8 +15,9 @@ import (
 )
 
 // ErrNotFound: there is no such question, or the user is not in its
-// workspace, or a write found none it may change. All look the same. A
-// workbench that cannot be found is workbench.ErrNotFound.
+// workspace, or a write found none it may change (for Replace, also one that
+// changed since it was read). All look the same. A workbench that cannot be
+// found is workbench.ErrNotFound.
 var ErrNotFound = errors.New("question not found")
 
 // queriesRepository is the Repository on the sqlc queries.
@@ -123,6 +125,36 @@ func (r queriesRepository) Update(ctx context.Context, id, userID int64, q Quest
 		Explanation:   q.Explanation,
 	})
 	return row, noRowsAs(err, ErrNotFound)
+}
+
+// Replace writes q over the question, in place: the same id. It gives
+// ErrNotFound when it changed nothing: the question is no longer the one
+// read at updatedAt (an edit or another regeneration came first), it was
+// deleted, or the user may not change it.
+func (r queriesRepository) Replace(ctx context.Context, id, userID int64, updatedAt time.Time, q Question) (db.Question, error) {
+	row, err := r.q.ReplaceQuestion(ctx, db.ReplaceQuestionParams{
+		ID:            id,
+		UpdatedAt:     updatedAt,
+		UserID:        userID,
+		Type:          string(q.Type),
+		Difficulty:    q.Difficulty,
+		Text:          q.Text,
+		Options:       optionsJSON(q.Options),
+		CorrectAnswer: q.CorrectAnswer,
+		Explanation:   q.Explanation,
+	})
+	return row, noRowsAs(err, ErrNotFound)
+}
+
+// GetWorkbenchForExport gives workbench.ErrNotFound when there is no such
+// workbench, or the user is not in its workspace.
+func (r queriesRepository) GetWorkbenchForExport(ctx context.Context, workbenchID, userID int64) (db.GetWorkbenchForExportRow, error) {
+	w, err := r.q.GetWorkbenchForExport(ctx, db.GetWorkbenchForExportParams{ID: workbenchID, UserID: userID})
+	return w, noRowsAs(err, workbench.ErrNotFound)
+}
+
+func (r queriesRepository) ListForExport(ctx context.Context, workbenchID int64, limit int) ([]db.ListQuestionsForExportRow, error) {
+	return r.q.ListQuestionsForExport(ctx, db.ListQuestionsForExportParams{WorkbenchID: workbenchID, Limit: int32(limit)})
 }
 
 // Delete gives ErrNotFound when it deleted nothing: there is no such

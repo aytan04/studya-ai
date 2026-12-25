@@ -139,6 +139,42 @@ func (q *Queries) GetQuestionForUser(ctx context.Context, arg GetQuestionForUser
 	return i, err
 }
 
+const getWorkbenchForExport = `-- name: GetWorkbenchForExport :one
+SELECT w.id, w.name, ws.name AS workspace_name, m.role
+FROM workbenches w
+JOIN workspaces ws ON ws.id = w.workspace_id
+JOIN workspace_members m ON m.workspace_id = w.workspace_id AND m.user_id = $1
+WHERE w.id = $2
+`
+
+type GetWorkbenchForExportParams struct {
+	UserID int64 `json:"userId"`
+	ID     int64 `json:"id"`
+}
+
+type GetWorkbenchForExportRow struct {
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	WorkspaceName string `json:"workspaceName"`
+	Role          string `json:"role"`
+}
+
+// GetWorkbenchForExport finds the workbench with the name of its workspace
+// and the user's role in it, in one query: the child-row pattern (see
+// workspace.CheckRole). pgx.ErrNoRows means there is no such workbench, or
+// the user is not in its workspace: the two must look the same.
+func (q *Queries) GetWorkbenchForExport(ctx context.Context, arg GetWorkbenchForExportParams) (GetWorkbenchForExportRow, error) {
+	row := q.db.QueryRow(ctx, getWorkbenchForExport, arg.UserID, arg.ID)
+	var i GetWorkbenchForExportRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.WorkspaceName,
+		&i.Role,
+	)
+	return i, err
+}
+
 const listQuestionTexts = `-- name: ListQuestionTexts :many
 SELECT text FROM questions
 WHERE workbench_id = $1
@@ -209,6 +245,69 @@ func (q *Queries) ListQuestions(ctx context.Context, workbenchID int64) ([]Quest
 	return items, nil
 }
 
+const listQuestionsForExport = `-- name: ListQuestionsForExport :many
+SELECT q.id, q.workbench_id, q.type, q.difficulty, q.text, q.options, q.correct_answer, q.explanation, q.created_at, q.updated_at, count(*) OVER () AS total
+FROM questions q
+WHERE q.workbench_id = $1
+ORDER BY q.id
+LIMIT $2
+`
+
+type ListQuestionsForExportParams struct {
+	WorkbenchID int64 `json:"workbenchId"`
+	Limit       int32 `json:"limit"`
+}
+
+type ListQuestionsForExportRow struct {
+	ID            int64           `json:"id"`
+	WorkbenchID   int64           `json:"workbenchId"`
+	Type          string          `json:"type"`
+	Difficulty    string          `json:"difficulty"`
+	Text          string          `json:"text"`
+	Options       json.RawMessage `json:"options"`
+	CorrectAnswer string          `json:"correctAnswer"`
+	Explanation   string          `json:"explanation"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	Total         int64           `json:"total"`
+}
+
+// ListQuestionsForExport returns the first questions of the workbench,
+// oldest first, at most limit of them, each with total: how many questions
+// the workbench has in all. count(*) OVER () counts the rows before LIMIT
+// cuts them. It checks no membership: use GetWorkbenchForExport first.
+func (q *Queries) ListQuestionsForExport(ctx context.Context, arg ListQuestionsForExportParams) ([]ListQuestionsForExportRow, error) {
+	rows, err := q.db.Query(ctx, listQuestionsForExport, arg.WorkbenchID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListQuestionsForExportRow{}
+	for rows.Next() {
+		var i ListQuestionsForExportRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkbenchID,
+			&i.Type,
+			&i.Difficulty,
+			&i.Text,
+			&i.Options,
+			&i.CorrectAnswer,
+			&i.Explanation,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Total,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkbenchFilesForAI = `-- name: ListWorkbenchFilesForAI :many
 SELECT r.id, r.workspace_id, r.file_path, r.mime_type, r.size_bytes, r.extraction_status,
        r.gemini_file_name, r.gemini_file_uri, r.gemini_expires_at
@@ -264,6 +363,67 @@ func (q *Queries) ListWorkbenchFilesForAI(ctx context.Context, workbenchID int64
 		return nil, err
 	}
 	return items, nil
+}
+
+const replaceQuestion = `-- name: ReplaceQuestion :one
+UPDATE questions
+SET type = $1, difficulty = $2, text = $3,
+    options = $4, correct_answer = $5, explanation = $6
+WHERE questions.id = $7 AND questions.updated_at = $8
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = questions.workbench_id AND m.user_id = $9
+        AND m.role IN ('owner', 'editor')
+  )
+RETURNING id, workbench_id, type, difficulty, text, options, correct_answer, explanation, created_at, updated_at
+`
+
+type ReplaceQuestionParams struct {
+	Type          string          `json:"type"`
+	Difficulty    string          `json:"difficulty"`
+	Text          string          `json:"text"`
+	Options       json.RawMessage `json:"options"`
+	CorrectAnswer string          `json:"correctAnswer"`
+	Explanation   string          `json:"explanation"`
+	ID            int64           `json:"id"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	UserID        int64           `json:"userId"`
+}
+
+// ReplaceQuestion writes the new question of a regeneration over the old
+// one, in place: the same id, so the quizzes that use the question keep it.
+// It writes only while the question is still the one the regeneration read
+// (the same updated_at: an edit made meanwhile wins), and only when the user
+// may edit its workspace (owner or editor: keep this in step with Role.Can).
+// pgx.ErrNoRows means the question was changed or deleted meanwhile, or the
+// user may not change it.
+func (q *Queries) ReplaceQuestion(ctx context.Context, arg ReplaceQuestionParams) (Question, error) {
+	row := q.db.QueryRow(ctx, replaceQuestion,
+		arg.Type,
+		arg.Difficulty,
+		arg.Text,
+		arg.Options,
+		arg.CorrectAnswer,
+		arg.Explanation,
+		arg.ID,
+		arg.UpdatedAt,
+		arg.UserID,
+	)
+	var i Question
+	err := row.Scan(
+		&i.ID,
+		&i.WorkbenchID,
+		&i.Type,
+		&i.Difficulty,
+		&i.Text,
+		&i.Options,
+		&i.CorrectAnswer,
+		&i.Explanation,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const updateQuestion = `-- name: UpdateQuestion :one

@@ -121,3 +121,38 @@ func TestAIGenerateLimitWithRedis(t *testing.T) {
 		t.Errorf("got keys %q, want rate:rl:ai-generate:7", mr.Keys())
 	}
 }
+
+// The real redis_rate limiter, on miniredis: "ai-regenerate" and "export"
+// each let a user through 30 times in an hour and refuse the 31st, under
+// keys of their own, so neither uses up the other, nor "ai-generate".
+func TestRegenerateAndExportLimitsWithRedis(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	b := Builder{Limiter: redis_rate.NewLimiter(rdb), Logger: testLogger, Enabled: true}
+	ctx := context.Background()
+
+	for _, rule := range []Rule{AIRegenerate, Export} {
+		count := b.ForUser(rule)
+		for i := 1; i <= 30; i++ {
+			if err := count(ctx, 7); err != nil {
+				t.Fatalf("%s %d: err = %v, want nil", rule.Name, i, err)
+			}
+		}
+		err := count(ctx, 7)
+		var appErr *response.AppError
+		// 30 an hour is one every 2 minutes.
+		if !errors.As(err, &appErr) || appErr.Status != http.StatusTooManyRequests || appErr.RetryAfter <= 0 || appErr.RetryAfter > 2*time.Minute {
+			t.Errorf("%s 31: err = %v, want a 429 with a wait of up to 2 minutes", rule.Name, err)
+		}
+		if !mr.Exists("rate:rl:" + rule.Name + ":7") {
+			t.Errorf("got keys %q, want rate:rl:%s:7", mr.Keys(), rule.Name)
+		}
+	}
+	if AIRegenerate.Name != "ai-regenerate" || Export.Name != "export" {
+		t.Errorf("names %q and %q, want ai-regenerate and export", AIRegenerate.Name, Export.Name)
+	}
+	if err := b.ForUser(AIGenerate)(ctx, 7); err != nil {
+		t.Errorf("ai-generate after the others: err = %v, want nil", err)
+	}
+}
