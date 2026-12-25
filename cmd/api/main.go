@@ -16,6 +16,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/fakeai"
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
@@ -100,6 +101,10 @@ func run() error {
 		}
 	}()
 
+	// The emails that requests start (invites, reset links) run on jobs, so
+	// the server can wait for them when it stops.
+	jobs := &background.Jobs{}
+
 	router := server.NewRouter(server.Deps{
 		Config:     cfg,
 		Logger:     logger,
@@ -121,6 +126,7 @@ func run() error {
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
+		Background: jobs,
 	})
 	srv := server.NewHTTPServer(cfg.Port, router)
 
@@ -141,7 +147,18 @@ func run() error {
 	logger.Info("shutting down, waiting up to 10s for open requests")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+
+	// The last requests may have started emails that are still on their
+	// way. They need the database and Redis, which the defers above close:
+	// so wait for them first.
+	logger.Info("waiting up to 10s for the emails being sent")
+	jobsCtx, cancelJobs := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelJobs()
+	if werr := jobs.Wait(jobsCtx); werr != nil {
+		logger.Warn("some emails were still being sent after 10s; they may be lost")
+	}
+	return err
 }
 
 // newAI returns the model that writes the AI answers, and the store of the

@@ -223,7 +223,7 @@ func (h *Handler) Me(c *gin.Context) {
 
 // forgotPasswordMessage is the answer to every valid forgot-password request,
 // so the answer does not tell whether the email has an account.
-const forgotPasswordMessage = "If an account with that email exists, we sent a reset link."
+const forgotPasswordMessage = "If an account with that email exists, we sent a reset link." //nolint:gosec // G101: a message whose name has "Password" in it, not a secret
 
 // ForgotPassword handles POST /auth/forgot-password.
 //

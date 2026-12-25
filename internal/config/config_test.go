@@ -2,11 +2,60 @@ package config
 
 import (
 	"maps"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/caarlos0/env/v11"
 )
+
+// envNames are the environment variables that Config reads: the names in
+// its env tags, in the order of its fields.
+func envNames(t *testing.T) []string {
+	t.Helper()
+	var names []string
+	for field := range reflect.TypeFor[Config]().Fields() {
+		tag, ok := field.Tag.Lookup("env")
+		if !ok {
+			t.Fatalf("Config.%s has no env tag", field.Name)
+		}
+		names = append(names, strings.Split(tag, ",")[0])
+	}
+	return names
+}
+
+// Load reads the environment and checks it, and says "load config:" in
+// front of what it refuses. Every variable that the shell running the test
+// may have set is unset first, and put back when the test ends.
+func TestLoad(t *testing.T) {
+	for _, name := range envNames(t) {
+		t.Setenv(name, "") // remembers the shell's value, to put it back
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/study")
+	t.Setenv("REDIS_URL", "redis://localhost:6379/0")
+	t.Setenv("JWT_ACCESS_SECRET", strings.Repeat("a", minSecretLength))
+	t.Setenv("JWT_REFRESH_SECRET", strings.Repeat("b", minSecretLength))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load = %v", err)
+	}
+	if cfg.AppEnv != "development" || cfg.Port != "3000" || cfg.AIProvider != AIProviderGemini || cfg.MaxUploadMB != 20 {
+		t.Errorf("Load = %+v, want the defaults", cfg)
+	}
+
+	t.Setenv("AI_PROVIDER", "openai")
+	if _, err := Load(); err == nil || err.Error() != `load config: AI_PROVIDER must be gemini or fake, got "openai"` {
+		t.Errorf("a value that validate refuses: %v", err)
+	}
+	t.Setenv("DATABASE_URL", "")
+	if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "load config: ") || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Errorf("an empty DATABASE_URL: %v", err)
+	}
+}
 
 func TestValidateJWTSecrets(t *testing.T) {
 	long := strings.Repeat("a", minSecretLength)

@@ -148,7 +148,7 @@ func (s *LocalStorage) Open(_ context.Context, key string) (io.ReadCloser, error
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: path comes from resolve, which keeps every key inside the root
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotFound
 	}

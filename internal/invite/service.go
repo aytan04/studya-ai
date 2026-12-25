@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/response"
@@ -62,7 +63,8 @@ type Service struct {
 	logger      *slog.Logger
 	now         func() time.Time // the clock, which tests set
 	// runAsync runs work the response does not wait for, sending the emails:
-	// in a goroutine of its own. Tests replace it to run the work at once. See
+	// in a goroutine of its own, or on the server's background.Jobs (see
+	// SetBackground). Tests replace it to run the work at once. See
 	// inBackground.
 	runAsync func(func())
 }
@@ -78,6 +80,13 @@ func NewService(repo Repository, mailer mail.Sender, frontendURL string, logger 
 		now:         time.Now,
 		runAsync:    func(work func()) { go work() },
 	}
+}
+
+// SetBackground makes the service send its emails on jobs instead of in a
+// bare goroutine, as auth.Service.SetBackground does: main waits for jobs
+// before the server stops. Call it before the service handles a request.
+func (s *Service) SetBackground(jobs *background.Jobs) {
+	s.runAsync = jobs.Run
 }
 
 // Invite brings email into the workspace with role. Only the owner may. What

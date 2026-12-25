@@ -27,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/user"
@@ -57,8 +58,9 @@ type Service struct {
 	google    GoogleVerifier
 	logger    *slog.Logger
 	// runAsync runs work the response does not wait for, such as sending an
-	// email: in a goroutine of its own. Tests replace it to run the work at
-	// once. See inBackground.
+	// email: in a goroutine of its own, or on the server's background.Jobs
+	// (see SetBackground). Tests replace it to run the work at once. See
+	// inBackground.
 	runAsync func(func())
 }
 
@@ -77,6 +79,14 @@ func NewService(users UserStore, tokens *TokenManager, blocklist Blocklist, rese
 		logger:    logger,
 		runAsync:  func(work func()) { go work() },
 	}
+}
+
+// SetBackground makes the service start its background work, the emails, on
+// jobs instead of in a bare goroutine. main gives one Jobs to every service
+// and waits for it before the server stops, so an email that a request has
+// just started still goes out. Call it before the service handles a request.
+func (s *Service) SetBackground(jobs *background.Jobs) {
+	s.runAsync = jobs.Run
 }
 
 // backgroundTimeout bounds the work inBackground runs.

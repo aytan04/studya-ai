@@ -23,6 +23,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aitest"
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
@@ -101,6 +103,9 @@ type Server struct {
 	Mail *Mailbox
 	// Google is the fake Google sign-in.
 	Google *Google
+	// Background runs the emails that requests start, as in main. New waits
+	// for it when the test ends, so no email is still on its way then.
+	Background *background.Jobs
 }
 
 // New builds the server. What it starts stops, and what it makes is
@@ -140,13 +145,24 @@ func New(t testing.TB, opts Options) *Server {
 	s.Redis = miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: s.Redis.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
+	// After Redis in this list, so the jobs are waited for before Redis
+	// stops: a reset link needs it.
+	s.Background = &background.Jobs{}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.Background.Wait(ctx); err != nil {
+			t.Errorf("servertest: the background jobs did not end in 10 seconds: %v", err)
+		}
+	})
 
 	// The settings of config.Load's defaults, but for the ones a test needs
-	// otherwise.
+	// otherwise. The two secrets are made, not written out, so that gosec
+	// does not take them for real ones (G101).
 	s.Config = &config.Config{
 		AppEnv:           "test",
-		JWTAccessSecret:  "servertest-access-secret-of-at-least-32-characters",
-		JWTRefreshSecret: "servertest-refresh-secret-of-at-least-32-characters",
+		JWTAccessSecret:  strings.Repeat("a", 40),
+		JWTRefreshSecret: strings.Repeat("b", 40),
 		JWTAccessTTL:     15 * time.Minute,
 		JWTRefreshTTL:    7 * 24 * time.Hour,
 		PasswordResetTTL: 30 * time.Minute,
@@ -179,6 +195,7 @@ func New(t testing.TB, opts Options) *Server {
 		HealthChecks: map[string]health.Checker{
 			"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
+		Background: s.Background,
 	}
 	if s.Pool != nil {
 		d.DB, d.Queries = s.Pool, db.New(s.Pool)
