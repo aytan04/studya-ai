@@ -97,6 +97,11 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    cp .env.example .env
    ```
 
+   To work on the frontend without using the free tier's quota, set
+   `AI_PROVIDER=fake`: the AI features then answer with made-up questions
+   after a second, and no file goes to Gemini. The server warns at startup
+   when it is on, and refuses it with `APP_ENV=production`.
+
    To check the key and `GEMINI_MODEL`, run the check command. It uploads a
    tiny text file to Gemini, asks the model one question about it, prints
    the answer ("Baku"), and deletes the file again: one upload and one

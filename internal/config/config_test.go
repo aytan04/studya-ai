@@ -82,6 +82,7 @@ func validConfig(production bool) *Config {
 		GeminiAPIKey:     "gemini-key",
 		GeminiModel:      "gemini-3.1-flash-lite",
 		AIWorkers:        2,
+		AIProvider:       AIProviderGemini,
 		UploadDir:        "./uploads",
 		MaxUploadMB:      20,
 	}
@@ -227,6 +228,39 @@ func TestValidateAI(t *testing.T) {
 	}
 }
 
+// AI_PROVIDER is gemini, or fake in development only: the fake makes up the
+// AI's answers. Anything else is refused, in any case.
+func TestValidateAIProvider(t *testing.T) {
+	const production = "AI_PROVIDER=fake makes up the AI's answers: it is for development, and refused when APP_ENV=production"
+	tests := []struct {
+		name       string
+		provider   string
+		production bool
+		wantErr    string // "" for no error
+	}{
+		{"gemini", "gemini", false, ""},
+		{"gemini in production", "gemini", true, ""},
+		{"the fake", "fake", false, ""},
+		{"the fake in production", "fake", true, production},
+		{"another provider", "openai", false, `AI_PROVIDER must be gemini or fake, got "openai"`},
+		{"in capitals", "FAKE", false, `AI_PROVIDER must be gemini or fake, got "FAKE"`},
+		{"nothing", "", false, `AI_PROVIDER must be gemini or fake, got ""`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(tt.production)
+			c.AIProvider = tt.provider
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
 // The AI settings take their defaults when .env leaves them out or sets them
 // to nothing, and GEMINI_API_KEY stays empty: development without a key.
 func TestAISettingsDefaults(t *testing.T) {
@@ -241,7 +275,7 @@ func TestAISettingsDefaults(t *testing.T) {
 		vars map[string]string
 	}{
 		{"left out", nil},
-		{"set to nothing", map[string]string{"GEMINI_API_KEY": "", "GEMINI_MODEL": "", "AI_WORKERS": ""}},
+		{"set to nothing", map[string]string{"GEMINI_API_KEY": "", "GEMINI_MODEL": "", "AI_WORKERS": "", "AI_PROVIDER": ""}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -253,9 +287,9 @@ func TestAISettingsDefaults(t *testing.T) {
 			if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if c.GeminiAPIKey != "" || c.GeminiModel != "gemini-3.1-flash-lite" || c.AIWorkers != 2 {
-				t.Errorf("GeminiAPIKey, GeminiModel, AIWorkers = %q, %q, %d; want \"\", %q, 2",
-					c.GeminiAPIKey, c.GeminiModel, c.AIWorkers, "gemini-3.1-flash-lite")
+			if c.GeminiAPIKey != "" || c.GeminiModel != "gemini-3.1-flash-lite" || c.AIWorkers != 2 || c.AIProvider != AIProviderGemini {
+				t.Errorf("GeminiAPIKey, GeminiModel, AIWorkers, AIProvider = %q, %q, %d, %q; want \"\", %q, 2, gemini",
+					c.GeminiAPIKey, c.GeminiModel, c.AIWorkers, c.AIProvider, "gemini-3.1-flash-lite")
 			}
 			if err := c.validate(); err != nil {
 				t.Errorf("validate() = %v, want nil: development may run without a key", err)

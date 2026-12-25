@@ -51,6 +51,12 @@ type Config struct {
 	GeminiAPIKey string `env:"GEMINI_API_KEY"`
 	GeminiModel  string `env:"GEMINI_MODEL" envDefault:"gemini-3.1-flash-lite"`
 	AIWorkers    int    `env:"AI_WORKERS" envDefault:"2"`
+	// AIProvider is who answers the AI features: AIProviderGemini, or
+	// AIProviderFake, a stand-in for development (package ai/fakeai) that
+	// makes up its answers after a second and never calls Gemini, so the
+	// frontend can be built without using the free tier's quota. Load
+	// refuses "fake" in production, and any other value always.
+	AIProvider string `env:"AI_PROVIDER" envDefault:"gemini"`
 
 	// Mail (Day 5). Load requires the API key and the sender in production.
 	BrevoAPIKey   string `env:"BREVO_API_KEY"`
@@ -121,7 +127,31 @@ func (c *Config) validate() error {
 	if err := validateAI(c.GeminiModel, c.AIWorkers); err != nil {
 		return err
 	}
+	if err := validateAIProvider(c.AIProvider, c.IsProduction()); err != nil {
+		return err
+	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
+}
+
+// The values of AI_PROVIDER.
+const (
+	AIProviderGemini = "gemini"
+	AIProviderFake   = "fake"
+)
+
+// validateAIProvider checks AI_PROVIDER. The fake makes up every AI answer,
+// so production must never run on it.
+func validateAIProvider(provider string, production bool) error {
+	switch provider {
+	case AIProviderGemini:
+		return nil
+	case AIProviderFake:
+		if production {
+			return errors.New("AI_PROVIDER=fake makes up the AI's answers: it is for development, and refused when APP_ENV=production")
+		}
+		return nil
+	}
+	return fmt.Errorf("AI_PROVIDER must be %s or %s, got %q", AIProviderGemini, AIProviderFake, provider)
 }
 
 // maxAIWorkers is the largest AI_WORKERS that Load takes. The free tier
