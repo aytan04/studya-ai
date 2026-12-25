@@ -306,6 +306,10 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodGet, "/api/v1/questions?workbenchId=1", true, ratelimit.User, "42"},
 		{http.MethodPatch, "/api/v1/questions/1", true, ratelimit.User, "42"},
 		{http.MethodDelete, "/api/v1/questions/1", true, ratelimit.User, "42"},
+		// Regenerate and the PDF export count ai-regenerate and export too,
+		// in their service, after their checks: see regenerate_export_test.go.
+		{http.MethodPost, "/api/v1/questions/1/regenerate", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/questions/export/pdf?workbenchId=1", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
@@ -340,6 +344,51 @@ func TestRoutesAreRateLimited(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// GET /questions/export/pdf and the routes with a question id never take
+// each other's requests: each request below reaches the handler it is for,
+// which refuses it before anything needs the database. A GET /questions/:id
+// added later still leaves /export/pdf to its own handler.
+func TestQuestionRoutesDoNotClash(t *testing.T) {
+	r, token := limitedRouter(t, &fakeLimiter{})
+	send := func(method, path string) (int, string) {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		var f response.Failure
+		_ = json.Unmarshal(rec.Body.Bytes(), &f)
+		if f.Message == "" {
+			return rec.Code, rec.Body.String()
+		}
+		return rec.Code, f.Message
+	}
+	tests := []struct {
+		method, path string
+		status       int
+		message      string
+	}{
+		{http.MethodGet, "/api/v1/questions/export/pdf", http.StatusBadRequest, "Validation failed"}, // the export, without workbenchId
+		{http.MethodPatch, "/api/v1/questions/export", http.StatusBadRequest, "Invalid id"},
+		{http.MethodDelete, "/api/v1/questions/export", http.StatusBadRequest, "Invalid id"},
+		{http.MethodPost, "/api/v1/questions/export/regenerate", http.StatusBadRequest, "Invalid id"},
+		{http.MethodPost, "/api/v1/questions/export/pdf", http.StatusNotFound, "Route not found"},
+		{http.MethodGet, "/api/v1/questions/1/regenerate", http.StatusNotFound, "Route not found"},
+	}
+	for _, tt := range tests {
+		if status, message := send(tt.method, tt.path); status != tt.status || message != tt.message {
+			t.Errorf("%s %s: %d %q, want %d %q", tt.method, tt.path, status, message, tt.status, tt.message)
+		}
+	}
+
+	r.GET("/api/v1/questions/:id", func(c *gin.Context) { c.String(http.StatusOK, "question "+c.Param("id")) })
+	if status, message := send(http.MethodGet, "/api/v1/questions/export/pdf"); status != http.StatusBadRequest || message != "Validation failed" {
+		t.Errorf("with GET /questions/:id: the export got %d %q, want its own 400", status, message)
+	}
+	if status, body := send(http.MethodGet, "/api/v1/questions/7"); status != http.StatusOK || body != "question 7" {
+		t.Errorf("GET /questions/7: %d %q, want the new route", status, body)
 	}
 }
 

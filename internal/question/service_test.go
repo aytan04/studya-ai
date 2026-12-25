@@ -507,7 +507,7 @@ func TestGenerateReadsTenFiles(t *testing.T) {
 // workbench has its own lock.
 func TestGenerateOneAtATimePerWorkbench(t *testing.T) {
 	st := newSvcTest(t)
-	st.locks.held[bench] = true
+	st.locks.held[generationLockKey(bench)] = true
 	_, err := st.generate(editor, GenerateRequest{})
 	wantError(t, err, http.StatusConflict, "Questions are already being generated for this workbench")
 	if len(st.count.users) != 0 || len(st.files.asked) != 0 || len(st.gen.Calls()) != 0 || len(st.repo.questionsOf(bench)) != 0 {
@@ -526,7 +526,7 @@ func TestGenerateOneAtATimePerWorkbench(t *testing.T) {
 func TestTwoGenerationsAtTheSameTime(t *testing.T) {
 	st := newSvcTest(t)
 	locker, mr, _ := newTestLocker(t)
-	svc := NewService(st.repo, st.files, st.gen, locker, st.count.count, st.svc.logger)
+	svc := NewService(st.repo, st.files, st.gen, locker, st.limits(), st.svc.logger)
 	started, release := make(chan struct{}), make(chan struct{})
 	releaseAll := sync.OnceFunc(func() { close(release) })
 	defer releaseAll()
@@ -559,7 +559,7 @@ func TestTwoGenerationsAtTheSameTime(t *testing.T) {
 	if n := len(st.repo.questionsOf(bench)); n != 10 || len(st.gen.Calls()) != 1 || !slices.Equal(st.count.users, []int64{editor}) {
 		t.Errorf("%d saved, %d AI calls, counted %v; want 10, 1, only the editor", n, len(st.gen.Calls()), st.count.users)
 	}
-	if mr.Exists(lockKey(bench)) {
+	if mr.Exists(generationLockKey(bench)) {
 		t.Error("the lock was not given back")
 	}
 }
@@ -756,8 +756,12 @@ func TestGenerateHasATimeBudget(t *testing.T) {
 	if deadline, ok := st.repo.saveCtx.Deadline(); !ok || deadline.Sub(start) > generateBudget || deadline.Sub(start) < saveTimeout-time.Second {
 		t.Errorf("the save had until %v (%v), want its own %v", deadline.Sub(start), ok, saveTimeout)
 	}
-	if generateBudget+saveTimeout >= writeDeadline || writeDeadline >= lockTTL {
-		t.Errorf("budget %v + save %v, write deadline %v, lock %v: want each shorter than the next", generateBudget, saveTimeout, writeDeadline, lockTTL)
+	// The answer can still be written after the save, and no lock expires
+	// while its job runs.
+	job := generateBudget + saveTimeout
+	if job >= writeDeadline || job >= generationLockTTL || job >= regenerationLockTTL {
+		t.Errorf("budget %v + save %v: want less than the write deadline %v and the locks %v, %v",
+			generateBudget, saveTimeout, writeDeadline, generationLockTTL, regenerationLockTTL)
 	}
 }
 
@@ -796,7 +800,7 @@ func TestGenerateWhenTheWorkbenchGoesAway(t *testing.T) {
 // A server without a model: 503.
 func TestGenerateWithoutAModel(t *testing.T) {
 	st := newSvcTest(t)
-	svc := NewService(st.repo, st.files, nil, st.locks, nil, st.svc.logger)
+	svc := NewService(st.repo, st.files, nil, st.locks, Limits{}, st.svc.logger)
 	_, err := svc.Generate(context.Background(), editor, GenerateRequest{WorkbenchID: bench})
 	wantError(t, err, http.StatusServiceUnavailable, msgNoKey)
 }
@@ -947,6 +951,17 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 		return err
 	}
 	remove := func(st *svcTest) error { return st.svc.Delete(ctx, editor, st.repo.add(bench, goodQuestions(1, 1)[0])) }
+	// The AI answers goodQuestions(1, 10): the first that is not question 1,
+	// and of its type and difficulty, is question 4.
+	regenerate := func(st *svcTest) error {
+		_, err := st.svc.Regenerate(ctx, editor, st.repo.add(bench, goodQuestions(1, 1)[0]), RegenerateRequest{})
+		return err
+	}
+	exportPDF := func(st *svcTest) error {
+		st.repo.add(bench, goodQuestions(1, 1)[0])
+		_, err := st.svc.ExportPDF(ctx, member, ExportQuery{WorkbenchID: bench})
+		return err
+	}
 	tests := []struct {
 		method  string
 		call    func(*svcTest) error
@@ -971,6 +986,16 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 		{"Update", update, dbDown, http.StatusInternalServerError, "Internal server error"},
 		{"Delete", remove, ErrNotFound, http.StatusNotFound, "Question not found"},
 		{"Delete", remove, dbDown, http.StatusInternalServerError, "Internal server error"},
+		{"GetForUser", regenerate, ErrNotFound, http.StatusNotFound, "Question not found"},
+		{"GetForUser", regenerate, dbDown, http.StatusInternalServerError, "Internal server error"},
+		{"ListFilesForAI", regenerate, dbDown, http.StatusInternalServerError, "Internal server error"},
+		{"ListTexts", regenerate, dbDown, http.StatusInternalServerError, "Internal server error"},
+		// The question is still there, and the user may edit it: so it changed.
+		{"Replace", regenerate, ErrNotFound, http.StatusConflict, msgChanged},
+		{"Replace", regenerate, dbDown, http.StatusInternalServerError, "Internal server error"},
+		{"GetWorkbenchForExport", exportPDF, workbench.ErrNotFound, http.StatusNotFound, "Workbench not found"},
+		{"GetWorkbenchForExport", exportPDF, dbDown, http.StatusInternalServerError, "Internal server error"},
+		{"ListForExport", exportPDF, dbDown, http.StatusInternalServerError, "Internal server error"},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s %v", tt.method, tt.err), func(t *testing.T) {

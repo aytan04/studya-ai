@@ -1,6 +1,7 @@
 // Package question serves the questions of a workbench: the AI writes them
-// from the workbench's files (POST /questions), and the workspace's members
-// list, edit and delete them.
+// from the workbench's files (POST /questions), or writes one anew (POST
+// /questions/:id/regenerate); the workspace's members list, edit and delete
+// them, and download them as a PDF (GET /questions/export/pdf).
 //
 // Every route names a workbench or a question by its own id, and uses the
 // child-row pattern (see workspace.CheckRole): one query finds the row and
@@ -19,6 +20,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aierr"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/pdfexport"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/workbench"
@@ -37,7 +39,16 @@ type Repository interface {
 	List(ctx context.Context, workbenchID int64) ([]db.Question, error)
 	GetForUser(ctx context.Context, id, userID int64) (db.GetQuestionForUserRow, error)
 	Update(ctx context.Context, id, userID int64, q Question) (db.Question, error)
+	// Replace writes q over the question, in place, only while its
+	// updated_at is still updatedAt; else ErrNotFound.
+	Replace(ctx context.Context, id, userID int64, updatedAt time.Time, q Question) (db.Question, error)
 	Delete(ctx context.Context, id, userID int64) error
+	// GetWorkbenchForExport finds the workbench with its workspace's name
+	// and the user's role.
+	GetWorkbenchForExport(ctx context.Context, workbenchID, userID int64) (db.GetWorkbenchForExportRow, error)
+	// ListForExport returns the first limit questions of the workbench,
+	// oldest first; each row holds how many the workbench has in all.
+	ListForExport(ctx context.Context, workbenchID int64, limit int) ([]db.ListQuestionsForExportRow, error)
 }
 
 // GeminiFiles gives a fresh Gemini copy of a resource's file:
@@ -54,29 +65,49 @@ const (
 	saveTimeout = 10 * time.Second
 )
 
+// Limits are the rate limits that the service counts itself, once a request
+// has passed its own checks (see ratelimit.Builder.ForUser). Each counts one
+// request of the user, and returns a 429 when the user is over its limit. A
+// nil one counts nothing.
+type Limits struct {
+	Generate   func(ctx context.Context, userID int64) error // "ai-generate": POST /questions
+	Regenerate func(ctx context.Context, userID int64) error // "ai-regenerate": POST /questions/:id/regenerate
+	Export     func(ctx context.Context, userID int64) error // "export": GET /questions/export/pdf
+}
+
 // Service serves questions. Every method checks access first.
 type Service struct {
 	repo   Repository
 	files  GeminiFiles
 	gen    ai.Generator
 	locks  Locker
-	count  func(ctx context.Context, userID int64) error
+	limits Limits
 	logger *slog.Logger
+	// now is the clock, for the date in a PDF, and makePDF makes the PDF:
+	// tests change them.
+	now     func() time.Time
+	makePDF func(context.Context, pdfexport.QuestionSet) ([]byte, error)
 }
 
 // NewService returns the service. gen is the AI model that every feature
-// shares (see ai.WithConcurrencyLimit); with a nil gen, Generate answers 503.
-// count counts one generation of the user against the "ai-generate" rate
-// limit (ratelimit.Builder.ForUser): an error, a 429, when the user is over
-// it. A nil count counts nothing.
-func NewService(repo Repository, files GeminiFiles, gen ai.Generator, locks Locker, count func(ctx context.Context, userID int64) error, logger *slog.Logger) *Service {
+// shares (see ai.WithConcurrencyLimit); with a nil gen, Generate and
+// Regenerate answer 503.
+func NewService(repo Repository, files GeminiFiles, gen ai.Generator, locks Locker, limits Limits, logger *slog.Logger) *Service {
 	if gen == nil {
 		gen = noModel{}
 	}
-	if count == nil {
-		count = func(context.Context, int64) error { return nil }
+	none := func(context.Context, int64) error { return nil }
+	if limits.Generate == nil {
+		limits.Generate = none
 	}
-	return &Service{repo: repo, files: files, gen: gen, locks: locks, count: count, logger: logger}
+	if limits.Regenerate == nil {
+		limits.Regenerate = none
+	}
+	if limits.Export == nil {
+		limits.Export = none
+	}
+	return &Service{repo: repo, files: files, gen: gen, locks: locks, limits: limits, logger: logger,
+		now: time.Now, makePDF: pdfexport.Questions}
 }
 
 // Generate asks the AI for questions from the files linked to the workbench,
@@ -115,19 +146,16 @@ func (s *Service) Generate(ctx context.Context, userID int64, req GenerateReques
 		return GenerateResponse{}, err
 	}
 
-	unlock, ok, err := s.locks.Lock(ctx, w.ID)
+	unlock, ok, err := s.locks.Lock(ctx, generationLockKey(w.ID), generationLockTTL)
 	if err != nil {
-		// Redis does not answer. The lock fails closed, as the token
-		// blocklist does: without it, two clicks could ask the AI twice.
-		return GenerateResponse{}, &response.AppError{Status: http.StatusServiceUnavailable,
-			Message: "Service temporarily unavailable", Err: fmt.Errorf("lock workbench %d: %w", w.ID, err)}
+		return GenerateResponse{}, lockUnavailable(fmt.Errorf("lock workbench %d: %w", w.ID, err))
 	}
 	if !ok {
 		return GenerateResponse{}, response.Conflict("Questions are already being generated for this workbench")
 	}
 	defer unlock()
 
-	if err := s.count(ctx, userID); err != nil {
+	if err := s.limits.Generate(ctx, userID); err != nil {
 		return GenerateResponse{}, err
 	}
 	// Read under the lock: no other generation adds to them meanwhile.
@@ -283,6 +311,13 @@ func (s *Service) usableFiles(ctx context.Context, workbenchID int64) ([]resourc
 // read: all of them failed, or were left out.
 func noUsableFiles() error {
 	return response.BadRequest("None of the linked files could be read")
+}
+
+// lockUnavailable is the 503 for a lock that Redis cannot give, because it
+// does not answer. The lock fails closed, as the token blocklist does:
+// without it, two clicks could ask the AI twice.
+func lockUnavailable(err error) error {
+	return &response.AppError{Status: http.StatusServiceUnavailable, Message: "Service temporarily unavailable", Err: err}
 }
 
 // workbenchFor is the child-row check of a workbench (see

@@ -81,3 +81,45 @@ WHERE questions.id = sqlc.arg(id)
       WHERE w.id = questions.workbench_id AND m.user_id = sqlc.arg(user_id)
         AND m.role IN ('owner', 'editor')
   );
+
+-- name: ReplaceQuestion :one
+-- ReplaceQuestion writes the new question of a regeneration over the old
+-- one, in place: the same id, so the quizzes that use the question keep it.
+-- It writes only while the question is still the one the regeneration read
+-- (the same updated_at: an edit made meanwhile wins), and only when the user
+-- may edit its workspace (owner or editor: keep this in step with Role.Can).
+-- pgx.ErrNoRows means the question was changed or deleted meanwhile, or the
+-- user may not change it.
+UPDATE questions
+SET type = sqlc.arg('type'), difficulty = sqlc.arg(difficulty), text = sqlc.arg('text'),
+    options = sqlc.arg(options), correct_answer = sqlc.arg(correct_answer), explanation = sqlc.arg(explanation)
+WHERE questions.id = sqlc.arg(id) AND questions.updated_at = sqlc.arg(updated_at)
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = questions.workbench_id AND m.user_id = sqlc.arg(user_id)
+        AND m.role IN ('owner', 'editor')
+  )
+RETURNING *;
+
+-- name: GetWorkbenchForExport :one
+-- GetWorkbenchForExport finds the workbench with the name of its workspace
+-- and the user's role in it, in one query: the child-row pattern (see
+-- workspace.CheckRole). pgx.ErrNoRows means there is no such workbench, or
+-- the user is not in its workspace: the two must look the same.
+SELECT w.id, w.name, ws.name AS workspace_name, m.role
+FROM workbenches w
+JOIN workspaces ws ON ws.id = w.workspace_id
+JOIN workspace_members m ON m.workspace_id = w.workspace_id AND m.user_id = sqlc.arg(user_id)
+WHERE w.id = sqlc.arg(id);
+
+-- name: ListQuestionsForExport :many
+-- ListQuestionsForExport returns the first questions of the workbench,
+-- oldest first, at most limit of them, each with total: how many questions
+-- the workbench has in all. count(*) OVER () counts the rows before LIMIT
+-- cuts them. It checks no membership: use GetWorkbenchForExport first.
+SELECT q.*, count(*) OVER () AS total
+FROM questions q
+WHERE q.workbench_id = sqlc.arg(workbench_id)
+ORDER BY q.id
+LIMIT sqlc.arg('limit');

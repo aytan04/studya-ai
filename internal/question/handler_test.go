@@ -1,6 +1,7 @@
 package question
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -323,4 +325,212 @@ func TestDeleteOverHTTP(t *testing.T) {
 	}
 	a.expect(t, "again", editor, http.MethodDelete, path, "", http.StatusNotFound)
 	a.expect(t, "an id that is no number", editor, http.MethodDelete, "/questions/0", "", http.StatusBadRequest)
+}
+
+// regenAPI is the test API with the three questions of newRegenTest in the
+// workbench, and the AI answering newQuestion. It returns oldQuestion's id.
+func regenAPI(t *testing.T) (testAPI, int64) {
+	t.Helper()
+	a := newTestAPI(t)
+	a.st.repo.add(bench, firstOther)
+	id := a.st.repo.add(bench, oldQuestion)
+	a.st.repo.add(bench, lastOther)
+	a.st.gen.Text = answerOf([]Question{newQuestion})
+	return a, id
+}
+
+// POST /questions/:id/regenerate answers 200 with the question, in the
+// fields of GET /questions. The body may be left out, or be {} or null.
+func TestRegenerateOverHTTP(t *testing.T) {
+	for name, body := range map[string]string{"no body": "", "an empty object": "{}", "null": "null", "only spaces": "  \n"} {
+		t.Run(name, func(t *testing.T) {
+			a, id := regenAPI(t)
+			rec := a.expect(t, name, editor, http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), body, http.StatusOK)
+			var got struct {
+				Success bool                       `json:"success"`
+				Data    map[string]json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || !got.Success {
+				t.Fatalf("%s", rec.Body)
+			}
+			if string(got.Data["id"]) != strconv.FormatInt(id, 10) || string(got.Data["text"]) != strconv.Quote(newQuestion.Text) ||
+				string(got.Data["type"]) != `"multiple_choice"` || string(got.Data["difficulty"]) != `"medium"` || len(got.Data) != 10 {
+				t.Errorf("answered %s, want the new question under the old id, of the old type and difficulty, in 10 fields", rec.Body)
+			}
+		})
+	}
+	t.Run("another type", func(t *testing.T) {
+		a, id := regenAPI(t)
+		a.st.gen.Text = answerOf([]Question{{Type: TrueFalse, Difficulty: "medium", Text: "Mitozdan sonra iki hüceyrə olur.",
+			Options: []string{"True", "False"}, CorrectAnswer: "True"}})
+		rec := a.expect(t, "true_false", editor, http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), `{"type": "true_false"}`, http.StatusOK)
+		if !strings.Contains(rec.Body.String(), `"type":"true_false"`) || !strings.Contains(rec.Body.String(), `"options":["True","False"]`) {
+			t.Errorf("answered %s, want the true_false question", rec.Body)
+		}
+	})
+}
+
+// The binding refuses a bad body or id before the service runs: 400, with
+// the field named as the JSON names it. A member gets 403, an outsider 404.
+func TestRegenerateRefusesABadRequest(t *testing.T) {
+	tests := []struct {
+		name, body, field string
+	}{
+		{"an unknown type", `{"type": "essay"}`, "type"},
+		{"mixed difficulty", `{"difficulty": "mixed"}`, "difficulty"},
+		{"instructions of 301 characters", fmt.Sprintf(`{"instructions": %q}`, strings.Repeat("ə", 301)), "instructions"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, id := regenAPI(t)
+			rec := a.expect(t, tt.name, editor, http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), tt.body, http.StatusBadRequest)
+			if f := failure(t, rec); f.Message != "Validation failed" || len(f.Errors) != 1 || f.Errors[0].Field != tt.field {
+				t.Errorf("got %s, want Validation failed for %q", rec.Body, tt.field)
+			}
+			if a.st.locks.attempts != 0 || len(a.st.gen.Calls()) != 0 {
+				t.Error("the service ran")
+			}
+		})
+	}
+	a, id := regenAPI(t)
+	path := fmt.Sprintf("/questions/%d/regenerate", id)
+	a.expect(t, "instructions of 300 characters", editor, http.MethodPost, path,
+		fmt.Sprintf(`{"instructions": %q}`, strings.Repeat("ə", 300)), http.StatusOK)
+	for _, tt := range []struct {
+		label, path, body string
+		userID            int64
+		status            int
+		message           string
+	}{
+		{"not JSON", path, `{"type":`, editor, http.StatusBadRequest, "Invalid JSON body"},
+		{"a bad id", "/questions/abc/regenerate", "", editor, http.StatusBadRequest, "Invalid id"},
+		{"a member", path, "", member, http.StatusForbidden, "You don't have permission to do this"},
+		{"an outsider", path, "", outsider, http.StatusNotFound, "Question not found"},
+	} {
+		rec := a.expect(t, tt.label, tt.userID, http.MethodPost, tt.path, tt.body, tt.status)
+		if f := failure(t, rec); f.Message != tt.message {
+			t.Errorf("%s: %s, want %q", tt.label, rec.Body, tt.message)
+		}
+	}
+}
+
+// The waits go out as Retry-After: the user's "ai-regenerate" limit, and the
+// free tier's 429.
+func TestRegenerateSendsRetryAfter(t *testing.T) {
+	t.Run("the user's limit", func(t *testing.T) {
+		a, id := regenAPI(t)
+		a.st.regens.err = &response.AppError{Status: http.StatusTooManyRequests, Message: "Too many requests, try again later", RetryAfter: 2 * time.Minute}
+		rec := a.expect(t, "over the limit", editor, http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), "", http.StatusTooManyRequests)
+		if got := rec.Header().Get("Retry-After"); got != "120" {
+			t.Errorf("Retry-After %q, want 120", got)
+		}
+	})
+	t.Run("the free tier's 429", func(t *testing.T) {
+		a, id := regenAPI(t)
+		a.st.gen.Answers = []aitest.Answer{{Err: ai.RateLimitError(17 * time.Second)}}
+		rec := a.expect(t, "a 429", editor, http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), "", http.StatusTooManyRequests)
+		if got := rec.Header().Get("Retry-After"); got != "60" {
+			t.Errorf("Retry-After %q, want 60", got)
+		}
+		if f := failure(t, rec); f.Message != msgBusy {
+			t.Errorf("message %q, want %q", f.Message, msgBusy)
+		}
+	})
+}
+
+// Regenerate gets writeDeadline to answer, as POST /questions does; the PDF
+// export keeps the server's.
+func TestRegenerateGetsItsOwnWriteDeadline(t *testing.T) {
+	a, id := regenAPI(t)
+	pair, err := a.tokens.Issue(editor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		method, path string
+		want         bool
+	}{
+		{http.MethodPost, fmt.Sprintf("/questions/%d/regenerate", id), true},
+		{http.MethodGet, "/questions/export/pdf?workbenchId=10", false},
+	} {
+		req := httptest.NewRequest(tt.method, tt.path, nil)
+		req.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		start := time.Now()
+		a.r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", tt.method, tt.path, rec.Code, rec.Body)
+		}
+		if left := rec.deadline.Sub(start); tt.want && (left < writeDeadline || left > writeDeadline+5*time.Second) {
+			t.Errorf("%s: a deadline %v from the start, want %v", tt.path, left, writeDeadline)
+		}
+		if !tt.want && !rec.deadline.IsZero() {
+			t.Errorf("%s: a deadline of its own, want the server's", tt.path)
+		}
+	}
+}
+
+// GET /questions/export/pdf sends the PDF itself, not JSON: its type, its
+// size, a file name for saving it, in ASCII and in UTF-8, and no-store.
+func TestExportPDFOverHTTP(t *testing.T) {
+	a := newTestAPI(t)
+	for _, q := range []Question{oldQuestion, firstOther, lastOther} {
+		a.st.repo.add(bench, q)
+	}
+	for _, query := range []string{"", "&answers=end", "&answers=inline", "&answers=none"} {
+		rec := a.expect(t, "export"+query, member, http.MethodGet, "/questions/export/pdf?workbenchId=10"+query, "", http.StatusOK)
+		want := map[string]string{
+			"Content-Type":   "application/pdf",
+			"Content-Length": strconv.Itoa(rec.Body.Len()),
+			"Cache-Control":  "no-store",
+			"Content-Disposition": `attachment; filename="Huceyre_bolunmesi-questions.pdf"; ` +
+				`filename*=UTF-8''H%C3%BCceyr%C9%99%20b%C3%B6l%C3%BCnm%C9%99si-questions.pdf`,
+		}
+		for name, value := range want {
+			if got := rec.Header().Get(name); got != value {
+				t.Errorf("%q: %s = %q, want %q", query, name, got, value)
+			}
+		}
+		if body := rec.Body.Bytes(); !bytes.HasPrefix(body, []byte("%PDF-")) || !bytes.HasSuffix(bytes.TrimSpace(body), []byte("%%EOF")) {
+			t.Errorf("%q: the body is not a whole PDF: %q ... %q", query, body[:min(len(body), 10)], body[max(0, len(body)-10):])
+		}
+	}
+	if n := len(a.st.exports.users); n != 4 {
+		t.Errorf("counted %d exports, want 4", n)
+	}
+}
+
+// A bad query, a workbench without questions, an outsider: the errors are
+// the usual JSON, not a PDF.
+func TestExportPDFErrorsAreJSON(t *testing.T) {
+	a := newTestAPI(t)
+	a.st.repo.add(bench, oldQuestion)
+	for _, tt := range []struct {
+		label, query string
+		userID       int64
+		status       int
+		message      string
+	}{
+		{"no workbenchId", "", member, http.StatusBadRequest, "Validation failed"},
+		{"a workbenchId of 0", "?workbenchId=0", member, http.StatusBadRequest, "Validation failed"},
+		{"a workbenchId that is no number", "?workbenchId=abc", member, http.StatusBadRequest, "Invalid number in the request"},
+		{"an unknown answers", "?workbenchId=10&answers=all", member, http.StatusBadRequest, "Validation failed"},
+		{"no questions yet", "?workbenchId=11", member, http.StatusBadRequest, "This workbench has no questions yet"},
+		{"an outsider", "?workbenchId=10", outsider, http.StatusNotFound, "Workbench not found"},
+	} {
+		rec := a.expect(t, tt.label, tt.userID, http.MethodGet, "/questions/export/pdf"+tt.query, "", tt.status)
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") || rec.Header().Get("Content-Disposition") != "" {
+			t.Errorf("%s: Content-Type %q, Content-Disposition %q; want JSON, no file", tt.label, ct, rec.Header().Get("Content-Disposition"))
+		}
+		if f := failure(t, rec); f.Message != tt.message {
+			t.Errorf("%s: %s, want %q", tt.label, rec.Body, tt.message)
+		}
+	}
+	f := failure(t, a.call(t, member, http.MethodGet, "/questions/export/pdf?workbenchId=10&answers=all", ""))
+	if len(f.Errors) != 1 || f.Errors[0].Field != "answers" {
+		t.Errorf("the field of a bad answers: %+v, want answers", f.Errors)
+	}
+	if len(a.st.exports.users) != 0 {
+		t.Errorf("counted %v, want no export", a.st.exports.users)
+	}
 }

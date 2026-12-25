@@ -153,3 +153,36 @@ func TestDedupKey(t *testing.T) {
 		t.Error("a symbol was dropped like punctuation")
 	}
 }
+
+// Azerbaijani's dotless ı is the same letter as i, in any case: "BAKI" and
+// "Bakı" are one question, and so are "İLQAR", "İlqar" and "ılqar". Options
+// that differ only so are the same option.
+func TestDedupKeyFoldsTheDotlessI(t *testing.T) {
+	for _, group := range [][]string{
+		{"Bakı Azərbaycanın paytaxtıdır.", "BAKI AZƏRBAYCANIN PAYTAXTIDIR", "baki azərbaycanin paytaxtidir"},
+		{"İlqar kimdir?", "İLQAR KİMDİR", "ILQAR KIMDIR", "ılqar kımdır", "ilqar kimdir"},
+	} {
+		for _, text := range group[1:] {
+			if dedupKey(text) != dedupKey(group[0]) {
+				t.Errorf("%q and %q: %q, %q; want the same key", text, group[0], dedupKey(text), dedupKey(group[0]))
+			}
+		}
+	}
+	// "İ" typed as I and a dot above of its own (U+0307) is the same letter.
+	typedApart := "I" + string(rune(0x0307)) + "lqar kimdir?"
+	if dedupKey(typedApart) != dedupKey("İlqar kimdir?") {
+		t.Errorf("%q and %q: %q, %q; want the same key", typedApart, "İlqar kimdir?", dedupKey(typedApart), dedupKey("İlqar kimdir?"))
+	}
+	if dedupKey("Gül") == dedupKey("Gul") || dedupKey("Əli") == dedupKey("Eli") {
+		t.Error("ü or ə was folded too: only ı and i are the same letter")
+	}
+	q := Question{Type: MultipleChoice, Difficulty: "easy", Text: "Azərbaycanın paytaxtı hansıdır?",
+		Options: []string{"Bakı", "Gəncə", "BAKI", "Şəki"}, CorrectAnswer: "Bakı"}
+	if _, err := Normalize(q, AllTypes); err == nil || err.(*InvalidError).Rule != "mc_option_duplicate" {
+		t.Errorf("Normalize = %v, want the options Bakı and BAKI to be one", err)
+	}
+	q.Options[2], q.CorrectAnswer = "Sumqayıt", "BAKI"
+	if got, err := Normalize(q, AllTypes); err != nil || got.CorrectAnswer != "Bakı" {
+		t.Errorf("Normalize = %q, %v; want the answer BAKI to be the option Bakı", got.CorrectAnswer, err)
+	}
+}
