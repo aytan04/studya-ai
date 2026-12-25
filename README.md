@@ -168,6 +168,71 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/
    ```
 
+## Writing tests
+
+The helpers that the tests share are in two packages:
+
+- `internal/testutil`: the test database, factories that put rows in it,
+  and helpers that send a request to a router and check the answer. Every
+  test can use it.
+- `internal/server/servertest`: the real router (`server.NewRouter`), built
+  as `cmd/api` builds it, with fakes for what is outside the app: miniredis
+  for Redis, the `aitest` fakes for Gemini and the AI model, a mailbox that
+  keeps the emails, and a fake Google sign-in. The rate limits are off
+  unless the test turns them on. It imports every feature package, so only
+  external test packages (`package workspace_test`) can use it.
+
+A test uses the database in one of two ways. Both skip the test without
+`TEST_DATABASE_URL`.
+
+| | `testutil.Tx(t)` | `testutil.DB(t)` |
+|---|---|---|
+| What it is | one transaction, rolled back when the test ends | the pool: what the test does is committed |
+| Use it for | queries and repositories | the real router, requests at the same moment, "a failure undoes it all" |
+| What it leaves | nothing | nothing: the users that `testutil.NewUser` made are deleted when the test ends, and the rest goes with them |
+
+In a `Tx`, a savepoint would also undo a statement that wrongly ran outside
+the code's own transaction, and hide that bug: so a test of "the second
+insert fails, so the first is undone" uses `DB`.
+
+A test through the real router:
+
+```go
+func TestCreateWorkspace(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{})
+	owner, token := srv.User(t) // deleted when the test ends
+	res := testutil.Do(t, srv, http.MethodPost, "/api/v1/workspaces", token, `{"name":"Biology"}`)
+	ws := testutil.Data[workspace.WorkspaceResponse](t, testutil.MustStatus(t, res, http.StatusCreated))
+	if ws.OwnerID != owner.ID {
+		t.Errorf("got %+v, want the owner %d", ws, owner.ID)
+	}
+}
+```
+
+The factories (`NewUser`, `NewWorkspace`, `AddMember`, `NewWorkbench`,
+`NewResource`, `NewQuestion`) take a `Tx` or the pool, and return the row
+they inserted. A function as the last argument may change the row first:
+
+```go
+tx := testutil.Tx(t)
+ana := testutil.NewUser(t, tx, func(u *db.User) { u.Name = "Ana" })
+ws := testutil.NewWorkspace(t, tx, ana.ID)
+testutil.AddMember(t, tx, ws.ID, testutil.NewUser(t, tx).ID, "editor")
+```
+
+The test database may be your own (`make test-db` uses `DATABASE_URL`), and
+the tests of other packages run at the same time: a test never counts or
+changes rows that it did not make.
+
+A test that is killed (a timeout, Ctrl+C) skips its cleanup, and may leave
+its users behind. Their emails start with `integration-` or `checklist-` and
+end with `@example.com`. This deletes them, and all that hangs off them:
+
+```bash
+docker compose exec -T postgres psql -U study -d study -c \
+  "DELETE FROM users WHERE email LIKE 'integration-%@example.com' OR email LIKE 'checklist-%@example.com'"
+```
+
 ## Routes
 
 All paths but `/health` start with `/api/v1`. A protected route needs the

@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/testutil"
 )
 
 // The role matrix: what each role gets for each workbench action. Each case
@@ -34,12 +34,12 @@ func newRoleWorld(t *testing.T) roleWorld {
 	return newFakeWorld(t)
 }
 
-// newPostgresWorld makes the users and the rows in testTx, which rolls them
-// back when the case ends.
+// newPostgresWorld makes the users and the rows in testutil.Tx, which rolls
+// them back when the case ends.
 func newPostgresWorld(t *testing.T) roleWorld {
 	t.Helper()
-	tx := testTx(t)
-	w := newRoleWorkspace(t, db.New(tx))
+	tx := testutil.Tx(t)
+	w := newRoleWorkspace(t, tx)
 	return roleWorld{
 		api:       newTestAPI(t, NewRepository(tx)),
 		users:     map[string]int64{"owner": w.owner, "editor": w.editor, "member": w.member, "outsider": w.outsider},
