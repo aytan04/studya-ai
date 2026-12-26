@@ -37,8 +37,8 @@ func TestOptionsOf(t *testing.T) {
 		{`[1, 2]`, []string{}},
 		{``, []string{}},
 	} {
-		if got := optionsOf(json.RawMessage(tt.raw)); got == nil || !slices.Equal(got, tt.want) {
-			t.Errorf("optionsOf(%s) = %#v, want %#v", tt.raw, got, tt.want)
+		if got := OptionsOf(json.RawMessage(tt.raw)); got == nil || !slices.Equal(got, tt.want) {
+			t.Errorf("OptionsOf(%s) = %#v, want %#v", tt.raw, got, tt.want)
 		}
 	}
 }

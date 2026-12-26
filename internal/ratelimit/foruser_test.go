@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -154,5 +155,34 @@ func TestRegenerateAndExportLimitsWithRedis(t *testing.T) {
 	}
 	if err := b.ForUser(AIGenerate)(ctx, 7); err != nil {
 		t.Errorf("ai-generate after the others: err = %v, want nil", err)
+	}
+}
+
+// "quiz-attempt" lets a user through 60 times in an hour and refuses the
+// 61st, under a key of its own: it uses up no other limit.
+func TestQuizAttemptLimitWithRedis(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	b := Builder{Limiter: redis_rate.NewLimiter(rdb), Logger: testLogger, Enabled: true}
+	ctx := context.Background()
+
+	count := b.ForUser(QuizAttempt)
+	for i := 1; i <= 60; i++ {
+		if err := count(ctx, 7); err != nil {
+			t.Fatalf("attempt %d: err = %v, want nil", i, err)
+		}
+	}
+	err := count(ctx, 7)
+	var appErr *response.AppError
+	// 60 an hour is one a minute.
+	if !errors.As(err, &appErr) || appErr.Status != http.StatusTooManyRequests || appErr.RetryAfter <= 0 || appErr.RetryAfter > time.Minute {
+		t.Errorf("attempt 61: err = %v, want a 429 with a wait of up to a minute", err)
+	}
+	if QuizAttempt.Name != "quiz-attempt" || !slices.Equal(mr.Keys(), []string{"rate:rl:quiz-attempt:7"}) {
+		t.Errorf("name %q, keys %q; want quiz-attempt and only its own key", QuizAttempt.Name, mr.Keys())
+	}
+	if err := count(ctx, 8); err != nil {
+		t.Errorf("another user: err = %v, want nil", err)
 	}
 }

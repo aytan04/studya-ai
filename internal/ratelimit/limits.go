@@ -45,6 +45,10 @@ var (
 	// question service, once it has found questions to export. Each export
 	// makes a PDF in the server's memory.
 	Export = Rule{"export", redis_rate.PerHour(30), ByUser}
+	// POST /quizzes/:id/attempts, after User. Counted like AIGenerate, by the
+	// quiz service, once it has found the quiz: a 404 uses none up. Each
+	// attempt saves a row for every question of the quiz.
+	QuizAttempt = Rule{"quiz-attempt", redis_rate.PerHour(60), ByUser}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come

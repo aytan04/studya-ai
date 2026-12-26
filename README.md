@@ -75,9 +75,46 @@ What works now:
   as always. A plain download link sends no `Authorization` header, so the
   frontend must `fetch` the file with the token and save it as a blob. Every
   member may export, 30 times an hour.
+- Quizzes: `POST /quizzes` makes a quiz from questions of the workspace's
+  workbenches, `{workspaceId, title, questionIds}`, in the order of the ids
+  (1 to 100 of them, each once). It is one transaction: an id that is not a
+  question of the workspace is a 400, and no quiz is made. `GET
+  /quizzes/:id` gives the questions without their correct answers and
+  explanations, which is what a student sees while answering;
+  `?withAnswers=true` adds them, for the owner and editors only. The list,
+  `GET /quizzes?workspaceId=`, shows each user their own attempts: how many,
+  and their best percentage (null while there are none). Deleting a quiz
+  deletes every member's attempts at it; its questions stay. The owner and
+  editors make and delete quizzes; every member sees them. A member can
+  also read the answers in the question bank (`GET /questions`) and in the
+  PDF export: quizzes are for practice, not for exams.
+- Quiz attempts: `POST /quizzes/:id/attempts` with `{answers: [{questionId,
+  answer}]}` grades the answers and answers 201 with `{id, quizId, score,
+  total, percentage, submittedAt, answers}`, each answer marked `isCorrect`,
+  with the correct answer and the explanation. A question without an
+  answer, or with an empty one, is skipped (`answered: false`) and wrong: a
+  quiz may be handed in half done. The percentage is rounded half up (2 of
+  3 is 67). An answer to a question that is not in the quiz, two answers to
+  one question, and a quiz that lost all its questions are 400s, and save
+  nothing. Every member may take a quiz, 60 times an hour.
+- How answers are graded (`quiz.Grade`): a multiple-choice answer is the
+  option's text; true/false takes true, false, doğru or yanlış in any case;
+  a short answer is compared as text, without the AI, so case, spaces and
+  punctuation do not count, and nor does ı against i ("BAKI" and "Baki" are
+  right for "Bakı"). A mark between two digits counts as a space, so "3,14"
+  is right for "3.14", but "314" is not. An answer in other words is wrong.
+- Each answer of an attempt keeps a copy of its question (migration 00010),
+  so an edit or a regeneration of the question, or its delete, never
+  changes an old attempt: a deleted question shows with `questionId` null.
+  `GET /quizzes/:id/attempts?limit=&offset=` lists attempts, newest first,
+  20 to a page (at most 100): each member sees their own; with `all=true`
+  the owner and editors see everyone's, with the users' names. `GET
+  /quizzes/:id/attempts/:attemptId` gives one attempt with its graded
+  answers: a member may see only their own (someone else's is 404 "Attempt
+  not found"), the owner and editors anyone's.
 
-The database already has the tables that later days will use: quizzes,
-flashcards and chats.
+The database already has the tables that later days will use: flashcards
+and chats.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -260,6 +297,7 @@ go test -run='^$' -fuzz='^FuzzDetectType$' -fuzztime=10s ./internal/resource
 go test -run='^$' -fuzz='^FuzzResetToken$' -fuzztime=10s ./internal/auth
 go test -run='^$' -fuzz='^FuzzAcceptToken$' -fuzztime=10s ./internal/invite
 go test -run='^$' -fuzz='^FuzzFromPDF$' -fuzztime=10s ./internal/extract
+go test -run='^$' -fuzz='^FuzzGrade$' -fuzztime=10s ./internal/quiz
 ```
 
 ### Coverage
@@ -368,8 +406,9 @@ func TestCreateWorkspace(t *testing.T) {
 ```
 
 The factories (`NewUser`, `NewWorkspace`, `AddMember`, `NewWorkbench`,
-`NewResource`, `NewQuestion`) take a `Tx` or the pool, and return the row
-they inserted. A function as the last argument may change the row first:
+`NewResource`, `NewQuestion`, `NewQuiz`, `NewAttempt`, `NewAttemptAnswer`)
+take a `Tx` or the pool, and return the row they inserted. A function as the
+last argument may change the row first:
 
 ```go
 tx := testutil.Tx(t)
@@ -457,6 +496,13 @@ Besides the tests that "Tests" lists (under `internal/`),
 | DELETE | `/api/v1/questions/:id` | editor | 300 per minute per user | `question/handler_test`, `server/questions_test` |
 | POST | `/api/v1/questions/:id/regenerate` | editor | 300 per minute, and 30 regenerations per hour, per user (counted only once its checks pass) | `question/handler_test`, `server/regenerate_export_test` |
 | GET | `/api/v1/questions/export/pdf?workbenchId=&answers=` | member | 300 per minute, and 30 exports per hour, per user (counted only once the workbench has questions) | `question/handler_test`, `server/regenerate_export_test` |
+| POST | `/api/v1/quizzes` | editor | 300 per minute per user | `quiz/handler_test`, `quiz/queries_test`, `server/quizzes_test` |
+| GET | `/api/v1/quizzes?workspaceId=` | member | 300 per minute per user | `quiz/handler_test`, `quiz/queries_test`, `server/quizzes_test` |
+| GET | `/api/v1/quizzes/:id?withAnswers=` | member (`withAnswers=true`: editor) | 300 per minute per user | `quiz/handler_test`, `server/quizzes_test` |
+| DELETE | `/api/v1/quizzes/:id` | editor | 300 per minute per user | `quiz/handler_test`, `quiz/queries_test`, `server/quizzes_test` |
+| POST | `/api/v1/quizzes/:id/attempts` | member | 300 per minute, and 60 attempts per hour, per user (counted only once the quiz is found) | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
+| GET | `/api/v1/quizzes/:id/attempts?all=&limit=&offset=` | member: their own (`all=true`: editor) | 300 per minute per user | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
+| GET | `/api/v1/quizzes/:id/attempts/:attemptId` | member: their own (anyone's: editor) | 300 per minute per user | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

@@ -117,9 +117,9 @@ func (s *Service) Rename(ctx context.Context, userID, id int64, name string) (Wo
 // Delete deletes the workbench. The owner and editors may.
 //
 // Deleting a workbench also deletes (ON DELETE CASCADE) its questions and its
-// chats, every member's. Quizzes lose those questions, and past quiz attempts
-// lose their answers to them. The resources themselves stay: only their links
-// to this workbench go.
+// chats, every member's. Quizzes lose those questions; past quiz attempts
+// keep their answers to them, each with a copy of its question. The resources
+// themselves stay: only their links to this workbench go.
 func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	w, err := s.get(ctx, userID, id, workspace.PermEdit)
 	if err != nil {

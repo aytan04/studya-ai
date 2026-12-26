@@ -23,6 +23,7 @@ import (
 	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/question"
+	"github.com/aytan04/studya/internal/quiz"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/resourcegroup"
 	"github.com/aytan04/studya/internal/server/servertest"
@@ -81,6 +82,9 @@ type things struct {
 	freeResource int64 // in no group, and linked to nothing
 	group        int64
 	question     int64 // a true_false question of medium difficulty
+	choice       int64 // a multiple_choice question
+	quiz         int64 // with question, then choice
+	attempt      int64 // the member's attempt at quiz: question right, choice skipped
 	member       int64 // the member id (not the user id) of a member who is not the owner
 }
 
@@ -119,9 +123,12 @@ func newWorld(t *testing.T, srv *servertest.Server) world {
 	testutil.AddMember(t, pool, w1.ID, w.users["editor"].ID, "editor")
 	w.w1 = w.fill(t, pool, w1.ID, w.users["owner"].ID)
 	w.w1.member = testutil.AddMember(t, pool, w1.ID, w.users["member"].ID, "member").ID
+	w.w1.attempt = attempt(t, pool, w.w1, w.users["member"].ID)
 	w2 := testutil.NewWorkspace(t, pool, w.users["owner2"].ID)
 	w.w2 = w.fill(t, pool, w2.ID, w.users["owner2"].ID)
-	w.w2.member = testutil.AddMember(t, pool, w2.ID, user().ID, "member").ID
+	member2 := user()
+	w.w2.member = testutil.AddMember(t, pool, w2.ID, member2.ID, "member").ID
+	w.w2.attempt = attempt(t, pool, w.w2, member2.ID)
 
 	// The outsider is invited to W1 before they have an account, so the
 	// invite waits for them, with a token in its email.
@@ -169,8 +176,22 @@ func (w *world) fill(t *testing.T, pool *pgxpool.Pool, workspaceID, ownerID int6
 	}
 	th.group = g.ID
 	th.question = testutil.NewQuestion(t, pool, th.workbench, "true_false").ID
-	testutil.NewQuestion(t, pool, th.workbench, "multiple_choice")
+	th.choice = testutil.NewQuestion(t, pool, th.workbench, "multiple_choice").ID
+	th.quiz = testutil.NewQuiz(t, pool, workspaceID, []int64{th.question, th.choice}, func(qz *db.Quiz) { qz.CreatedByID = &ownerID }).ID
 	return th
+}
+
+// attempt makes the user's attempt at the quiz of th, as POST
+// /quizzes/:id/attempts would save it: the true_false question right, the
+// multiple_choice one skipped. It returns the attempt's id.
+func attempt(t *testing.T, pool *pgxpool.Pool, th things, userID int64) int64 {
+	t.Helper()
+	a := testutil.NewAttempt(t, pool, th.quiz, userID, func(a *db.QuizAttempt) { a.Score, a.Total, a.Percentage = 1, 2, 50 })
+	testutil.NewAttemptAnswer(t, pool, a.ID, th.question)
+	testutil.NewAttemptAnswer(t, pool, a.ID, th.choice, func(aa *db.AttemptAnswer) {
+		aa.Position, aa.Answer, aa.Answered, aa.IsCorrect = 2, "", false, false
+	})
+	return a.ID
 }
 
 // inviteToken is the token in the link of an invite email.
@@ -340,6 +361,32 @@ var matrix = []matrixRoute{
 	{"POST /api/v1/questions/:id/regenerate", edit, "Question", http.StatusOK, func(c call) testutil.Result {
 		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/questions/%d/regenerate", c.of.question), nil)
 	}},
+	{"POST /api/v1/quizzes", edit, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/quizzes", map[string]any{
+			"workspaceId": c.of.workspace, "title": "Week 2", "questionIds": []int64{c.of.question},
+		})
+	}},
+	{"GET /api/v1/quizzes", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/quizzes?workspaceId=%d", c.of.workspace), nil)
+	}},
+	{"GET /api/v1/quizzes/:id", view, "Quiz", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/quizzes/%d", c.of.quiz), nil)
+	}},
+	{"DELETE /api/v1/quizzes/:id", edit, "Quiz", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/quizzes/%d", c.of.quiz), nil)
+	}},
+	{"POST /api/v1/quizzes/:id/attempts", view, "Quiz", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/quizzes/%d/attempts", c.of.quiz),
+			map[string]any{"answers": []map[string]any{{"questionId": c.of.question, "answer": "True"}}})
+	}},
+	{"GET /api/v1/quizzes/:id/attempts", view, "Quiz", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/quizzes/%d/attempts", c.of.quiz), nil)
+	}},
+	// The world's attempt is its member's: the member gets their own, the
+	// owner and the editor may see anyone's.
+	{"GET /api/v1/quizzes/:id/attempts/:attemptId", view, "Quiz", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/quizzes/%d/attempts/%d", c.of.quiz, c.of.attempt), nil)
+	}},
 }
 
 // roleIn is the role that the user named who has in W1 (inW1) or in W2;
@@ -419,6 +466,15 @@ var snapshotQueries = []string{
 		WHERE g.workspace_id = ANY($1) ORDER BY 1, 2`,
 	`SELECT q.id, q.workbench_id, q.type, q.text, q.correct_answer, q.updated_at FROM questions q
 		JOIN workbenches wb ON wb.id = q.workbench_id WHERE wb.workspace_id = ANY($1) ORDER BY q.id`,
+	"SELECT id, workspace_id, title, created_by_id FROM quizzes WHERE workspace_id = ANY($1) ORDER BY id",
+	`SELECT qq.quiz_id, qq.question_id, qq.position FROM quiz_questions qq JOIN quizzes qz ON qz.id = qq.quiz_id
+		WHERE qz.workspace_id = ANY($1) ORDER BY 1, 2`,
+	`SELECT a.id, a.quiz_id, a.user_id, a.score, a.total, a.percentage FROM quiz_attempts a JOIN quizzes qz ON qz.id = a.quiz_id
+		WHERE qz.workspace_id = ANY($1) ORDER BY a.id`,
+	`SELECT aa.id, aa.attempt_id, aa.question_id, aa.answer, aa.is_correct, aa.answered, aa.position, aa.question_type,
+		aa.question_text, aa.question_options, aa.correct_answer, aa.explanation FROM attempt_answers aa
+		JOIN quiz_attempts a ON a.id = aa.attempt_id JOIN quizzes qz ON qz.id = a.quiz_id
+		WHERE qz.workspace_id = ANY($1) ORDER BY aa.id`,
 }
 
 // snapshot is what the world's two workspaces hold, as text: their rows,
@@ -583,6 +639,14 @@ func TestIsolationMatrix(t *testing.T) {
 				`{"role":"editor"}`, outcome{http.StatusNotFound, "Member not found"}},
 			{"W1's workspace with W2's member, removed", http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%d/members/%d", w1.workspace, w2.member),
 				nil, outcome{http.StatusNotFound, "Member not found"}},
+			{"W1's quiz with W2's question", http.MethodPost, "/api/v1/quizzes",
+				map[string]any{"workspaceId": w1.workspace, "title": "Mixed", "questionIds": []int64{w1.question, w2.question}},
+				outcome{http.StatusBadRequest, "Some questions do not exist in this workspace"}},
+			{"W1's quiz with W2's attempt", http.MethodGet, fmt.Sprintf("/api/v1/quizzes/%d/attempts/%d", w1.quiz, w2.attempt),
+				nil, outcome{http.StatusNotFound, "Attempt not found"}},
+			{"W1's quiz, an answer to W2's question", http.MethodPost, fmt.Sprintf("/api/v1/quizzes/%d/attempts", w1.quiz),
+				map[string]any{"answers": []map[string]any{{"questionId": w2.question, "answer": "True"}}},
+				outcome{http.StatusBadRequest, "Answer for a question that is not in this quiz"}},
 		} {
 			res := testutil.Do(t, srv, tt.method, tt.path, owner, tt.body)
 			if res.Status != tt.want.status || res.Message != tt.want.message {
@@ -614,7 +678,7 @@ func TestIsolationMatrix(t *testing.T) {
 			}
 		}
 		for who, th := range map[string]things{"owner": shared.w1, "member": shared.w1, "owner2": shared.w2} {
-			var workbenches, resources, groups, questions []int64
+			var workbenches, resources, groups, questions, quizzes []int64
 			for _, wb := range testutil.Data[[]workbench.WorkbenchResponse](t, get(who, fmt.Sprintf("/api/v1/workbenches?workspaceId=%d", th.workspace))) {
 				workbenches = append(workbenches, wb.ID)
 				if wb.WorkspaceID != th.workspace {
@@ -639,12 +703,33 @@ func TestIsolationMatrix(t *testing.T) {
 					t.Errorf("%s lists question %d of workbench %d, want only workbench %d's", who, q.ID, q.WorkbenchID, th.workbench)
 				}
 			}
+			for _, qz := range testutil.Data[[]quiz.QuizSummary](t, get(who, fmt.Sprintf("/api/v1/quizzes?workspaceId=%d", th.workspace))) {
+				quizzes = append(quizzes, qz.ID)
+				if qz.WorkspaceID != th.workspace {
+					t.Errorf("%s lists quiz %d of workspace %d, want only workspace %d's", who, qz.ID, qz.WorkspaceID, th.workspace)
+				}
+			}
+			// The world's attempt is its member's: the member lists it as
+			// their own, an owner lists it with all=true, and nobody lists
+			// another workspace's.
+			attemptsPath := fmt.Sprintf("/api/v1/quizzes/%d/attempts", th.quiz)
+			if who != "member" {
+				attemptsPath += "?all=true"
+			}
+			var attempts []int64
+			for _, a := range testutil.Data[[]quiz.AttemptSummary](t, get(who, attemptsPath)) {
+				attempts = append(attempts, a.ID)
+			}
+			if !slices.Equal(attempts, []int64{th.attempt}) {
+				t.Errorf("%s lists the attempts %v at quiz %d, want only %d", who, attempts, th.quiz, th.attempt)
+			}
 			// The counts of the world, so that an empty list cannot pass.
 			slices.Sort(resources)
 			if !slices.Equal(workbenches, []int64{th.workbench}) || !slices.Equal(resources, []int64{th.resource, th.freeResource}) ||
-				!slices.Equal(groups, []int64{th.group}) || len(questions) != 2 || !slices.Contains(questions, th.question) {
-				t.Errorf("the lists of %s: workbenches %v, resources %v, groups %v, questions %v; want the world's",
-					who, workbenches, resources, groups, questions)
+				!slices.Equal(groups, []int64{th.group}) || len(questions) != 2 || !slices.Contains(questions, th.question) ||
+				!slices.Equal(quizzes, []int64{th.quiz}) {
+				t.Errorf("the lists of %s: workbenches %v, resources %v, groups %v, questions %v, quizzes %v; want the world's",
+					who, workbenches, resources, groups, questions, quizzes)
 			}
 		}
 	})
@@ -675,6 +760,31 @@ func TestIsolationMatrix(t *testing.T) {
 					t.Errorf("%s: the answer holds the secret %q: %.300s", a.label, secret, a.body)
 				}
 			}
+		}
+	})
+
+	// A student who answers a quiz must not see its answers: GET
+	// /quizzes/:id without withAnswers holds no correctAnswer and no
+	// explanation, for anyone, and nor do POST /quizzes (which answers as that
+	// GET does) and the list. (An attempt shows them: after the attempt, that
+	// is its point.)
+	t.Run("a quiz hides its answers", func(t *testing.T) {
+		checked := 0
+		for _, a := range answers {
+			if !strings.HasPrefix(a.label, "GET /api/v1/quizzes/:id as ") && !strings.HasPrefix(a.label, "POST /api/v1/quizzes as ") &&
+				!strings.HasPrefix(a.label, "GET /api/v1/quizzes as ") {
+				continue
+			}
+			checked++
+			for _, key := range []string{`"correctAnswer"`, `"explanation"`} {
+				if strings.Contains(string(a.body), key) {
+					t.Errorf("%s: the answer holds %s: %.300s", a.label, key, a.body)
+				}
+			}
+		}
+		// 3 routes, each sent by 5 users with the ids of both workspaces.
+		if checked != 30 {
+			t.Errorf("%d answers of the 3 quiz routes to look at, want 30", checked)
 		}
 	})
 }

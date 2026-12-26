@@ -79,10 +79,9 @@ func (s *Service) Regenerate(ctx context.Context, userID, id int64, req Regenera
 	// The AI has answered, and its quota is spent: the save has a context of
 	// its own, as in Generate.
 	//
-	// Day 15: the question changes in place, so a past quiz attempt that
-	// answered it would show the NEW text next to its old answer. Day 15 must
-	// store a copy of the question's text, options and correct answer in
-	// attempt_answers, when it saves an attempt.
+	// The question changes in place, but a past quiz attempt that answered
+	// it still shows it as it was graded: each answer in attempt_answers
+	// keeps a copy of its question (migration 00010).
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancelSave()
 	updated, err := s.repo.Replace(saveCtx, id, userID, old.UpdatedAt, o.questions[0])

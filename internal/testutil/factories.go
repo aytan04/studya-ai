@@ -236,6 +236,87 @@ func NewQuestion(t testing.TB, conn db.DBTX, workbenchID int64, typ string, chan
 	return q
 }
 
+// NewQuiz inserts a quiz titled "Week 1 quiz" in the workspace, with no
+// creator, and puts the questions in it in the order given: the first at
+// position 1, as POST /quizzes does. It does not check that the questions
+// are the workspace's, so a test can make a row that the app never would.
+func NewQuiz(t testing.TB, conn db.DBTX, workspaceID int64, questionIDs []int64, change ...func(*db.Quiz)) db.Quiz {
+	t.Helper()
+	qz := db.Quiz{WorkspaceID: workspaceID, Title: "Week 1 quiz"}
+	for _, c := range change {
+		c(&qz)
+	}
+	err := conn.QueryRow(context.Background(), `
+		INSERT INTO quizzes (workspace_id, title, created_by_id, created_at)
+		VALUES ($1, $2, $3, COALESCE($4, now()))
+		RETURNING id, workspace_id, title, created_by_id, created_at`,
+		qz.WorkspaceID, qz.Title, qz.CreatedByID, nullIfZero(qz.CreatedAt),
+	).Scan(&qz.ID, &qz.WorkspaceID, &qz.Title, &qz.CreatedByID, &qz.CreatedAt)
+	if err != nil {
+		t.Fatalf("testutil.NewQuiz: %v", err)
+	}
+	for i, id := range questionIDs {
+		if _, err := conn.Exec(context.Background(),
+			"INSERT INTO quiz_questions (quiz_id, question_id, position) VALUES ($1, $2, $3)", qz.ID, id, i+1); err != nil {
+			t.Fatalf("testutil.NewQuiz: question %d: %v", id, err)
+		}
+	}
+	return qz
+}
+
+// NewAttempt inserts an attempt of the user at the quiz, with no answers:
+// a score of 0 out of 0, and a percentage of 0, unless a change function
+// sets them.
+func NewAttempt(t testing.TB, conn db.DBTX, quizID, userID int64, change ...func(*db.QuizAttempt)) db.QuizAttempt {
+	t.Helper()
+	a := db.QuizAttempt{QuizID: quizID, UserID: userID}
+	for _, c := range change {
+		c(&a)
+	}
+	err := conn.QueryRow(context.Background(), `
+		INSERT INTO quiz_attempts (quiz_id, user_id, score, total, percentage, submitted_at)
+		VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()))
+		RETURNING id, quiz_id, user_id, score, total, submitted_at, percentage`,
+		a.QuizID, a.UserID, a.Score, a.Total, a.Percentage, nullIfZero(a.SubmittedAt),
+	).Scan(&a.ID, &a.QuizID, &a.UserID, &a.Score, &a.Total, &a.SubmittedAt, &a.Percentage)
+	if err != nil {
+		t.Fatalf("testutil.NewAttempt: %v", err)
+	}
+	return a
+}
+
+// NewAttemptAnswer inserts the answer to the question in the attempt, with
+// a copy of the question as its row is now, as an attempt saves it. The
+// answer is the question's correct answer, answered and right, at position
+// 1, unless a change function sets other values; the copy is read before the
+// change functions run, so they may change it too. The question must exist.
+func NewAttemptAnswer(t testing.TB, conn db.DBTX, attemptID, questionID int64, change ...func(*db.AttemptAnswer)) db.AttemptAnswer {
+	t.Helper()
+	ctx := context.Background()
+	a := db.AttemptAnswer{AttemptID: attemptID, QuestionID: &questionID, Position: 1, IsCorrect: true, Answered: true}
+	err := conn.QueryRow(ctx, "SELECT type, text, options, correct_answer, explanation FROM questions WHERE id = $1", questionID).
+		Scan(&a.QuestionType, &a.QuestionText, &a.QuestionOptions, &a.CorrectAnswer, &a.Explanation)
+	if err != nil {
+		t.Fatalf("testutil.NewAttemptAnswer: read question %d: %v", questionID, err)
+	}
+	a.Answer = a.CorrectAnswer
+	for _, c := range change {
+		c(&a)
+	}
+	err = conn.QueryRow(ctx, `
+		INSERT INTO attempt_answers (attempt_id, question_id, answer, is_correct, position, question_type,
+			question_text, question_options, correct_answer, explanation, answered)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		RETURNING id`,
+		a.AttemptID, a.QuestionID, a.Answer, a.IsCorrect, a.Position, a.QuestionType,
+		a.QuestionText, a.QuestionOptions, a.CorrectAnswer, a.Explanation, a.Answered,
+	).Scan(&a.ID)
+	if err != nil {
+		t.Fatalf("testutil.NewAttemptAnswer: %v", err)
+	}
+	return a
+}
+
 // nullIfZero is nil for the zero time, so that the INSERT's COALESCE puts
 // now() in its place.
 func nullIfZero(at time.Time) *time.Time {

@@ -82,7 +82,7 @@ func (s *Service) ExportPDF(ctx context.Context, userID int64, q ExportQuery) (P
 			Type:          row.Type,
 			Difficulty:    row.Difficulty,
 			Text:          row.Text,
-			Options:       optionsOf(row.Options),
+			Options:       OptionsOf(row.Options),
 			CorrectAnswer: row.CorrectAnswer,
 			Explanation:   row.Explanation,
 		})

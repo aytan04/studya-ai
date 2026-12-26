@@ -69,9 +69,10 @@ RETURNING *;
 
 -- name: DeleteQuestion :execrows
 -- DeleteQuestion deletes the question, and with it (ON DELETE CASCADE) its
--- place in quizzes and the answers to it in past quiz attempts, only when
--- the user may edit its workspace (owner or editor: keep this in step with
--- Role.Can), so a bug in Go cannot delete it. 0 rows means there is no such
+-- place in quizzes, only when the user may edit its workspace (owner or
+-- editor: keep this in step with Role.Can), so a bug in Go cannot delete it.
+-- The answers to it in past quiz attempts stay, with their copy of the
+-- question (their question_id becomes NULL). 0 rows means there is no such
 -- question, or the user may not delete it.
 DELETE FROM questions
 WHERE questions.id = sqlc.arg(id)

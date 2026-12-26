@@ -10,11 +10,18 @@ import (
 )
 
 type AttemptAnswer struct {
-	ID         int64  `json:"id"`
-	AttemptID  int64  `json:"attemptId"`
-	QuestionID int64  `json:"questionId"`
-	Answer     string `json:"answer"`
-	IsCorrect  bool   `json:"isCorrect"`
+	ID              int64           `json:"id"`
+	AttemptID       int64           `json:"attemptId"`
+	QuestionID      *int64          `json:"questionId"`
+	Answer          string          `json:"answer"`
+	IsCorrect       bool            `json:"isCorrect"`
+	Position        int32           `json:"position"`
+	QuestionType    string          `json:"questionType"`
+	QuestionText    string          `json:"questionText"`
+	QuestionOptions json.RawMessage `json:"questionOptions"`
+	CorrectAnswer   string          `json:"correctAnswer"`
+	Explanation     string          `json:"explanation"`
+	Answered        bool            `json:"answered"`
 }
 
 type Chat struct {
@@ -82,6 +89,7 @@ type QuizAttempt struct {
 	Score       int32     `json:"score"`
 	Total       int32     `json:"total"`
 	SubmittedAt time.Time `json:"submittedAt"`
+	Percentage  int32     `json:"percentage"`
 }
 
 type QuizQuestion struct {

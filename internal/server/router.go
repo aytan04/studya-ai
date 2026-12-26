@@ -18,6 +18,7 @@ import (
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
 	"github.com/aytan04/studya/internal/question"
+	"github.com/aytan04/studya/internal/quiz"
 	"github.com/aytan04/studya/internal/ratelimit"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/resourcegroup"
@@ -150,6 +151,10 @@ func NewRouter(d Deps) *gin.Engine {
 			}, d.Logger)
 		question.RegisterRoutes(api, question.NewHandler(questionService), protected)
 		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
+		// The quiz service counts its "quiz-attempt" limit itself, after its
+		// check, as the question service does.
+		quizService := quiz.NewService(quiz.NewRepository(d.DB), quiz.Limits{Attempt: limits.ForUser(ratelimit.QuizAttempt)})
+		quiz.RegisterRoutes(api, quiz.NewHandler(quizService), protected)
 	}
 
 	return r

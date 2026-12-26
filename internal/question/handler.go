@@ -209,7 +209,7 @@ func (h *Handler) ExportPDF(c *gin.Context) {
 // Delete handles DELETE /questions/:id.
 //
 //	@Summary		Delete a question
-//	@Description	Deletes the question. Quizzes lose it, and past quiz attempts lose their answers to it. The owner and editors may. Answers data.message "Question deleted".
+//	@Description	Deletes the question. Quizzes lose it; past quiz attempts keep their answers to it, with a copy of the question. The owner and editors may. Answers data.message "Question deleted".
 //	@Tags			questions
 //	@Produce		json
 //	@Security		BearerAuth

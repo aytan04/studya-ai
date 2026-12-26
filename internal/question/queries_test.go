@@ -255,7 +255,7 @@ func TestCreateManyWithPostgres(t *testing.T) {
 	for i, r := range rows {
 		want := threeQuestions[i]
 		if r.WorkbenchID != w.wb || r.Type != string(want.Type) || r.Difficulty != want.Difficulty || r.Text != want.Text ||
-			!slices.Equal(optionsOf(r.Options), want.Options) || r.CorrectAnswer != want.CorrectAnswer || r.Explanation != want.Explanation {
+			!slices.Equal(OptionsOf(r.Options), want.Options) || r.CorrectAnswer != want.CorrectAnswer || r.Explanation != want.Explanation {
 			t.Errorf("row %d = %+v, want %+v", i, r, want)
 		}
 	}
@@ -381,7 +381,7 @@ func TestUpdateAndDeleteCheckTheRoleInSQLWithPostgres(t *testing.T) {
 
 	updated, err := w.repo.Update(ctx, id, w.editor, changed)
 	if err != nil || updated.Type != "true_false" || updated.Difficulty != "hard" || updated.Text != changed.Text ||
-		!slices.Equal(optionsOf(updated.Options), []string{"True", "False"}) || updated.CorrectAnswer != "True" || updated.Explanation != "" {
+		!slices.Equal(OptionsOf(updated.Options), []string{"True", "False"}) || updated.CorrectAnswer != "True" || updated.Explanation != "" {
 		t.Errorf("the editor's update: %+v, %v", updated, err)
 	}
 	if _, err := w.repo.Update(ctx, id+1000, w.editor, changed); !errors.Is(err, ErrNotFound) {
@@ -484,7 +484,7 @@ func TestReplaceWithPostgres(t *testing.T) {
 
 	replaced, err := repo.Replace(ctx, id, editor, read.UpdatedAt, fresh)
 	if err != nil || replaced.ID != id || replaced.WorkbenchID != wb || replaced.Type != "true_false" || replaced.Difficulty != "hard" ||
-		replaced.Text != fresh.Text || !slices.Equal(optionsOf(replaced.Options), fresh.Options) || replaced.CorrectAnswer != "True" ||
+		replaced.Text != fresh.Text || !slices.Equal(OptionsOf(replaced.Options), fresh.Options) || replaced.CorrectAnswer != "True" ||
 		replaced.Explanation != fresh.Explanation || !replaced.CreatedAt.Equal(created[0].CreatedAt) || !replaced.UpdatedAt.After(read.UpdatedAt) {
 		t.Fatalf("the editor's replace: %+v, %v", replaced, err)
 	}
@@ -556,7 +556,7 @@ func TestListForExportWithPostgres(t *testing.T) {
 	}
 	for i, row := range rows {
 		if row.ID != created[i].ID || row.Text != threeQuestions[i].Text || row.Total != 3 ||
-			!slices.Equal(optionsOf(row.Options), threeQuestions[i].Options) {
+			!slices.Equal(OptionsOf(row.Options), threeQuestions[i].Options) {
 			t.Errorf("row %d = %+v, want question %d of 3", i, row, i+1)
 		}
 	}
