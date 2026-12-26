@@ -68,6 +68,7 @@ fuzz:          ## each fuzz test for FUZZTIME (default 10s)
 	$(FUZZ) -fuzz='^FuzzResetToken$$' ./internal/auth
 	$(FUZZ) -fuzz='^FuzzAcceptToken$$' ./internal/invite
 	$(FUZZ) -fuzz='^FuzzFromPDF$$' ./internal/extract
+	$(FUZZ) -fuzz='^FuzzGrade$$' ./internal/quiz
 
 # All tests with the database. -coverpkg counts, in every package, what every
 # test runs: code that only the router tests reach counts too. Open

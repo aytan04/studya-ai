@@ -114,6 +114,8 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 		ws := NewWorkspace(t, pool, u.ID)
 		wb := NewWorkbench(t, pool, ws.ID)
 		member := AddMember(t, pool, ws.ID, NewUser(t, pool).ID, "member")
+		question := NewQuestion(t, pool, wb.ID, "short_answer")
+		quiz := NewQuiz(t, pool, ws.ID, []int64{question.ID})
 		made = []row{
 			{"users", u.ID},
 			{"users", member.UserID},
@@ -121,7 +123,9 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 			{"workspace_members", member.ID},
 			{"workbenches", wb.ID},
 			{"resources", NewResource(t, pool, ws.ID, "done").ID},
-			{"questions", NewQuestion(t, pool, wb.ID, "short_answer").ID},
+			{"questions", question.ID},
+			{"quizzes", quiz.ID},
+			{"quiz_attempts", NewAttempt(t, pool, quiz.ID, member.UserID).ID},
 		}
 		for _, r := range made {
 			if n := count(t, pool, "SELECT count(*) FROM "+r.table+" WHERE id = $1", r.id); n != 1 {
@@ -228,6 +232,44 @@ func TestFactoriesMakeRowsTheAppReads(t *testing.T) {
 	if len(texts) != 3 {
 		t.Errorf("the questions repeat each other: %+v", questions)
 	}
+
+	// The quiz holds the questions in the order given, from position 1.
+	quiz := NewQuiz(t, tx, ws.ID, []int64{questions[2].ID, questions[0].ID})
+	inQuiz, err := q.ListQuizQuestions(ctx, quiz.ID)
+	if err != nil || len(inQuiz) != 2 || inQuiz[0].ID != questions[2].ID || inQuiz[0].Position != 1 ||
+		inQuiz[1].ID != questions[0].ID || inQuiz[1].Position != 2 {
+		t.Errorf("ListQuizQuestions: %+v, %v; want questions %d and %d at positions 1 and 2", inQuiz, err, questions[2].ID, questions[0].ID)
+	}
+	if quiz.Title != "Week 1 quiz" || quiz.WorkspaceID != ws.ID || quiz.CreatedByID != nil || quiz.CreatedAt.IsZero() {
+		t.Errorf("the quiz: %+v", quiz)
+	}
+	attempt := NewAttempt(t, tx, quiz.ID, ana.ID, func(a *db.QuizAttempt) { a.Score, a.Total, a.Percentage = 1, 2, 50 })
+	quizzes, err := q.ListQuizzes(ctx, db.ListQuizzesParams{WorkspaceID: ws.ID, UserID: ana.ID})
+	if err != nil || len(quizzes) != 1 || quizzes[0].ID != quiz.ID || quizzes[0].QuestionCount != 2 ||
+		quizzes[0].MyAttemptCount != 1 || quizzes[0].MyBestPercentage != 50 {
+		t.Errorf("ListQuizzes: %+v, %v; want the quiz, with 2 questions and Ana's attempt", quizzes, err)
+	}
+	if attempt.QuizID != quiz.ID || attempt.UserID != ana.ID || attempt.Score != 1 || attempt.Total != 2 || attempt.SubmittedAt.IsZero() {
+		t.Errorf("the attempt: %+v", attempt)
+	}
+
+	// An answer copies its question; a change function may set the rest.
+	right := NewAttemptAnswer(t, tx, attempt.ID, questions[2].ID)
+	skipped := NewAttemptAnswer(t, tx, attempt.ID, questions[0].ID, func(a *db.AttemptAnswer) {
+		a.Position, a.Answer, a.Answered, a.IsCorrect = 2, "", false, false
+	})
+	stored, err := q.ListAttemptAnswers(ctx, attempt.ID)
+	if err != nil || len(stored) != 2 || stored[0].ID != right.ID || stored[1].ID != skipped.ID {
+		t.Fatalf("ListAttemptAnswers: %+v, %v; want the two answers in order", stored, err)
+	}
+	if a := stored[0]; a.QuestionID == nil || *a.QuestionID != questions[2].ID || a.QuestionText != questions[2].Text ||
+		a.QuestionType != "short_answer" || a.CorrectAnswer != "By mitosis" || a.Answer != "By mitosis" || !a.Answered || !a.IsCorrect || a.Position != 1 {
+		t.Errorf("the right answer: %+v", a)
+	}
+	if a := stored[1]; a.QuestionType != "multiple_choice" || a.Answer != "" || a.Answered || a.IsCorrect || a.Position != 2 ||
+		string(a.QuestionOptions) != `["Mitosis", "Meiosis", "Osmosis", "Fission"]` {
+		t.Errorf("the skipped answer: %+v (options %s)", a, a.QuestionOptions)
+	}
 }
 
 // Every extraction status makes a row; a "processing" one has a start time.
@@ -318,6 +360,16 @@ func TestFactoriesFailOnARowTheDatabaseRefuses(t *testing.T) {
 		}},
 		{"testutil.NewQuestion", func(tb testing.TB, tx pgx.Tx) {
 			NewQuestion(tb, tx, NewWorkbench(tb, tx, NewWorkspace(tb, tx, NewUser(tb, tx).ID).ID).ID, "essay")
+		}},
+		{"testutil.NewQuiz", func(tb testing.TB, tx pgx.Tx) { NewQuiz(tb, tx, -1, nil) }},
+		{"testutil.NewQuiz", func(tb testing.TB, tx pgx.Tx) { // a question that does not exist
+			NewQuiz(tb, tx, NewWorkspace(tb, tx, NewUser(tb, tx).ID).ID, []int64{-1})
+		}},
+		{"testutil.NewAttempt", func(tb testing.TB, tx pgx.Tx) { NewAttempt(tb, tx, -1, NewUser(tb, tx).ID) }},
+		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { NewAttemptAnswer(tb, tx, -1, -1) }}, // no such question
+		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { // no such attempt
+			u := NewUser(tb, tx)
+			NewAttemptAnswer(tb, tx, -1, NewQuestion(tb, tx, NewWorkbench(tb, tx, NewWorkspace(tb, tx, u.ID).ID).ID, "true_false").ID)
 		}},
 	} {
 		t.Run(tt.factory, func(t *testing.T) {

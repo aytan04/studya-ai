@@ -103,7 +103,7 @@ func toResponse(q db.Question) QuestionResponse {
 		Type:          q.Type,
 		Difficulty:    q.Difficulty,
 		Text:          q.Text,
-		Options:       optionsOf(q.Options),
+		Options:       OptionsOf(q.Options),
 		CorrectAnswer: q.CorrectAnswer,
 		Explanation:   q.Explanation,
 		CreatedAt:     q.CreatedAt.UTC(),
@@ -120,10 +120,11 @@ func toResponses(rows []db.Question) []QuestionResponse {
 	return list
 }
 
-// optionsOf reads the options column, which this package always writes as a
+// OptionsOf reads the options column, which this package always writes as a
 // JSON list of strings (optionsJSON). Anything else, which only a row made by
-// hand could hold, goes out as an empty list.
-func optionsOf(raw json.RawMessage) []string {
+// hand could hold, goes out as an empty list. Package quiz reads the
+// questions of a quiz with it too.
+func OptionsOf(raw json.RawMessage) []string {
 	var list []string
 	if err := json.Unmarshal(raw, &list); err != nil || list == nil {
 		return []string{}

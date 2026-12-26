@@ -310,6 +310,13 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		// in their service, after their checks: see regenerate_export_test.go.
 		{http.MethodPost, "/api/v1/questions/1/regenerate", true, ratelimit.User, "42"},
 		{http.MethodGet, "/api/v1/questions/export/pdf?workbenchId=1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/quizzes", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/quizzes?workspaceId=1", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/quizzes/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/quizzes/1", true, ratelimit.User, "42"},
+		// An attempt counts quiz-attempt too, but in its service, once it has
+		// found the quiz: see attempts_test.go.
+		{http.MethodPost, "/api/v1/quizzes/1/attempts", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

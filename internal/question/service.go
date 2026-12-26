@@ -227,7 +227,7 @@ func (s *Service) Update(ctx context.Context, userID, id int64, req UpdateReques
 		Type:          Type(row.Type),
 		Difficulty:    row.Difficulty,
 		Text:          row.Text,
-		Options:       optionsOf(row.Options),
+		Options:       OptionsOf(row.Options),
 		CorrectAnswer: row.CorrectAnswer,
 		Explanation:   row.Explanation,
 	}
@@ -264,8 +264,9 @@ func (s *Service) Update(ctx context.Context, userID, id int64, req UpdateReques
 	return toResponse(updated), nil
 }
 
-// Delete deletes the question. The owner and editors may. Quizzes lose it,
-// and past quiz attempts lose their answers to it (ON DELETE CASCADE).
+// Delete deletes the question. The owner and editors may. Quizzes lose it
+// (ON DELETE CASCADE); past quiz attempts keep their answers to it, each with
+// a copy of the question (ON DELETE SET NULL).
 func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	if _, err := s.questionFor(ctx, userID, id, workspace.PermEdit); err != nil {
 		return err

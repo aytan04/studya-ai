@@ -871,7 +871,7 @@ func TestUpdate(t *testing.T) {
 				t.Errorf("Update = %+v, %v", got, err)
 			}
 			q := st.repo.questions[id]
-			now := Question{Type: Type(q.Type), Difficulty: q.Difficulty, Text: q.Text, Options: optionsOf(q.Options),
+			now := Question{Type: Type(q.Type), Difficulty: q.Difficulty, Text: q.Text, Options: OptionsOf(q.Options),
 				CorrectAnswer: q.CorrectAnswer, Explanation: q.Explanation}
 			if !sameQuestion(now, tt.want) {
 				t.Errorf("stored %+v, want %+v", now, tt.want)
