@@ -10,22 +10,24 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/aytan04/studya/internal/aigen"
 )
 
 // newTestLocker is a RedisLocker on miniredis, which runs its Lua script.
 // Its warnings go to logs.
-func newTestLocker(t *testing.T) (*RedisLocker, *miniredis.Miniredis, *bytes.Buffer) {
+func newTestLocker(t *testing.T) (*aigen.RedisLocker, *miniredis.Miniredis, *bytes.Buffer) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 	logs := &bytes.Buffer{}
-	return NewRedisLocker(rdb, slog.New(slog.NewTextHandler(logs, nil))), mr, logs
+	return aigen.NewRedisLocker(rdb, slog.New(slog.NewTextHandler(logs, nil))), mr, logs
 }
 
 // lock takes the lock of workbench id's generation, and fails the test
 // unless ok is want.
-func lock(t *testing.T, l *RedisLocker, workbenchID int64, want bool) func() {
+func lock(t *testing.T, l *aigen.RedisLocker, workbenchID int64, want bool) func() {
 	t.Helper()
 	unlock, ok, err := l.Lock(context.Background(), generationLockKey(workbenchID), generationLockTTL)
 	if err != nil || ok != want {
@@ -136,7 +138,7 @@ func TestRedisLockerWhenRedisIsDown(t *testing.T) {
 // A locker without a Redis client (a router built without one) fails
 // instead of panicking.
 func TestRedisLockerWithoutRedis(t *testing.T) {
-	l := NewRedisLocker(nil, slog.New(slog.DiscardHandler))
+	l := aigen.NewRedisLocker(nil, slog.New(slog.DiscardHandler))
 	if _, ok, err := l.Lock(context.Background(), generationLockKey(12), generationLockTTL); err == nil || ok {
 		t.Errorf("Lock = %v, %v; want an error", ok, err)
 	}

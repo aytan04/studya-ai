@@ -9,6 +9,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/aytan04/studya/internal/ai"
+	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
@@ -44,7 +45,7 @@ type Deps struct {
 	Storage      storage.Storage     // the uploaded files; an interface, so S3 can replace the folder later
 	Processor    *resource.Processor // the work on new files in the background (text, Gemini copies); nil: none
 	AI           ai.Generator        // the AI model, which every AI feature shares (main limits its calls at once); nil: none
-	Redis        *redis.Client       // the locks of question generation
+	Redis        *redis.Client       // the locks of the AI generations (aigen.RedisLocker)
 	HealthChecks map[string]health.Checker
 	// Background runs the emails that requests start; main waits for it
 	// before the server stops. nil: NewRouter makes one that nobody waits for.
@@ -144,7 +145,7 @@ func NewRouter(d Deps) *gin.Engine {
 		// The question service makes the Gemini copies through the resource
 		// service, and counts its own limits itself, after its checks.
 		questionService := question.NewService(question.NewRepository(d.DB), resourceService, d.AI,
-			question.NewRedisLocker(d.Redis, d.Logger), question.Limits{
+			aigen.NewRedisLocker(d.Redis, d.Logger), question.Limits{
 				Generate:   limits.ForUser(ratelimit.AIGenerate),
 				Regenerate: limits.ForUser(ratelimit.AIRegenerate),
 				Export:     limits.ForUser(ratelimit.Export),

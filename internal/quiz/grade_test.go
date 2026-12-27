@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/aytan04/studya/internal/question"
+	"github.com/aytan04/studya/internal/textnorm"
 )
 
 // Marks written as characters of their own, so that a test can type a
@@ -42,7 +43,7 @@ func shortAnswer(correct string) Question {
 }
 
 func TestGrade(t *testing.T) {
-	dot := string(dotAbove)
+	dot := string(textnorm.DotAbove)
 	tests := []struct {
 		name     string
 		q        Question
@@ -128,30 +129,6 @@ func TestGrade(t *testing.T) {
 		if got := Grade(tt.q, tt.answer, tt.answered); got != tt.want {
 			t.Errorf("%s: Grade(%s %q, %q, answered %v) = %v, want %v",
 				tt.name, tt.q.Type, tt.q.CorrectAnswer, tt.answer, tt.answered, got, tt.want)
-		}
-	}
-}
-
-// normalize gives the form that the spec names for the examples: the same
-// for "Bakı", "BAKI", " baki. " and "Baki".
-func TestNormalize(t *testing.T) {
-	for in, want := range map[string]string{
-		"Bakı":                 "baki",
-		"BAKI":                 "baki",
-		" baki. ":              "baki",
-		"Baki":                 "baki",
-		"İstanbul":             "istanbul",
-		"  Heydər   Əliyev!  ": "heydər əliyev",
-		"Şəhər, kənd; çay":     "şəhər kənd çay",
-		"«Gəncə» — şəhər…":     "gəncə şəhər",
-		"":                     "",
-		"?!":                   "",
-		"3.14":                 "3 14",
-		"1.000.000 manat":      "1 000 000 manat",
-		"(2) və 3.":            "2 və 3",
-	} {
-		if got := normalize(in); got != want {
-			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
