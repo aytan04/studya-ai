@@ -317,6 +317,16 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		// An attempt counts quiz-attempt too, but in its service, once it has
 		// found the quiz: see attempts_test.go.
 		{http.MethodPost, "/api/v1/quizzes/1/attempts", true, ratelimit.User, "42"},
+		// POST /flashcards/sets counts ai-generate too, in its service, after
+		// its checks, as POST /questions does: see flashcards_test.go.
+		{http.MethodPost, "/api/v1/flashcards/sets", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/flashcards/sets?workspaceId=1", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/flashcards/sets/1", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/flashcards/sets/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/flashcards/sets/1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/flashcards/sets/1/cards", true, ratelimit.User, "42"},
+		{http.MethodPatch, "/api/v1/flashcards/cards/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/flashcards/cards/1", true, ratelimit.User, "42"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

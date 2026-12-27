@@ -48,8 +48,11 @@ func (g *Generator) GenerateText(ctx context.Context, req ai.Request) (string, e
 // For package question's schema (an object with a list "questions"), the
 // answer is believable questions: as many as the prompt asks for ("Write 5
 // questions …"), of the types and the difficulty that the schema allows.
-// Any other schema gets a value of its shape. A schema with a mistake is
-// refused first, as Gemini refuses it.
+// For package flashcard's schema (an object with a list "cards" of fronts
+// and backs), it is a title, a description and believable cards: as many as
+// the prompt asks for ("Make 20 flashcards …"). Any other schema gets a
+// value of its shape. A schema with a mistake is refused first, as Gemini
+// refuses it.
 func (g *Generator) GenerateJSON(ctx context.Context, req ai.Request, schema *ai.Schema, out any) error {
 	if err := schema.Check(); err != nil {
 		return err
@@ -60,6 +63,8 @@ func (g *Generator) GenerateJSON(ctx context.Context, req ai.Request, schema *ai
 	var value any
 	if item := questionItem(schema); item != nil {
 		value = map[string]any{"questions": questions(req.Prompt, count(req.Prompt), enum(item, "type"), enum(item, "difficulty"))}
+	} else if isCardSchema(schema) {
+		value = map[string]any{"title": cardsTitle, "description": cardsDescription, "cards": cards(req.Prompt, cardCount(req.Prompt))}
 	} else {
 		value = fill(schema)
 	}
@@ -244,6 +249,88 @@ func candidate(typ string, k int) question {
 		q.Text = fmt.Sprintf("%s (%d)", q.Text, round+1)
 	}
 	return q
+}
+
+// isCardSchema reports whether s is package flashcard's answer: an object
+// whose field "cards" is a list of objects with a "front" and a "back".
+func isCardSchema(s *ai.Schema) bool {
+	list := field(s, "cards")
+	return list != nil && list.Type == ai.TypeArray && list.Items != nil &&
+		field(list.Items, "front") != nil && field(list.Items, "back") != nil
+}
+
+// cardCountPattern finds how many cards the prompt asks for: package
+// flashcard writes "Make 20 flashcards …", or "Make 1 flashcard …".
+var cardCountPattern = regexp.MustCompile(`Make (\d+) flashcards?\b`)
+
+// defaultCardCount is the count of a prompt that names none; maxCardCount,
+// the most that package flashcard asks for.
+const defaultCardCount, maxCardCount = 20, 50
+
+func cardCount(prompt string) int {
+	m := cardCountPattern.FindStringSubmatch(prompt)
+	if m == nil {
+		return defaultCardCount
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n < 1 {
+		return defaultCardCount
+	}
+	return min(n, maxCardCount)
+}
+
+// The title and the description of every made-up set.
+const (
+	cardsTitle       = "Cell biology basics"
+	cardsDescription = "The main parts of a cell and what they do, made up by the fake AI provider."
+)
+
+// card is one card, as package flashcard's schema has it.
+type card struct {
+	Front string `json:"front"`
+	Back  string `json:"back"`
+}
+
+// cardBank holds the made-up cards, about cells, like the questions.
+var cardBank = []card{
+	{"What is the basic unit of life?", "The cell."},
+	{"Which part of the cell makes most of its energy?", "The mitochondrion, by cellular respiration."},
+	{"Where is the DNA of an animal cell kept?", "In the nucleus."},
+	{"What do ribosomes make?", "Proteins, from the code in messenger RNA."},
+	{"Cell membrane", "The thin layer around a cell that controls what goes in and out."},
+	{"Photosynthesis", "The process in which plants turn light, water and carbon dioxide into glucose and oxygen."},
+	{"Where does photosynthesis take place?", "In the chloroplasts."},
+	{"Mitosis", "Cell division that makes two identical cells."},
+	{"Meiosis", "Cell division that makes four sex cells, each with half of the chromosomes."},
+	{"What are proteins made of?", "Chains of amino acids."},
+	{"Cytoplasm", "The jelly-like inside of a cell, which holds its organelles."},
+	{"What does the cell wall of a plant cell do?", "It supports and protects the cell. It is made of cellulose."},
+	{"Enzyme", "A protein that speeds up a chemical reaction."},
+	{"Diffusion", "The movement of particles from where there are many to where there are few, with no energy from the cell."},
+	{"Osmosis", "The diffusion of water through a membrane that lets only some particles through."},
+	{"What does ATP stand for?", "Adenosine triphosphate: the molecule that carries energy in the cell."},
+	{"Chromosome", "A long thread of DNA, wound around proteins, that carries genes."},
+	{"Gene", "A part of the DNA that holds the code for one protein."},
+	{"What does the vacuole of a plant cell do?", "It stores water and keeps the cell firm."},
+	{"Prokaryote", "A living thing whose cells have no nucleus, such as a bacterium."},
+}
+
+// cards makes n cards, the bank's in turn, numbered "(2)", "(3)", … once
+// the bank has given them all. It leaves out each card whose front the
+// prompt holds: package flashcard lists there the cards not to repeat.
+func cards(prompt string, n int) []card {
+	out := make([]card, 0, n)
+	for k := 0; len(out) < n; k++ {
+		c := cardBank[k%len(cardBank)]
+		if round := k / len(cardBank); round > 0 {
+			c.Front = fmt.Sprintf("%s (%d)", c.Front, round+1)
+		}
+		if strings.Contains(prompt, "- "+c.Front+"\n") {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // fill makes a value of the shape of s, for a feature that has no made-up

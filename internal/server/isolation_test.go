@@ -20,6 +20,7 @@ import (
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/flashcard"
 	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/question"
@@ -85,6 +86,8 @@ type things struct {
 	choice       int64 // a multiple_choice question
 	quiz         int64 // with question, then choice
 	attempt      int64 // the member's attempt at quiz: question right, choice skipped
+	set          int64 // a flashcard set with two cards
+	card         int64 // the first card of set
 	member       int64 // the member id (not the user id) of a member who is not the owner
 }
 
@@ -178,6 +181,9 @@ func (w *world) fill(t *testing.T, pool *pgxpool.Pool, workspaceID, ownerID int6
 	th.question = testutil.NewQuestion(t, pool, th.workbench, "true_false").ID
 	th.choice = testutil.NewQuestion(t, pool, th.workbench, "multiple_choice").ID
 	th.quiz = testutil.NewQuiz(t, pool, workspaceID, []int64{th.question, th.choice}, func(qz *db.Quiz) { qz.CreatedByID = &ownerID }).ID
+	th.set = testutil.NewFlashcardSet(t, pool, workspaceID, func(s *db.FlashcardSet) { s.CreatedByID = &ownerID }).ID
+	th.card = testutil.NewFlashcard(t, pool, th.set).ID
+	testutil.NewFlashcard(t, pool, th.set)
 	return th
 }
 
@@ -208,11 +214,17 @@ func inviteToken(t *testing.T, m mail.Message) string {
 	return token
 }
 
-// aiAnswer is the fake AI model's answer to the two AI routes: one
+// aiAnswer is the fake AI model's answer to the three AI routes: one
 // true_false question of medium difficulty, as the generation and the
-// regeneration in the matrix ask for.
+// regeneration of questions in the matrix ask for, and the 5 cards that its
+// flashcard generation asks for. Each route reads the fields of its own
+// answer, and JSON leaves out the others.
 const aiAnswer = `{"questions":[{"type":"true_false","difficulty":"medium","text":"Is the cell the unit of life?",` +
-	`"options":["True","False"],"correctAnswer":"True","explanation":"The notes say so."}]}`
+	`"options":["True","False"],"correctAnswer":"True","explanation":"The notes say so."}],` +
+	`"title":"Cells","description":"The parts of a cell.","cards":[` +
+	`{"front":"Mitosis","back":"Cell division into two cells."},{"front":"Meiosis","back":"Cell division into four sex cells."},` +
+	`{"front":"Osmosis","back":"Water moving through a membrane."},{"front":"Enzyme","back":"A protein that speeds up a reaction."},` +
+	`{"front":"Ribosome","back":"The part of the cell that makes proteins."}]}`
 
 // call is one request of the matrix: as the user of token, with the ids of
 // one workspace (of).
@@ -387,6 +399,33 @@ var matrix = []matrixRoute{
 	{"GET /api/v1/quizzes/:id/attempts/:attemptId", view, "Quiz", http.StatusOK, func(c call) testutil.Result {
 		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/quizzes/%d/attempts/%d", c.of.quiz, c.of.attempt), nil)
 	}},
+	{"POST /api/v1/flashcards/sets", edit, "Workspace", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/flashcards/sets", map[string]any{
+			"workspaceId": c.of.workspace, "workbenchId": c.of.workbench, "count": 5,
+		})
+	}},
+	{"GET /api/v1/flashcards/sets", view, "Workspace", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/flashcards/sets?workspaceId=%d", c.of.workspace), nil)
+	}},
+	{"GET /api/v1/flashcards/sets/:id", view, "Flashcard set", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/flashcards/sets/%d", c.of.set), nil)
+	}},
+	{"PATCH /api/v1/flashcards/sets/:id", edit, "Flashcard set", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/flashcards/sets/%d", c.of.set), `{"title":"Cell parts, week 2"}`)
+	}},
+	{"DELETE /api/v1/flashcards/sets/:id", edit, "Flashcard set", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/flashcards/sets/%d", c.of.set), nil)
+	}},
+	{"POST /api/v1/flashcards/sets/:id/cards", edit, "Flashcard set", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, fmt.Sprintf("/api/v1/flashcards/sets/%d/cards", c.of.set),
+			`{"front":"What do ribosomes make?","back":"Proteins"}`)
+	}},
+	{"PATCH /api/v1/flashcards/cards/:id", edit, "Flashcard", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodPatch, fmt.Sprintf("/api/v1/flashcards/cards/%d", c.of.card), `{"front":"What holds the DNA?","position":1}`)
+	}},
+	{"DELETE /api/v1/flashcards/cards/:id", edit, "Flashcard", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/flashcards/cards/%d", c.of.card), nil)
+	}},
 }
 
 // roleIn is the role that the user named who has in W1 (inW1) or in W2;
@@ -475,6 +514,9 @@ var snapshotQueries = []string{
 		aa.question_text, aa.question_options, aa.correct_answer, aa.explanation FROM attempt_answers aa
 		JOIN quiz_attempts a ON a.id = aa.attempt_id JOIN quizzes qz ON qz.id = a.quiz_id
 		WHERE qz.workspace_id = ANY($1) ORDER BY aa.id`,
+	"SELECT id, workspace_id, title, description, created_by_id, updated_at FROM flashcard_sets WHERE workspace_id = ANY($1) ORDER BY id",
+	`SELECT f.id, f.set_id, f.front, f.back, f.position, f.updated_at FROM flashcards f
+		JOIN flashcard_sets fs ON fs.id = f.set_id WHERE fs.workspace_id = ANY($1) ORDER BY f.id`,
 }
 
 // snapshot is what the world's two workspaces hold, as text: their rows,
@@ -647,6 +689,12 @@ func TestIsolationMatrix(t *testing.T) {
 			{"W1's quiz, an answer to W2's question", http.MethodPost, fmt.Sprintf("/api/v1/quizzes/%d/attempts", w1.quiz),
 				map[string]any{"answers": []map[string]any{{"questionId": w2.question, "answer": "True"}}},
 				outcome{http.StatusBadRequest, "Answer for a question that is not in this quiz"}},
+			{"W1's flashcards from W2's workbench", http.MethodPost, "/api/v1/flashcards/sets",
+				map[string]any{"workspaceId": w1.workspace, "workbenchId": w2.workbench, "count": 5},
+				outcome{http.StatusNotFound, "Workbench not found"}},
+			{"W1's flashcards from W1's resource and W2's", http.MethodPost, "/api/v1/flashcards/sets",
+				map[string]any{"workspaceId": w1.workspace, "resourceIds": []int64{w1.freeResource, w2.resource}, "count": 5},
+				outcome{http.StatusBadRequest, "Some resources do not exist in this workspace"}},
 		} {
 			res := testutil.Do(t, srv, tt.method, tt.path, owner, tt.body)
 			if res.Status != tt.want.status || res.Message != tt.want.message {
@@ -708,6 +756,17 @@ func TestIsolationMatrix(t *testing.T) {
 				if qz.WorkspaceID != th.workspace {
 					t.Errorf("%s lists quiz %d of workspace %d, want only workspace %d's", who, qz.ID, qz.WorkspaceID, th.workspace)
 				}
+			}
+			var sets []int64
+			for _, s := range testutil.Data[[]flashcard.SetResponse](t, get(who, fmt.Sprintf("/api/v1/flashcards/sets?workspaceId=%d", th.workspace))) {
+				sets = append(sets, s.ID)
+				if s.WorkspaceID != th.workspace || s.CardCount != 2 {
+					t.Errorf("%s lists set %d of workspace %d with %d cards, want only workspace %d's, with 2 cards",
+						who, s.ID, s.WorkspaceID, s.CardCount, th.workspace)
+				}
+			}
+			if !slices.Equal(sets, []int64{th.set}) {
+				t.Errorf("%s lists the flashcard sets %v, want only %d", who, sets, th.set)
 			}
 			// The world's attempt is its member's: the member lists it as
 			// their own, an owner lists it with all=true, and nobody lists

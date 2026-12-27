@@ -317,6 +317,51 @@ func NewAttemptAnswer(t testing.TB, conn db.DBTX, attemptID, questionID int64, c
 	return a
 }
 
+// NewFlashcardSet inserts a flashcard set titled "Cell parts" in the
+// workspace, with no description and no creator.
+func NewFlashcardSet(t testing.TB, conn db.DBTX, workspaceID int64, change ...func(*db.FlashcardSet)) db.FlashcardSet {
+	t.Helper()
+	s := db.FlashcardSet{WorkspaceID: workspaceID, Title: "Cell parts"}
+	for _, c := range change {
+		c(&s)
+	}
+	err := conn.QueryRow(context.Background(), `
+		INSERT INTO flashcard_sets (workspace_id, title, description, created_by_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, COALESCE($5, now()), COALESCE($6, now()))
+		RETURNING id, workspace_id, title, description, created_by_id, created_at, updated_at`,
+		s.WorkspaceID, s.Title, s.Description, s.CreatedByID, nullIfZero(s.CreatedAt), nullIfZero(s.UpdatedAt),
+	).Scan(&s.ID, &s.WorkspaceID, &s.Title, &s.Description, &s.CreatedByID, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		t.Fatalf("testutil.NewFlashcardSet: %v", err)
+	}
+	return s
+}
+
+// NewFlashcard inserts a card at the end of the set: at its highest
+// position + 1, or at 0 in an empty set, as POST /flashcards/sets/:id/cards
+// puts it. Its front is new each time, so no two cards repeat each other.
+func NewFlashcard(t testing.TB, conn db.DBTX, setID int64, change ...func(*db.Flashcard)) db.Flashcard {
+	t.Helper()
+	ctx := context.Background()
+	c := db.Flashcard{SetID: setID, Front: "What does card " + strings.ToLower(rand.Text()[:8]) + " ask?", Back: "What it says."}
+	if err := conn.QueryRow(ctx, "SELECT COALESCE(max(position) + 1, 0) FROM flashcards WHERE set_id = $1", setID).Scan(&c.Position); err != nil {
+		t.Fatalf("testutil.NewFlashcard: the next position: %v", err)
+	}
+	for _, ch := range change {
+		ch(&c)
+	}
+	err := conn.QueryRow(ctx, `
+		INSERT INTO flashcards (set_id, front, back, position, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, COALESCE($5, now()), COALESCE($6, now()))
+		RETURNING id, set_id, front, back, position, created_at, updated_at`,
+		c.SetID, c.Front, c.Back, c.Position, nullIfZero(c.CreatedAt), nullIfZero(c.UpdatedAt),
+	).Scan(&c.ID, &c.SetID, &c.Front, &c.Back, &c.Position, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		t.Fatalf("testutil.NewFlashcard: %v", err)
+	}
+	return c
+}
+
 // nullIfZero is nil for the zero time, so that the INSERT's COALESCE puts
 // now() in its place.
 func nullIfZero(at time.Time) *time.Time {

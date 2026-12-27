@@ -44,9 +44,13 @@ func CleanLanguage(language string) (string, error) {
 
 // Quote makes text safe inside a block of the prompt that three quotes open
 // and close ("""…"""): three quotes in a row become one, so that the text
-// cannot end its block early.
+// cannot end its block early. It replaces them again until none are left:
+// one pass would turn five quotes into three.
 func Quote(text string) string {
-	return strings.ReplaceAll(text, `"""`, `"`)
+	for strings.Contains(text, `"""`) {
+		text = strings.ReplaceAll(text, `"""`, `"`)
+	}
+	return text
 }
 
 // OneLine is text on one line, with single spaces: an item of a list in the

@@ -15,8 +15,7 @@ type Rule struct {
 }
 
 // Every rate limit, in one place. No two may share a name, or they share their
-// counts. Later days add the other AI limits here too (flashcard generation,
-// chat).
+// counts. The limits of the AI features to come (chat) go here too.
 var (
 	Global         = Rule{"global", redis_rate.PerMinute(100), ByIP} // every route but GET /health
 	Login          = Rule{"login", redis_rate.PerMinute(5), ByIP}    // POST /auth/login
@@ -32,10 +31,12 @@ var (
 	// POST /resources/upload, after User. Each upload writes up to
 	// MAX_UPLOAD_MB to the server's disk.
 	Upload = Rule{"upload", redis_rate.PerHour(30), ByUser}
-	// POST /questions, after User. It is no middleware: the question service
-	// counts it itself (Builder.ForUser), once the request has passed its own
-	// checks, so a 404, a 400 or a 409 uses none up. Each counted request
-	// asks Gemini, whose free tier allows only a few.
+	// POST /questions and POST /flashcards/sets, after User. It is no
+	// middleware: the question and flashcard services count it themselves
+	// (Builder.ForUser), once the request has passed its own checks, so a
+	// 404, a 400 or a 409 uses none up. Both count this one rule, so a user
+	// has 10 AI generations an hour, of questions and flashcards together:
+	// each counted request asks Gemini, whose free tier allows only a few.
 	AIGenerate = Rule{"ai-generate", redis_rate.PerHour(10), ByUser}
 	// POST /questions/:id/regenerate, after User. Counted like AIGenerate, by
 	// the question service. One question costs less than a generation, but
