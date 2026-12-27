@@ -9,10 +9,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/aytan04/studya/internal/ai"
+	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/flashcard"
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
@@ -44,7 +46,7 @@ type Deps struct {
 	Storage      storage.Storage     // the uploaded files; an interface, so S3 can replace the folder later
 	Processor    *resource.Processor // the work on new files in the background (text, Gemini copies); nil: none
 	AI           ai.Generator        // the AI model, which every AI feature shares (main limits its calls at once); nil: none
-	Redis        *redis.Client       // the locks of question generation
+	Redis        *redis.Client       // the locks of the AI generations (aigen.RedisLocker)
 	HealthChecks map[string]health.Checker
 	// Background runs the emails that requests start; main waits for it
 	// before the server stops. nil: NewRouter makes one that nobody waits for.
@@ -141,15 +143,20 @@ func NewRouter(d Deps) *gin.Engine {
 		workbench.RegisterRoutes(api, workbench.NewHandler(workbench.NewService(workbench.NewRepository(d.DB))), protected)
 		resourceService := resource.NewService(resource.NewRepository(d.DB), d.Storage, d.Processor, d.Logger, d.Config.MaxUploadBytes())
 		resource.RegisterRoutes(api, resource.NewHandler(resourceService), protected, limit(ratelimit.Upload))
-		// The question service makes the Gemini copies through the resource
-		// service, and counts its own limits itself, after its checks.
-		questionService := question.NewService(question.NewRepository(d.DB), resourceService, d.AI,
-			question.NewRedisLocker(d.Redis, d.Logger), question.Limits{
-				Generate:   limits.ForUser(ratelimit.AIGenerate),
-				Regenerate: limits.ForUser(ratelimit.AIRegenerate),
-				Export:     limits.ForUser(ratelimit.Export),
-			}, d.Logger)
+		// The question and flashcard services make the Gemini copies through
+		// the resource service, take their locks on the same Redis, and count
+		// their own limits themselves, after their checks. Both count
+		// "ai-generate": one budget for a user's AI generations of both kinds.
+		locks := aigen.NewRedisLocker(d.Redis, d.Logger)
+		questionService := question.NewService(question.NewRepository(d.DB), resourceService, d.AI, locks, question.Limits{
+			Generate:   limits.ForUser(ratelimit.AIGenerate),
+			Regenerate: limits.ForUser(ratelimit.AIRegenerate),
+			Export:     limits.ForUser(ratelimit.Export),
+		}, d.Logger)
 		question.RegisterRoutes(api, question.NewHandler(questionService), protected)
+		flashcardService := flashcard.NewService(flashcard.NewRepository(d.DB), resourceService, d.AI, locks,
+			flashcard.Limits{Generate: limits.ForUser(ratelimit.AIGenerate)}, d.Logger)
+		flashcard.RegisterRoutes(api, flashcard.NewHandler(flashcardService), protected)
 		resourcegroup.RegisterRoutes(api, resourcegroup.NewHandler(resourcegroup.NewService(resourcegroup.NewRepository(d.DB))), protected)
 		// The quiz service counts its "quiz-attempt" limit itself, after its
 		// check, as the question service does.

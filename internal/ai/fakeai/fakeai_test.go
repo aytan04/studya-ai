@@ -210,3 +210,62 @@ func TestFileStore(t *testing.T) {
 		t.Errorf("an upload on an ended context: %v", err)
 	}
 }
+
+// cardSchema has the shape of package flashcard's answer: the flashcard
+// package's own test runs the fake on the real one.
+func cardSchema() *ai.Schema {
+	text := &ai.Schema{Type: ai.TypeString}
+	card := &ai.Schema{Type: ai.TypeObject, Fields: []ai.Field{{Name: "front", Schema: text}, {Name: "back", Schema: text}}}
+	return &ai.Schema{Type: ai.TypeObject, Fields: []ai.Field{
+		{Name: "title", Schema: text},
+		{Name: "description", Schema: text},
+		{Name: "cards", Schema: &ai.Schema{Type: ai.TypeArray, Items: card}},
+	}}
+}
+
+// The count of cards comes from the prompt; after the bank's cards come
+// numbered ones; every card has a front and a back of its own, and the set
+// a title and a description.
+func TestCardsAsAsked(t *testing.T) {
+	for _, tt := range []struct {
+		prompt string
+		want   int
+	}{
+		{"Make 7 flashcards from the attached materials.", 7},
+		{"Make 1 flashcard from the attached materials.", 1},
+		{"Make 45 flashcards from the attached materials.", 45},
+		{"Make 99 flashcards from the attached materials.", 50},
+		{"Tell me about cells.", 20},
+	} {
+		var got struct {
+			Title, Description string
+			Cards              []card
+		}
+		if err := (&Generator{}).GenerateJSON(context.Background(), ai.Request{Prompt: tt.prompt}, cardSchema(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Cards) != tt.want || got.Title != cardsTitle || got.Description == "" {
+			t.Errorf("%q: %d cards, title %q, description %q; want %d cards and the title", tt.prompt, len(got.Cards), got.Title, got.Description, tt.want)
+		}
+		fronts := map[string]bool{}
+		for _, c := range got.Cards {
+			if fronts[c.Front] || len(c.Front) < 3 || c.Back == "" || c.Back == c.Front {
+				t.Errorf("%q: a card %q / %q that repeats, or breaks the rules", tt.prompt, c.Front, c.Back)
+			}
+			fronts[c.Front] = true
+		}
+	}
+}
+
+// The fronts that the prompt lists not to repeat are left out.
+func TestCardsRepeatNone(t *testing.T) {
+	prompt := "Make 3 flashcards from the attached materials.\n\nDo not repeat these cards (their fronts):\n- " +
+		cardBank[0].Front + "\n- " + cardBank[2].Front + "\n"
+	var got struct{ Cards []card }
+	if err := (&Generator{}).GenerateJSON(context.Background(), ai.Request{Prompt: prompt}, cardSchema(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []card{cardBank[1], cardBank[3], cardBank[4]}; !slices.Equal(got.Cards, want) {
+		t.Errorf("cards %v, want %v", got.Cards, want)
+	}
+}

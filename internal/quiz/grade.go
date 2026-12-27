@@ -3,20 +3,18 @@ package quiz
 import (
 	"slices"
 	"strings"
-	"unicode"
-
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/aytan04/studya/internal/question"
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/textnorm"
 )
 
 // Grading: pure functions, with no database, so the tests can try every
 // case in a table.
 //
-// Short answers are compared as texts (normalize). The AI could grade them
-// too, and accept an answer in other words, but each answer would cost a
-// call of the free tier's small quota: so not yet.
+// Short answers are compared as texts (textnorm.Normalize). The AI could
+// grade them too, and accept an answer in other words, but each answer would
+// cost a call of the free tier's small quota: so not yet.
 
 // Question is a question of a quiz, as the quiz shows and grades it: a row
 // of the quiz's questions, with its options read. Position is its place in
@@ -44,7 +42,7 @@ type Question struct {
 //   - true_false: true, doğru, false or yanlış, in any case (see trueFalse),
 //     that means the same as the correct answer. Anything else is wrong.
 //   - short_answer: the same text as the correct answer, once both are
-//     normalized (see normalize).
+//     normalized (see textnorm.Normalize).
 func Grade(q Question, answer string, answered bool) bool {
 	if !answered {
 		return false
@@ -58,19 +56,19 @@ func Grade(q Question, answer string, answered bool) bool {
 		if slices.Contains(q.Options, a) {
 			return a == strings.TrimSpace(q.CorrectAnswer)
 		}
-		return squeeze(a) == squeeze(q.CorrectAnswer)
+		return textnorm.Squeeze(a) == textnorm.Squeeze(q.CorrectAnswer)
 	case question.TrueFalse:
 		v := trueFalse(answer)
 		return v != "" && v == trueFalse(q.CorrectAnswer)
 	case question.ShortAnswer:
-		want := normalize(q.CorrectAnswer)
+		want := textnorm.Normalize(q.CorrectAnswer)
 		if want == "" {
 			// A correct answer of punctuation only, like "?", normalizes to
 			// "", as an empty answer does: so it is compared as written.
 			a := strings.TrimSpace(answer)
 			return a != "" && a == strings.TrimSpace(q.CorrectAnswer)
 		}
-		return normalize(answer) == want
+		return textnorm.Normalize(answer) == want
 	}
 	return false // a type that no question of the app has
 }
@@ -144,65 +142,11 @@ func percentage(score, total int32) int32 {
 // anything else. The correct answer, which Normalize made "True" or "False",
 // reads the same way.
 func trueFalse(s string) string {
-	switch normalize(s) {
+	switch textnorm.Normalize(s) {
 	case "true", "doğru":
 		return "True"
-	case "false", "yanliş": // yanlış: normalize makes its ı an i
+	case "false", "yanliş": // yanlış: textnorm.Normalize makes its ı an i
 		return "False"
 	}
 	return ""
-}
-
-// normalize is a short answer as Grade compares it: fold, then without
-// punctuation (unicode.IsPunct), with each run of spaces made one space, and
-// trimmed. So "Bakı", "BAKI", " baki. " and "Baki" are all "baki".
-//
-// A punctuation mark between two digits becomes a space instead, so that a
-// number keeps its parts: "3.14" is "3 14", not "314", and "3,14" is the
-// same as "3.14". So "1,000" and "1000" differ, as "1 000" and "1000" do.
-func normalize(s string) string {
-	runes := []rune(fold(s))
-	var b strings.Builder
-	for i, r := range runes {
-		if !unicode.IsPunct(r) {
-			b.WriteRune(r)
-			continue
-		}
-		if i > 0 && i < len(runes)-1 && unicode.IsDigit(runes[i-1]) && unicode.IsDigit(runes[i+1]) {
-			b.WriteRune(' ')
-		}
-	}
-	return strings.Join(strings.Fields(b.String()), " ")
-}
-
-// squeeze is s after fold, without any spaces: what a multiple-choice answer
-// is compared by, so that one differing from the option only in case or
-// spaces is right.
-func squeeze(s string) string {
-	return strings.Join(strings.Fields(fold(s)), "")
-}
-
-// dotAbove is U+0307, a dot above written as a character of its own.
-const dotAbove rune = 0x0307
-
-// fold is s in the form in which two answers are compared:
-//
-//  1. In Unicode NFC (norm.NFC): a letter typed as one character, or as a
-//     letter and a mark ("ş" as "s" and a cedilla), is the same.
-//  2. In lower case by the Azerbaijani rules (unicode.AzeriCase): "İ" is
-//     "i" and "I" is "ı". Go's plain strings.ToLower would make "I" an "i".
-//  3. With "ı" the same letter as "i": people often type "Baki" for "Bakı".
-//  4. Without a dot above that is still there after step 1: JavaScript
-//     lowers "İ" to "i" and that dot, which NFC cannot join into one letter.
-func fold(s string) string {
-	s = strings.ToLowerSpecial(unicode.AzeriCase, norm.NFC.String(s))
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case 'ı':
-			return 'i'
-		case dotAbove:
-			return -1
-		}
-		return r
-	}, s)
 }

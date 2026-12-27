@@ -1,7 +1,7 @@
 # Studya API
 
 Studya is a study app. Users keep their study material in shared workspaces,
-and the app will use AI to make questions, quizzes and flashcards from it.
+and the app uses AI to make questions, quizzes and flashcards from it.
 This repository is the backend: a REST API in Go. The Nextudy frontend calls
 it, so its answers keep the shapes that frontend expects.
 
@@ -53,8 +53,9 @@ What works now:
   missing ones. An answer that leaves nothing to save is a 502 that saves
   nothing. A generation may take up to 90 seconds. The owner and editors
   generate, edit and delete questions; every member lists them. To spare
-  the free tier, each user may generate 10 times an hour, one generation per
-  workbench runs at a time, and the server makes at most 3 AI calls at once.
+  the free tier, each user may generate 10 times an hour (questions and
+  flashcard sets together), one generation per workbench runs at a time,
+  and the server makes at most 3 AI calls at once.
 - Regenerate one question: `POST /questions/:id/regenerate` asks Gemini for
   one new question from the workbench's files, and writes it over the old
   one in place: the id stays, so the quizzes that use the question keep it.
@@ -113,8 +114,38 @@ What works now:
   answers: a member may see only their own (someone else's is 404 "Attempt
   not found"), the owner and editors anyone's.
 
-The database already has the tables that later days will use: flashcards
-and chats.
+- AI flashcards: `POST /flashcards/sets` asks Gemini for a set of flashcards
+  from the files linked to a workbench (`workbenchId`), or from files of the
+  workspace that the user chooses (`resourceIds`): exactly one of the two.
+  The body is `{workspaceId, workbenchId or resourceIds, count, title,
+  language, instructions}`; a set has 20 cards by default, 5 to 50. It reads
+  at most 10 files, and waits until all of them are processed. Every card
+  the model writes is checked (`flashcard.NormalizeCard`): its front has 3
+  to 300 characters, its back 1 to 1000, and the two must differ. A card
+  that breaks a rule, or repeats a front of the set, is left out: case and
+  punctuation do not count, so "Əlaqə" and "əlaqə." are the same front.
+  When too few cards are left, the model is asked once more for the missing
+  ones; an answer that leaves nothing to save is a 502 that saves nothing.
+  The set and its cards are saved in one transaction, and the answer is 201
+  with `{requested, created, set}`. The title is the user's, else the
+  model's, else "Flashcards" and the day in UTC ("Flashcards 2026-12-27"). A
+  generation may take up to 90 seconds. The owner and editors generate;
+  one generation per user and workspace runs at a time (409).
+- Flashcard sets: `GET /flashcards/sets?workspaceId=` lists a workspace's
+  sets, the last changed first, each with its `cardCount`, and `GET
+  /flashcards/sets/:id` gives a set with its cards in order: every member
+  may read them. The owner and editors change a set's title and description
+  (`PATCH /flashcards/sets/:id`), and delete it with its cards. They also
+  change cards: `PATCH /flashcards/cards/:id` changes the front, the back,
+  or the place (`position`, from 0: the card moves there, the others keep
+  their order, and a place past the end means the end); `DELETE
+  /flashcards/cards/:id` deletes a card, and `POST
+  /flashcards/sets/:id/cards` adds one by hand, at the end. The rules of the
+  AI's cards hold for these too; besides, two cards of a set may not have
+  the same front (409), and a set holds at most 200 cards (409). A change
+  of a card counts as a change of its set, for the order of the list.
+
+The database already has the tables of a feature that comes later: chats.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -211,8 +242,10 @@ AI_PROVIDER=fake go run ./cmd/api
   about cells: as many as asked, of the types and the difficulty asked, and
   none that the workbench has already. `POST /questions/:id/regenerate`
   works the same way.
-- The questions are not about your files: they come from a small bank in
-  `internal/ai/fakeai`.
+- `POST /flashcards/sets` answers after about a second too, with as many
+  made-up cards about cells as asked, and the title "Cell biology basics".
+- The questions and the cards are not about your files: they come from
+  small banks in `internal/ai/fakeai`.
 - With `APP_ENV=production` the server refuses to start: `load config:
   AI_PROVIDER=fake makes up the AI's answers: it is for development, and
   refused when APP_ENV=production`.
@@ -248,14 +281,15 @@ GEMINI_API_KEY= go test ./...
 TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 ./...
 ```
 
-Two tests do call the real Gemini API, when you start them on purpose with
-`GEMINI_API_KEY` in the shell. Each uploads a tiny text file and deletes it
-again; the one in `internal/question` also asks the model for 3 questions
-about it, and checks that they all follow the rules. Together they use 2
-uploads and 1 question of the free tier.
+Three tests do call the real Gemini API, when you start them on purpose
+with `GEMINI_API_KEY` in the shell. Each uploads a tiny text file and
+deletes it again. The one in `internal/question` also asks the model for 3
+questions about it, and the one in `internal/flashcard` for 5 flashcards;
+each checks that all the model wrote follows the rules. Together they use
+3 uploads and 2 calls of the model, from the free tier.
 
 ```bash
-RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/
+RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/ ./internal/flashcard/
 ```
 
 ### The race detector
@@ -406,9 +440,10 @@ func TestCreateWorkspace(t *testing.T) {
 ```
 
 The factories (`NewUser`, `NewWorkspace`, `AddMember`, `NewWorkbench`,
-`NewResource`, `NewQuestion`, `NewQuiz`, `NewAttempt`, `NewAttemptAnswer`)
-take a `Tx` or the pool, and return the row they inserted. A function as the
-last argument may change the row first:
+`NewResource`, `NewQuestion`, `NewQuiz`, `NewAttempt`, `NewAttemptAnswer`,
+`NewFlashcardSet`, `NewFlashcard`) take a `Tx` or the pool, and return the
+row they inserted. A function as the last argument may change the row
+first:
 
 ```go
 tx := testutil.Tx(t)
@@ -490,7 +525,7 @@ Besides the tests that "Tests" lists (under `internal/`),
 | DELETE | `/api/v1/resource-groups/:id` | editor | 300 per minute per user | `resourcegroup/handler_test` |
 | POST | `/api/v1/resource-groups/:id/resources/:resourceId` | editor | 300 per minute per user | `resourcegroup/handler_test`, `server/checklist_test` |
 | DELETE | `/api/v1/resource-groups/:id/resources/:resourceId` | editor | 300 per minute per user | `resourcegroup/handler_test` |
-| POST | `/api/v1/questions` | editor | 300 per minute, and 10 generations per hour, per user (counted only once its checks pass) | `question/handler_test`, `server/questions_test` |
+| POST | `/api/v1/questions` | editor | 300 per minute, and 10 AI generations per hour per user, shared with `POST /flashcards/sets` (counted only once its checks pass) | `question/handler_test`, `server/questions_test` |
 | GET | `/api/v1/questions?workbenchId=` | member | 300 per minute per user | `question/handler_test` |
 | PATCH | `/api/v1/questions/:id` | editor | 300 per minute per user | `question/handler_test`, `server/questions_test` |
 | DELETE | `/api/v1/questions/:id` | editor | 300 per minute per user | `question/handler_test`, `server/questions_test` |
@@ -503,6 +538,14 @@ Besides the tests that "Tests" lists (under `internal/`),
 | POST | `/api/v1/quizzes/:id/attempts` | member | 300 per minute, and 60 attempts per hour, per user (counted only once the quiz is found) | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
 | GET | `/api/v1/quizzes/:id/attempts?all=&limit=&offset=` | member: their own (`all=true`: editor) | 300 per minute per user | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
 | GET | `/api/v1/quizzes/:id/attempts/:attemptId` | member: their own (anyone's: editor) | 300 per minute per user | `quiz/attempt_test`, `quiz/handler_test`, `quiz/queries_test`, `server/attempts_test` |
+| POST | `/api/v1/flashcards/sets` | editor | 300 per minute, and 10 AI generations per hour per user, shared with `POST /questions` (counted only once its checks pass) | `flashcard/service_test`, `flashcard/handler_test`, `server/flashcards_test` |
+| GET | `/api/v1/flashcards/sets?workspaceId=` | member | 300 per minute per user | `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
+| GET | `/api/v1/flashcards/sets/:id` | member | 300 per minute per user | `flashcard/handler_test`, `server/flashcards_test` |
+| PATCH | `/api/v1/flashcards/sets/:id` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `server/flashcards_test` |
+| DELETE | `/api/v1/flashcards/sets/:id` | editor | 300 per minute per user | `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
+| POST | `/api/v1/flashcards/sets/:id/cards` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
+| PATCH | `/api/v1/flashcards/cards/:id` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
+| DELETE | `/api/v1/flashcards/cards/:id` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

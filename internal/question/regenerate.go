@@ -9,6 +9,7 @@ import (
 
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aierr"
+	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/workspace"
@@ -45,7 +46,7 @@ func (s *Service) Regenerate(ctx context.Context, userID, id int64, req Regenera
 
 	unlock, ok, err := s.locks.Lock(ctx, regenerationLockKey(id), regenerationLockTTL)
 	if err != nil {
-		return QuestionResponse{}, lockUnavailable(fmt.Errorf("lock question %d: %w", id, err))
+		return QuestionResponse{}, aigen.LockUnavailable(fmt.Errorf("lock question %d: %w", id, err))
 	}
 	if !ok {
 		return QuestionResponse{}, response.Conflict("This question is already being regenerated")
@@ -63,7 +64,7 @@ func (s *Service) Regenerate(ctx context.Context, userID, id int64, req Regenera
 	start := time.Now()
 	aiCtx, cancel := context.WithTimeout(ctx, generateBudget)
 	defer cancel()
-	refs, err := s.copies(aiCtx, files)
+	refs, err := aigen.Copies(aiCtx, s.files, files, s.logger)
 	if err != nil {
 		return QuestionResponse{}, aierr.Map(ctx, s.logger, err)
 	}
@@ -84,7 +85,7 @@ func (s *Service) Regenerate(ctx context.Context, userID, id int64, req Regenera
 	// keeps a copy of its question (migration 00010).
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancelSave()
-	updated, err := s.repo.Replace(saveCtx, id, userID, old.UpdatedAt, o.questions[0])
+	updated, err := s.repo.Replace(saveCtx, id, userID, old.UpdatedAt, o.round.Items[0])
 	switch {
 	case errors.Is(err, ErrNotFound):
 		err = s.whyNotReplaced(saveCtx, userID, id)
@@ -143,7 +144,8 @@ func (s *Service) whyNotReplaced(ctx context.Context, userID, id int64) error {
 // and its workbench, how many files the AI read, how it went, and its time.
 // Never a text: not the old question, and not the new one.
 func (s *Service) logRegeneration(ctx context.Context, old db.GetQuestionForUserRow, files int, o outcome, start time.Time, err error) {
-	args := append([]any{"question_id", old.ID, "workbench_id", old.WorkbenchID, "files", files}, o.logArgs(start)...)
+	args := append([]any{"question_id", old.ID, "workbench_id", old.WorkbenchID, "files", files},
+		o.round.LogArgs(o.dropped, o.usage, start)...)
 	if err != nil {
 		s.logger.WarnContext(ctx, "question regeneration failed", append(args, "error_class", ai.ErrorClass(err))...)
 		return

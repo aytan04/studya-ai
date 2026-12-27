@@ -14,11 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"time"
 
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aierr"
+	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/pdfexport"
 	"github.com/aytan04/studya/internal/resource"
@@ -51,19 +51,8 @@ type Repository interface {
 	ListForExport(ctx context.Context, workbenchID int64, limit int) ([]db.ListQuestionsForExportRow, error)
 }
 
-// GeminiFiles gives a fresh Gemini copy of a resource's file:
-// resource.Service is one. Tests pass a fake.
-type GeminiFiles interface {
-	EnsureGeminiFile(ctx context.Context, res resource.Resource) (ai.FileRef, error)
-}
-
-const (
-	// maxFiles is the most files one generation reads. Each file goes to the
-	// AI whole, and the free tier limits the tokens per minute.
-	maxFiles = 10
-	// saveTimeout is the time for the save, after the AI has answered.
-	saveTimeout = 10 * time.Second
-)
+// saveTimeout is the time for the save, after the AI has answered.
+const saveTimeout = 10 * time.Second
 
 // Limits are the rate limits that the service counts itself, once a request
 // has passed its own checks (see ratelimit.Builder.ForUser). Each counts one
@@ -78,9 +67,9 @@ type Limits struct {
 // Service serves questions. Every method checks access first.
 type Service struct {
 	repo   Repository
-	files  GeminiFiles
+	files  aigen.GeminiFiles
 	gen    ai.Generator
-	locks  Locker
+	locks  aigen.Locker
 	limits Limits
 	logger *slog.Logger
 	// now is the clock, for the date in a PDF, and makePDF makes the PDF:
@@ -89,12 +78,13 @@ type Service struct {
 	makePDF func(context.Context, pdfexport.QuestionSet) ([]byte, error)
 }
 
-// NewService returns the service. gen is the AI model that every feature
-// shares (see ai.WithConcurrencyLimit); with a nil gen, Generate and
-// Regenerate answer 503.
-func NewService(repo Repository, files GeminiFiles, gen ai.Generator, locks Locker, limits Limits, logger *slog.Logger) *Service {
+// NewService returns the service. files makes the Gemini copies:
+// resource.Service. gen is the AI model that every feature shares (see
+// ai.WithConcurrencyLimit); with a nil gen, Generate and Regenerate answer
+// 503.
+func NewService(repo Repository, files aigen.GeminiFiles, gen ai.Generator, locks aigen.Locker, limits Limits, logger *slog.Logger) *Service {
 	if gen == nil {
-		gen = noModel{}
+		gen = aigen.NoModel{}
 	}
 	none := func(context.Context, int64) error { return nil }
 	if limits.Generate == nil {
@@ -120,12 +110,13 @@ func NewService(repo Repository, files GeminiFiles, gen ai.Generator, locks Lock
 //  1. The child-row check: 404 "Workbench not found", or 403.
 //  2. The linked files (usableFiles): none (400); some still pending or
 //     processing (409); the failed ones are left out, and none left (400),
-//     or more than maxFiles left (400).
-//  3. The workbench's lock (Locker): another generation of it runs (409). It
-//     stops a double click from asking the AI twice.
+//     or more than aigen.MaxFiles left (400).
+//  3. The workbench's lock (aigen.Locker): another generation of it runs
+//     (409). It stops a double click from asking the AI twice.
 //  4. The user's "ai-generate" rate limit (429). It comes after the lock, so
 //     a double click uses up one generation, not two.
-//  5. A fresh Gemini copy of each file (copies), copyWorkers at a time.
+//  5. A fresh Gemini copy of each file (aigen.Copies), aigen.CopyWorkers at
+//     a time.
 //  6. The AI's answer, and at most one retry (write). Each call waits for
 //     one of the server's few places for AI calls (ai.WithConcurrencyLimit).
 //
@@ -148,7 +139,7 @@ func (s *Service) Generate(ctx context.Context, userID int64, req GenerateReques
 
 	unlock, ok, err := s.locks.Lock(ctx, generationLockKey(w.ID), generationLockTTL)
 	if err != nil {
-		return GenerateResponse{}, lockUnavailable(fmt.Errorf("lock workbench %d: %w", w.ID, err))
+		return GenerateResponse{}, aigen.LockUnavailable(fmt.Errorf("lock workbench %d: %w", w.ID, err))
 	}
 	if !ok {
 		return GenerateResponse{}, response.Conflict("Questions are already being generated for this workbench")
@@ -167,7 +158,7 @@ func (s *Service) Generate(ctx context.Context, userID int64, req GenerateReques
 	start := time.Now()
 	aiCtx, cancel := context.WithTimeout(ctx, generateBudget)
 	defer cancel()
-	refs, err := s.copies(aiCtx, files)
+	refs, err := aigen.Copies(aiCtx, s.files, files, s.logger)
 	if err != nil {
 		return GenerateResponse{}, aierr.Map(ctx, s.logger, err)
 	}
@@ -184,7 +175,7 @@ func (s *Service) Generate(ctx context.Context, userID int64, req GenerateReques
 	// its own, so a client that has gone away finds the questions later.
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancelSave()
-	rows, err := s.repo.CreateMany(saveCtx, w.ID, w.WorkspaceID, userID, o.questions)
+	rows, err := s.repo.CreateMany(saveCtx, w.ID, w.WorkspaceID, userID, o.round.Items)
 	if err != nil {
 		s.logGeneration(ctx, w.ID, len(refs), p, o, 0, start, err)
 		return GenerateResponse{}, workbenchNotFound(fmt.Errorf("save the questions of workbench %d: %w", w.ID, err))
@@ -277,48 +268,29 @@ func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 	return nil
 }
 
-// usableFiles returns the linked files that the AI reads: those whose
-// processing is over, without the failed ones (their file could not be
-// read). Images ('skipped') are read by the AI as they are.
+// linkedFiles are the 400s for the files of a workbench that the AI cannot
+// read (see aigen.UsableFiles).
+var linkedFiles = aigen.FileMessages{
+	None:       "Link at least one resource to this workbench first",
+	Unreadable: "None of the linked files could be read",
+	TooMany:    fmt.Sprintf("Question generation uses at most %d files. Unlink some files first.", aigen.MaxFiles),
+}
+
+// usableFiles returns the linked files of the workbench that the AI reads:
+// those whose processing is over, without the failed ones (see
+// aigen.UsableFiles).
 func (s *Service) usableFiles(ctx context.Context, workbenchID int64) ([]resource.Resource, error) {
 	files, err := s.repo.ListFilesForAI(ctx, workbenchID)
 	if err != nil {
 		return nil, fmt.Errorf("list the files of workbench %d: %w", workbenchID, err)
 	}
-	if len(files) == 0 {
-		return nil, response.BadRequest("Link at least one resource to this workbench first")
-	}
-	usable := make([]resource.Resource, 0, len(files))
-	for _, f := range files {
-		// The extraction_status values of the resources table.
-		switch f.ExtractionStatus {
-		case "pending", "processing":
-			return nil, response.Conflict("Some files are still being processed. Try again in a moment.")
-		case "failed":
-			continue
-		}
-		usable = append(usable, f)
-	}
-	if len(usable) == 0 {
-		return nil, noUsableFiles()
-	}
-	if len(usable) > maxFiles {
-		return nil, response.BadRequest(fmt.Sprintf("Question generation uses at most %d files. Unlink some files first.", maxFiles))
-	}
-	return usable, nil
+	return aigen.UsableFiles(files, linkedFiles)
 }
 
 // noUsableFiles is the 400 for a workbench whose linked files the AI cannot
 // read: all of them failed, or were left out.
 func noUsableFiles() error {
-	return response.BadRequest("None of the linked files could be read")
-}
-
-// lockUnavailable is the 503 for a lock that Redis cannot give, because it
-// does not answer. The lock fails closed, as the token blocklist does:
-// without it, two clicks could ask the AI twice.
-func lockUnavailable(err error) error {
-	return &response.AppError{Status: http.StatusServiceUnavailable, Message: "Service temporarily unavailable", Err: err}
+	return response.BadRequest(linkedFiles.Unreadable)
 }
 
 // workbenchFor is the child-row check of a workbench (see
@@ -363,16 +335,4 @@ func questionNotFound(err error) error {
 		return response.NotFound("Question not found")
 	}
 	return err
-}
-
-// noModel is the Generator of a server without an AI model: every call is
-// ai.ErrNotConfigured, as on ai.Gemini without a key.
-type noModel struct{}
-
-func (noModel) GenerateText(context.Context, ai.Request) (string, error) {
-	return "", ai.ErrNotConfigured
-}
-
-func (noModel) GenerateJSON(context.Context, ai.Request, *ai.Schema, any) error {
-	return ai.ErrNotConfigured
 }

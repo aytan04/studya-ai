@@ -352,6 +352,70 @@ func (q *Queries) ListResources(ctx context.Context, workspaceID int64) ([]ListR
 	return items, nil
 }
 
+const listResourcesForAI = `-- name: ListResourcesForAI :many
+SELECT r.id, r.workspace_id, r.file_path, r.mime_type, r.size_bytes, r.extraction_status,
+       r.gemini_file_name, r.gemini_file_uri, r.gemini_expires_at
+FROM resources r
+WHERE r.id = ANY($1::bigint[]) AND r.workspace_id = $2
+ORDER BY r.id
+`
+
+type ListResourcesForAIParams struct {
+	Ids         []int64 `json:"ids"`
+	WorkspaceID int64   `json:"workspaceId"`
+}
+
+type ListResourcesForAIRow struct {
+	ID               int64      `json:"id"`
+	WorkspaceID      int64      `json:"workspaceId"`
+	FilePath         string     `json:"filePath"`
+	MimeType         string     `json:"mimeType"`
+	SizeBytes        int64      `json:"sizeBytes"`
+	ExtractionStatus string     `json:"extractionStatus"`
+	GeminiFileName   *string    `json:"geminiFileName"`
+	GeminiFileUri    *string    `json:"geminiFileUri"`
+	GeminiExpiresAt  *time.Time `json:"geminiExpiresAt"`
+}
+
+// ListResourcesForAI lists the resources with these ids, of the workspace
+// only, with what an AI feature needs of each: its extraction status, its
+// file and its Gemini copy. It returns the columns of
+// GetResourceForProcessing, so each row converts to a resource.Resource for
+// EnsureGeminiFile. An id that does not exist, or that is another
+// workspace's, gives no row: so the number of rows tells whether every id
+// was right. Never send its rows to the client: file_path and the Gemini
+// copy are internal. It checks no membership: call workspace.Access.Require
+// first.
+func (q *Queries) ListResourcesForAI(ctx context.Context, arg ListResourcesForAIParams) ([]ListResourcesForAIRow, error) {
+	rows, err := q.db.Query(ctx, listResourcesForAI, arg.Ids, arg.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListResourcesForAIRow{}
+	for rows.Next() {
+		var i ListResourcesForAIRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.FilePath,
+			&i.MimeType,
+			&i.SizeBytes,
+			&i.ExtractionStatus,
+			&i.GeminiFileName,
+			&i.GeminiFileUri,
+			&i.GeminiExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listResourcesToProcess = `-- name: ListResourcesToProcess :many
 SELECT id FROM resources
 WHERE extraction_status = 'pending'

@@ -148,3 +148,19 @@ UPDATE resources
 SET gemini_file_name = sqlc.arg(gemini_file_name), gemini_file_uri = sqlc.arg(gemini_file_uri),
     gemini_expires_at = sqlc.arg(gemini_expires_at)
 WHERE id = sqlc.arg(id) AND gemini_file_name IS NOT DISTINCT FROM sqlc.narg(old_name);
+
+-- name: ListResourcesForAI :many
+-- ListResourcesForAI lists the resources with these ids, of the workspace
+-- only, with what an AI feature needs of each: its extraction status, its
+-- file and its Gemini copy. It returns the columns of
+-- GetResourceForProcessing, so each row converts to a resource.Resource for
+-- EnsureGeminiFile. An id that does not exist, or that is another
+-- workspace's, gives no row: so the number of rows tells whether every id
+-- was right. Never send its rows to the client: file_path and the Gemini
+-- copy are internal. It checks no membership: call workspace.Access.Require
+-- first.
+SELECT r.id, r.workspace_id, r.file_path, r.mime_type, r.size_bytes, r.extraction_status,
+       r.gemini_file_name, r.gemini_file_uri, r.gemini_expires_at
+FROM resources r
+WHERE r.id = ANY(sqlc.arg(ids)::bigint[]) AND r.workspace_id = sqlc.arg(workspace_id)
+ORDER BY r.id;

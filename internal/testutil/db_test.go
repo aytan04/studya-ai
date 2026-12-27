@@ -116,6 +116,7 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 		member := AddMember(t, pool, ws.ID, NewUser(t, pool).ID, "member")
 		question := NewQuestion(t, pool, wb.ID, "short_answer")
 		quiz := NewQuiz(t, pool, ws.ID, []int64{question.ID})
+		set := NewFlashcardSet(t, pool, ws.ID)
 		made = []row{
 			{"users", u.ID},
 			{"users", member.UserID},
@@ -126,6 +127,8 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 			{"questions", question.ID},
 			{"quizzes", quiz.ID},
 			{"quiz_attempts", NewAttempt(t, pool, quiz.ID, member.UserID).ID},
+			{"flashcard_sets", set.ID},
+			{"flashcards", NewFlashcard(t, pool, set.ID).ID},
 		}
 		for _, r := range made {
 			if n := count(t, pool, "SELECT count(*) FROM "+r.table+" WHERE id = $1", r.id); n != 1 {
@@ -366,6 +369,8 @@ func TestFactoriesFailOnARowTheDatabaseRefuses(t *testing.T) {
 			NewQuiz(tb, tx, NewWorkspace(tb, tx, NewUser(tb, tx).ID).ID, []int64{-1})
 		}},
 		{"testutil.NewAttempt", func(tb testing.TB, tx pgx.Tx) { NewAttempt(tb, tx, -1, NewUser(tb, tx).ID) }},
+		{"testutil.NewFlashcardSet", func(tb testing.TB, tx pgx.Tx) { NewFlashcardSet(tb, tx, -1) }},
+		{"testutil.NewFlashcard", func(tb testing.TB, tx pgx.Tx) { NewFlashcard(tb, tx, -1) }},
 		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { NewAttemptAnswer(tb, tx, -1, -1) }}, // no such question
 		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { // no such attempt
 			u := NewUser(tb, tx)
@@ -379,5 +384,28 @@ func TestFactoriesFailOnARowTheDatabaseRefuses(t *testing.T) {
 				t.Errorf("failed %v with %q; want a failure of %s", f.failed, f.message, tt.factory)
 			}
 		})
+	}
+}
+
+// A set and its cards, as the app reads them: each card at the end of the
+// set when it is made, from position 0, with a front of its own; a change
+// function may put one elsewhere.
+func TestFlashcardFactories(t *testing.T) {
+	tx := Tx(t)
+	q := db.New(tx)
+	ws := NewWorkspace(t, tx, NewUser(t, tx).ID)
+	set := NewFlashcardSet(t, tx, ws.ID)
+	if set.Title != "Cell parts" || set.Description != "" || set.CreatedByID != nil || set.WorkspaceID != ws.ID ||
+		set.CreatedAt.IsZero() || set.UpdatedAt.IsZero() {
+		t.Errorf("the set: %+v", set)
+	}
+	first, second := NewFlashcard(t, tx, set.ID), NewFlashcard(t, tx, set.ID)
+	moved := NewFlashcard(t, tx, set.ID, func(c *db.Flashcard) { c.Position, c.Front, c.Back = 0, "Mitosis", "Cell division into two." })
+	if first.Position != 0 || second.Position != 1 || first.Front == second.Front || first.Back == "" || moved.Front != "Mitosis" {
+		t.Errorf("the cards: %+v, %+v, %+v", first, second, moved)
+	}
+	cards, err := q.ListFlashcards(context.Background(), set.ID)
+	if err != nil || len(cards) != 3 || cards[0].ID != first.ID || cards[1].ID != moved.ID || cards[2].ID != second.ID {
+		t.Errorf("ListFlashcards: %+v, %v; want the first, the moved one (both at 0), then the second", cards, err)
 	}
 }

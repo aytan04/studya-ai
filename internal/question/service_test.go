@@ -15,6 +15,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aierr"
 	"github.com/aytan04/studya/internal/ai/aitest"
+	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/workbench"
@@ -410,7 +411,7 @@ func TestGenerateWhenTheRetryFails(t *testing.T) {
 func TestGenerateSkipsTheRetryWithoutTime(t *testing.T) {
 	st := newSvcTest(t)
 	st.answers(aitest.Answer{Text: answerOf(goodQuestions(1, 4))})
-	ctx, cancel := context.WithTimeout(context.Background(), minRetryTime/2)
+	ctx, cancel := context.WithTimeout(context.Background(), aigen.MinRetryTime/2)
 	defer cancel()
 	got, err := st.svc.Generate(ctx, editor, GenerateRequest{WorkbenchID: bench})
 	if err != nil || got.Created != 4 {
@@ -717,8 +718,8 @@ func TestGenerateMakesThreeCopiesAtATime(t *testing.T) {
 	if _, err := st.generate(editor, GenerateRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	if st.files.most != copyWorkers {
-		t.Errorf("at most %d copies at the same time, want %d", st.files.most, copyWorkers)
+	if st.files.most != aigen.CopyWorkers {
+		t.Errorf("at most %d copies at the same time, want %d", st.files.most, aigen.CopyWorkers)
 	}
 	var want []ai.FileRef
 	for _, f := range files {
