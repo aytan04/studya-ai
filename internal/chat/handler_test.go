@@ -235,6 +235,7 @@ func TestGetTakesAPage(t *testing.T) {
 		{"?limit=1&before=7", 7, 2, http.StatusOK, "", ""},
 		{"?limit=100", math.MaxInt64, 101, http.StatusOK, "", ""},
 		{"?limit=101", 0, 0, http.StatusBadRequest, "limit", ""},
+		{"?limit=500", 0, 0, http.StatusBadRequest, "limit", ""},
 		{"?limit=-1", 0, 0, http.StatusBadRequest, "limit", ""},
 		{"?before=-1", 0, 0, http.StatusBadRequest, "before", ""},
 		{"?limit=ten", 0, 0, http.StatusBadRequest, "", "Invalid number in the request"},

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/testutil"
@@ -336,6 +338,12 @@ func TestTheMessageSizeLimit(t *testing.T) {
 	if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
 		t.Errorf("a message of 16 KB + 1: %v, want a close with 1009", err)
 	}
+	// The spec's 20 KB, on a socket of its own: 1009 too.
+	second, _ := st.open(8)
+	send(t, second, head+strings.Repeat("x", 20<<10)+tail)
+	if _, _, err := second.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+		t.Errorf("a message of 20 KB: %v, want a close with 1009", err)
+	}
 }
 
 // fakeClock is a clock that moves only when the test moves it.
@@ -405,20 +413,78 @@ func TestEveryMessageCountsTowardTheLimit(t *testing.T) {
 	}
 }
 
+// The spec's flood, with no time passing: of 11 messages, the 11th gets
+// chat:error; 3 more close the socket with 1008. (The third message over
+// the limit closes it, so the 12th may still get its chat:error first.)
+func TestAFloodIsClosed(t *testing.T) {
+	st := newSocketTest(t)
+	st.h.now = (&fakeClock{now: time.Now()}).Now
+	conn, _ := st.open(7)
+	for i := range 11 {
+		send(t, conn, fmt.Sprintf(`{"event":"system:ping","id":"%d"}`, i))
+	}
+	for i := range 10 {
+		if e := read(t, conn); e.Event != EventPong {
+			t.Fatalf("message %d: %s", i+1, e.raw)
+		}
+	}
+	if got := errorOf(t, read(t, conn)); got != "Too many messages, slow down" {
+		t.Fatalf("message 11: %q, want Too many messages, slow down", got)
+	}
+	for range 3 {
+		send(t, conn, `{"event":"system:ping"}`)
+	}
+	before := wantClose(t, conn, websocket.StatusPolicyViolation, "too many messages")
+	for _, msg := range before {
+		if !strings.Contains(msg, "Too many messages, slow down") {
+			t.Errorf("before the close: %s, want only chat:error", msg)
+		}
+	}
+}
+
+// With the default limit, WS_MAX_CONNS_PER_USER=5, a user's 6th socket is
+// closed with 4429, and the 5 others stay open.
+func TestTheSixthSocketOfAUser(t *testing.T) {
+	st := newSocketTest(t) // NewHub(0, 0): the defaults, 5 and 1000
+	var open []*websocket.Conn
+	for range 5 {
+		conn, _ := st.open(7)
+		open = append(open, conn)
+	}
+	p, _ := st.principal(7)
+	sixth, _, err := st.dial("?ticket="+st.ticket(p), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantClose(t, sixth, 4429, "too many connections")
+	for i, conn := range open {
+		send(t, conn, `{"event":"system:ping","id":"still"}`)
+		if e := read(t, conn); e.Event != EventPong || e.ID != "still" {
+			t.Errorf("socket %d after the 6th: %s", i+1, e.raw)
+		}
+	}
+}
+
 // A client that does not read what the server sends lets the messages pile
 // up: once sendBuffer wait, the socket closes with 1008 "slow consumer".
 func TestASlowConsumerIsClosed(t *testing.T) {
 	st := newSocketTest(t)
 	conn, _ := st.open(7)
 	conn.SetReadLimit(1 << 20) // the client's own limit, not the server's
+	// 500 calls of 60 KB: 30 MB, more than the connection holds, so the
+	// queue fills up. (100 small ones may all fit in the connection.)
 	big := strings.Repeat("x", 60000)
 	sent := 0
+	start := time.Now()
 	for range 500 {
 		n, err := st.hub.SendToUser(7, "test:big", big)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sent += n
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("500 SendToUser calls took %v: Send must never wait for a slow client", took)
 	}
 	if sent >= 500 {
 		t.Fatalf("all %d messages were taken, want the queue to fill up", sent)
@@ -561,7 +627,8 @@ func TestKeepAlive(t *testing.T) {
 // and the frontend gets a new ticket.
 func TestTheTokenExpires(t *testing.T) {
 	st := newSocketTest(t)
-	ticket := st.ticket(auth.Principal{UserID: 7, JTI: "jti-short", ExpiresAt: time.Now().Add(300 * time.Millisecond)})
+	expiresAt := time.Now().Add(time.Second)
+	ticket := st.ticket(auth.Principal{UserID: 7, JTI: "jti-short", ExpiresAt: expiresAt})
 	conn, _, err := st.dial("?ticket="+ticket, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -570,6 +637,9 @@ func TestTheTokenExpires(t *testing.T) {
 		t.Fatal(e.raw)
 	}
 	wantClose(t, conn, CodeUnauthorized, "token expired")
+	if late := time.Since(expiresAt); late < -50*time.Millisecond || late > 2*time.Second {
+		t.Errorf("closed %v after the token expired, want right at it (1 s after the start)", late)
+	}
 }
 
 // Every SessionCheck the socket asks the blocklist: a logout closes it with
@@ -581,10 +651,15 @@ func TestTheSessionChecks(t *testing.T) {
 		conn, p := st.open(7)
 		send(t, conn, `{"event":"system:ping"}`)
 		read(t, conn) // still open after a check or two
+		revokedAt := time.Now()
 		if err := st.blocks.Revoke(context.Background(), p.JTI, p.ExpiresAt); err != nil {
 			t.Fatal(err)
 		}
 		wantClose(t, conn, CodeUnauthorized, "logged out")
+		// A check every 100 ms: about 200 ms at most, 1 s for a slow machine.
+		if took := time.Since(revokedAt); took > time.Second {
+			t.Errorf("closed %v after the logout, want within about 200 ms", took)
+		}
 	})
 	t.Run("Redis down", func(t *testing.T) {
 		st := newSocketTest(t, short)
@@ -597,6 +672,7 @@ func TestTheSessionChecks(t *testing.T) {
 // CloseAll closes every socket with its code, and Wait returns once all
 // have ended; a socket opened after is refused with the same code.
 func TestCloseAll(t *testing.T) {
+	check := testutil.GoroutineCheck(t, "github.com/aytan04/studya/internal/ws")
 	st := newSocketTest(t)
 	a, _ := st.open(1)
 	b, _ := st.open(2)
@@ -614,6 +690,7 @@ func TestCloseAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantClose(t, late, websocket.StatusGoingAway, "server restarting")
+	check() // no goroutine of the sockets is left
 }
 
 // SendToUser reaches every socket of the user, and nobody else's. Data
@@ -691,6 +768,48 @@ func TestAHandlersContextEndsWithTheSocket(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
 		t.Error("the handler's context did not end with the socket")
+	}
+}
+
+// The socket outlives the request's own context: a deadline that a
+// middleware gives every request must not end the socket's work (the
+// handlers' context) when it passes. Here it is 100 ms.
+func TestARequestDeadlineDoesNotEndTheSocket(t *testing.T) {
+	got := make(chan context.Context, 1)
+	st := newSocketTest(t, func(d *Deps) {
+		d.Handlers["test:keep"] = func(ctx context.Context, c *Client, m Message) {
+			got <- ctx
+			c.Reply(m, "test:kept", nil)
+		}
+	})
+	r := gin.New()
+	r.GET("/chat", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 100*time.Millisecond)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}, st.h.Connect)
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+	p, _ := st.principal(7)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/chat?ticket="+st.ticket(p),
+		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {testOrigin}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	if e := read(t, conn); e.Event != EventReady {
+		t.Fatalf("first event %s", e.raw)
+	}
+	time.Sleep(300 * time.Millisecond) // past the request's deadline
+	send(t, conn, `{"event":"test:keep","id":"k"}`)
+	if e := read(t, conn); e.Event != "test:kept" || e.ID != "k" {
+		t.Fatalf("after the deadline: %s", e.raw)
+	}
+	if hctx := <-got; hctx.Err() != nil {
+		t.Errorf("the handler's context ended with the request's deadline: %v", hctx.Err())
 	}
 }
 
