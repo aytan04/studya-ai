@@ -385,14 +385,15 @@ func TestAnswerFailures(t *testing.T) {
 			ai.RateLimitError(17 * time.Second), 60},
 		{"unavailable", "failed", "unavailable", "unavailable", "The AI service is not available. Try again later.",
 			fmt.Errorf("%w: 503", ai.ErrUnavailable), 0},
-		{"timeout", "failed", "timeout", "timeout", "The AI took too long to answer. Please try again.",
+		{"timeout", "failed", "timeout", "timeout", "The AI took too long. Try a shorter question.",
 			fmt.Errorf("%w: %w", ai.ErrUnavailable, context.DeadlineExceeded), 0},
-		{"unusable", "failed", "invalid_output", "invalid_output", "The AI returned an unusable answer. Please try again.",
+		{"unusable", "failed", "invalid_output", "invalid_output", "The AI could not answer this. Try asking in another way.",
 			fmt.Errorf("%w: finish reason SAFETY", ai.ErrInvalidOutput), 0},
 		{"cut", "failed", "truncated", "truncated", "The answer was too long, so it was cut off.",
 			fmt.Errorf("%w (finish reason MAX_TOKENS)", ai.ErrTruncated), 0},
 		{"no key", "failed", "not_configured", "not_configured", "AI is not configured on this server.", ai.ErrNotConfigured, 0},
 		{"a key that Gemini refuses", "failed", "unavailable", "unavailable", "The AI service is not available. Try again later.", ai.ErrBadAPIKey, 0},
+		{"a model that Gemini does not know", "failed", "unavailable", "unavailable", "The AI service is not available. Try again later.", ai.ErrBadModel, 0},
 		{"refused by Gemini", "failed", "internal", "internal", "Something went wrong with this answer. Please try again.",
 			errors.New("Error 400, Message: Request contains an invalid argument."), 0},
 		{"the server stops", "stopped", "", "stopped", "The server is restarting, so the answer was stopped. Please send your message again.",
@@ -410,7 +411,7 @@ func TestAnswerFailures(t *testing.T) {
 				t.Errorf("the answer %+v, want %q, %q, the text that came", a, tc.status, tc.code)
 			}
 			e, ok := tt.out.last(ws.EventError)
-			if want := (AnswerErrorData{ChatID: tt.chatID, MessageID: a.ID, Code: tc.event, Message: tc.message, RetryAfter: tc.retry}); !ok ||
+			if want := (ws.ErrorData{ChatID: tt.chatID, MessageID: a.ID, Code: tc.event, Message: tc.message, RetryAfter: tc.retry}); !ok ||
 				e.ID != "r1" || e.Data != want {
 				t.Errorf("chat:error %+v, want id r1 and %+v", e, want)
 			}
@@ -560,7 +561,7 @@ func TestAnswerStoppedByTheServer(t *testing.T) {
 	if a.Content != "Cells " || a.Status != "stopped" || a.ErrorCode != "" {
 		t.Errorf("the answer %+v, want the first chunk, stopped, no error code", a)
 	}
-	if e, _ := tt.out.last(ws.EventError); e.Data.(AnswerErrorData).Code != "stopped" {
+	if e, _ := tt.out.last(ws.EventError); e.Data.(ws.ErrorData).Code != "stopped" {
 		t.Errorf("chat:error %+v, want code stopped", e)
 	}
 }
@@ -587,7 +588,7 @@ func TestStoppedBeforeTheAnswer(t *testing.T) {
 		t.Fatalf("messages %+v, want only the question", msgs)
 	}
 	e, _ := tt.out.last(ws.EventError)
-	if d := e.Data.(AnswerErrorData); e.ID != "r1" || d.Code != "stopped" || d.MessageID != 0 || d.ChatID != tt.chatID {
+	if d := e.Data.(ws.ErrorData); e.ID != "r1" || d.Code != "stopped" || d.MessageID != 0 || d.ChatID != tt.chatID {
 		t.Errorf("chat:error %+v, want stopped, without a messageId", e)
 	}
 	if len(tt.gen.Calls()) != 0 {
@@ -604,7 +605,7 @@ func TestAnswerWithoutARow(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _ := tt.out.last(ws.EventError)
-	if d := e.Data.(AnswerErrorData); d.Code != "internal" || d.MessageID != 0 {
+	if d := e.Data.(ws.ErrorData); d.Code != "internal" || d.MessageID != 0 {
 		t.Errorf("chat:error %+v, want internal, without a messageId", e)
 	}
 	if !strings.Contains(tt.logs.String(), `level=ERROR msg="chat answer failed"`) || !strings.Contains(tt.logs.String(), "connection refused") {
@@ -623,7 +624,7 @@ func TestAnswerPanics(t *testing.T) {
 	if a := tt.answerOf(t); a.Status != "failed" || a.ErrorCode != "internal" {
 		t.Errorf("the answer %+v, want failed, internal", a)
 	}
-	if e, _ := tt.out.last(ws.EventError); e.Data.(AnswerErrorData).Code != "internal" {
+	if e, _ := tt.out.last(ws.EventError); e.Data.(ws.ErrorData).Code != "internal" {
 		t.Errorf("chat:error %+v", e)
 	}
 	if !strings.Contains(tt.logs.String(), `msg="chat answer panicked"`) || !strings.Contains(tt.logs.String(), `panic="a bug in the stream" stack="goroutine `) {
@@ -765,7 +766,7 @@ func TestAnswerNotSaved(t *testing.T) {
 	if got := tt.out.names(); !slices.Equal(got, []string{EventUserMessage, EventChunk, EventChunk, EventChunk, ws.EventError}) {
 		t.Errorf("events %v", got)
 	}
-	if e, _ := tt.out.last(ws.EventError); e.Data.(AnswerErrorData).Code != "internal" {
+	if e, _ := tt.out.last(ws.EventError); e.Data.(ws.ErrorData).Code != "internal" {
 		t.Errorf("chat:error %+v", e)
 	}
 }

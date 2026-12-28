@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -87,9 +88,9 @@ func (c *Client) Reply(m Message, event string, data any) bool {
 	return c.Send(Event{Event: event, ID: m.ID, Data: data})
 }
 
-// Error answers m with chat:error {message: text}.
-func (c *Client) Error(m Message, text string) bool {
-	return c.Reply(m, EventError, errorData{Message: text})
+// Error answers m with chat:error, whose data is d.
+func (c *Client) Error(m Message, d ErrorData) bool {
+	return c.Reply(m, EventError, d)
 }
 
 // sendRaw queues an event that is JSON already (see Send).
@@ -187,16 +188,16 @@ func (c *Client) handle(typ websocket.MessageType, b []byte) {
 			c.stop(websocket.StatusPolicyViolation, reasonTooManyMessages)
 			return
 		}
-		c.Error(m, msgSlowDown)
+		c.Error(m, ErrorData{Code: CodeRateLimited, Message: msgSlowDown, RetryAfter: int(math.Ceil(slowDownWait.Seconds()))})
 		return
 	}
 	if !ok {
-		c.Error(m, MsgInvalid)
+		c.Error(m, ErrorData{Code: CodeInvalidMessage, Message: MsgInvalid})
 		return
 	}
 	h, found := c.handlers[m.Event]
 	if !found {
-		c.Error(m, msgUnknown)
+		c.Error(m, ErrorData{Code: CodeInvalidMessage, Message: msgUnknown})
 		return
 	}
 	h(c.ctx, c, m)

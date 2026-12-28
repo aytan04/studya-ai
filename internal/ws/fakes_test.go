@@ -290,6 +290,16 @@ func errorOf(t *testing.T, e received) string {
 	return d.Message
 }
 
+// codeOf is the code of a chat:error.
+func codeOf(t *testing.T, e received) string {
+	t.Helper()
+	var d ErrorData
+	if e.Event != EventError || json.Unmarshal(e.Data, &d) != nil {
+		t.Fatalf("got %s, want a chat:error", e.raw)
+	}
+	return d.Code
+}
+
 // eventually waits up to 5 seconds for ok.
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()

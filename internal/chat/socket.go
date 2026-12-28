@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/aytan04/studya/internal/ai/aierr"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/ws"
 )
@@ -45,8 +46,9 @@ type Runner interface {
 // it. Once begun, it has used the AI's quota anyway: stopping it would only
 // lose the answer.
 //
-// Data of the wrong shape is refused at once, with chat:error "Invalid
-// message". Every chat:error that refuses a message carries its id.
+// Data of the wrong shape is refused at once, with chat:error
+// invalid_message "Invalid message". Every chat:error that refuses a
+// message carries its id, and a code (see refusalOf).
 func SocketHandlers(t *Tutor, work Runner, logger *slog.Logger) ws.Handlers {
 	s := socket{tutor: t, work: work, logger: logger}
 	return ws.Handlers{
@@ -79,7 +81,7 @@ type editData struct {
 func (s socket) sendMessage(ctx context.Context, c *ws.Client, m ws.Message) {
 	var d sendData
 	if !decode(m.Data, &d) || d.ChatID <= 0 || d.Content == nil {
-		c.Error(m, ws.MsgInvalid)
+		c.Error(m, invalid)
 		return
 	}
 	userID, content := c.UserID, *d.Content
@@ -91,7 +93,7 @@ func (s socket) sendMessage(ctx context.Context, c *ws.Client, m ws.Message) {
 func (s socket) editMessage(ctx context.Context, c *ws.Client, m ws.Message) {
 	var d editData
 	if !decode(m.Data, &d) || d.ChatID <= 0 || d.MessageID <= 0 || d.Content == nil {
-		c.Error(m, ws.MsgInvalid)
+		c.Error(m, invalid)
 		return
 	}
 	userID, content := c.UserID, *d.Content
@@ -110,7 +112,7 @@ func (s socket) start(ctx context.Context, c *ws.Client, m ws.Message, chatID in
 			if r := recover(); r != nil {
 				s.logger.ErrorContext(ctx, "a chat message panicked", "chat_id", chatID, "user_id", c.UserID,
 					"request_id", response.RequestIDFrom(ctx), "panic", r, "stack", string(debug.Stack()))
-				c.Reply(m, ws.EventError, RefusalData{ChatID: chatID, Message: response.Internal(nil).Message})
+				c.Error(m, ws.ErrorData{ChatID: chatID, Code: codeInternal, Message: response.Internal(nil).Message})
 			}
 		}()
 		if err := work(ctx); err != nil {
@@ -118,21 +120,47 @@ func (s socket) start(ctx context.Context, c *ws.Client, m ws.Message, chatID in
 		}
 	})
 	if !started {
-		c.Reply(m, ws.EventError, RefusalData{ChatID: chatID, Message: msgRestarting})
+		c.Error(m, ws.ErrorData{ChatID: chatID, Code: aierr.CodeUnavailable, Message: msgRestarting})
 	}
 }
 
-// refuse answers m with the chat:error of err: the message of an error that
-// the client may read (not found, busy, too many messages, with
-// retryAfter), and the 500's "Internal server error" for any other, whose
-// cause goes to the log.
+// invalid is the chat:error of data of the wrong shape.
+var invalid = ws.ErrorData{Code: ws.CodeInvalidMessage, Message: ws.MsgInvalid}
+
+// refuse answers m with the chat:error of err, which refused the message
+// (see refusalOf). A refusal that is the server's fault (a 5xx) goes to the
+// log, with its cause.
 func (s socket) refuse(ctx context.Context, c *ws.Client, m ws.Message, chatID int64, err error) {
 	e := response.FromError(err)
 	if e.Status >= http.StatusInternalServerError {
 		s.logger.ErrorContext(ctx, "a chat message could not be served", "chat_id", chatID, "user_id", c.UserID,
 			"request_id", response.RequestIDFrom(ctx), "error", err)
 	}
-	c.Reply(m, ws.EventError, RefusalData{ChatID: chatID, Message: e.Message, RetryAfter: seconds(e.RetryAfter)})
+	c.Error(m, refusalOf(chatID, e))
+}
+
+// refusalOf is the chat:error of a message that the tutor refused, by the
+// status of its error: 400 invalid_message, 404 not_found, 409 busy, 429
+// rate_limited (in the words of the AI's own limit, with the wait), 503
+// unavailable, and for any other internal, with the 500's "Internal server
+// error", which tells nothing of the cause.
+func refusalOf(chatID int64, e *response.AppError) ws.ErrorData {
+	d := ws.ErrorData{ChatID: chatID, Message: e.Message}
+	switch e.Status {
+	case http.StatusBadRequest:
+		d.Code = ws.CodeInvalidMessage
+	case http.StatusNotFound:
+		d.Code = codeNotFound
+	case http.StatusConflict:
+		d.Code = codeBusy
+	case http.StatusTooManyRequests:
+		d.Code, d.Message, d.RetryAfter = aierr.CodeRateLimited, aierr.MsgRateLimited, seconds(e.RetryAfter)
+	case http.StatusServiceUnavailable:
+		d.Code = aierr.CodeUnavailable
+	default:
+		d.Code = codeInternal
+	}
+	return d
 }
 
 // decode reads the data of a message, a JSON object, into v. It refuses

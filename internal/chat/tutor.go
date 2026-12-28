@@ -87,24 +87,24 @@ const (
 	msgNoMessage = "Message not found"
 )
 
-// The codes of an answer that failed: its error_code (migration 00011), and
-// the code of its chat:error. A stopped answer has no error_code:
-// codeStopped is only for chat:error.
+// The codes of chat:error (README.md) that package chat gives itself. The
+// AI's own (rate_limited, unavailable, not_configured, invalid_output,
+// timeout) come from package aierr, with their messages, and
+// invalid_message from package ws. A failed answer keeps its code as its
+// error_code (migration 00011); a stopped one keeps none: codeStopped is
+// only for chat:error.
 const (
-	codeRateLimited   = "rate_limited"
-	codeUnavailable   = "unavailable"
-	codeTimeout       = "timeout"
-	codeInvalidOutput = "invalid_output"
-	codeTruncated     = "truncated"
-	codeNotConfigured = "not_configured"
-	codeInternal      = "internal"
-	codeStopped       = "stopped"
+	codeNotFound  = "not_found"
+	codeBusy      = "busy"
+	codeTruncated = "truncated"
+	codeInternal  = "internal"
+	codeStopped   = "stopped"
 )
 
-// The messages of an answer's chat:error where aierr's, the AI features'
-// one table, do not fit a chat.
+// The messages of the chat:errors of an answer that package aierr does not
+// answer: one that is too long, the server's stop, and an error that is not
+// the AI's.
 const (
-	msgTimeout   = "The AI took too long to answer. Please try again."
 	msgTruncated = "The answer was too long, so it was cut off."
 	msgStopped   = "The server is restarting, so the answer was stopped. Please send your message again."
 	msgInternal  = "Something went wrong with this answer. Please try again."
@@ -440,7 +440,7 @@ func (t *Tutor) complete(ctx context.Context, j job, a db.Message, text string, 
 		// The answer reached the sockets, but is not saved: the chat went,
 		// or the user left its workspace, or the database failed.
 		err = fmt.Errorf("save the answer %d of chat %d: %w", a.ID, j.chat.ID, err)
-		t.send(j.userID, ws.EventError, j.requestID, AnswerErrorData{ChatID: j.chat.ID, MessageID: a.ID,
+		t.send(j.userID, ws.EventError, j.requestID, ws.ErrorData{ChatID: j.chat.ID, MessageID: a.ID,
 			Code: codeInternal, Message: msgInternal})
 		t.logAnswer(ctx, j, a.ID, l, statusFailed, codeInternal, err)
 		return
@@ -468,7 +468,7 @@ func (t *Tutor) fail(ctx context.Context, j job, a db.Message, text string, l an
 		t.logger.ErrorContext(ctx, "a chat answer that did not end well is not saved: the sweep at the next start marks it",
 			"chat_id", j.chat.ID, "message_id", a.ID, "error", serr)
 	}
-	t.send(j.userID, ws.EventError, j.requestID, AnswerErrorData{ChatID: j.chat.ID, MessageID: a.ID,
+	t.send(j.userID, ws.EventError, j.requestID, ws.ErrorData{ChatID: j.chat.ID, MessageID: a.ID,
 		Code: f.code, Message: f.message, RetryAfter: seconds(f.retryAfter)})
 	t.logAnswer(ctx, j, a.ID, l, f.status, f.code, err)
 }
@@ -479,47 +479,35 @@ func (t *Tutor) fail(ctx context.Context, j job, a db.Message, text string, l an
 // messageId.
 func (t *Tutor) failBefore(ctx context.Context, j job, l answerLog, err error) {
 	f := failureOf(ctx, t.logger, err)
-	t.send(j.userID, ws.EventError, j.requestID, AnswerErrorData{ChatID: j.chat.ID,
+	t.send(j.userID, ws.EventError, j.requestID, ws.ErrorData{ChatID: j.chat.ID,
 		Code: f.code, Message: f.message, RetryAfter: seconds(f.retryAfter)})
 	t.logAnswer(ctx, j, 0, l, f.status, f.code, err)
 }
 
-// answerFailure is how an answer ended badly: its status, its code (the
-// codes above), the message for the student, and the wait that a 429 asks
+// answerFailure is how an answer ended badly: its status, its code (see
+// failureOf), the message for the student, and the wait that a 429 asks
 // for.
 type answerFailure struct {
 	status, code, message string
 	retryAfter            time.Duration
 }
 
-// failureOf is how err, which ended an answer, ends it. The messages and
-// the waits are aierr's, but where a chat needs its own: a stop of the
-// server, an answer that is too long or was cut, a timeout, and any error
-// that is not the AI's.
+// failureOf is how err, which ended an answer, ends it. A stop of the
+// server, and an answer that is too long or was cut, are the chat's own.
+// Every error of the AI reads as package aierr says, in the one table of
+// the AI's errors, which the generation routes' answers come from too. Any
+// other error (the database, a bug) is "internal".
 func failureOf(ctx context.Context, logger *slog.Logger, err error) answerFailure {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return answerFailure{status: statusStopped, code: codeStopped, message: msgStopped}
 	case errors.Is(err, errTooLong), errors.Is(err, ai.ErrTruncated):
 		return answerFailure{status: statusFailed, code: codeTruncated, message: msgTruncated}
-	case errors.Is(err, context.DeadlineExceeded):
-		return answerFailure{status: statusFailed, code: codeTimeout, message: msgTimeout}
 	}
-	e := response.FromError(aierr.Map(ctx, logger, err))
-	f := answerFailure{status: statusFailed, message: e.Message, retryAfter: e.RetryAfter}
-	switch {
-	case errors.Is(err, ai.ErrRateLimited):
-		f.code = codeRateLimited
-	case errors.Is(err, ai.ErrNotConfigured):
-		f.code = codeNotConfigured
-	case errors.Is(err, ai.ErrInvalidOutput):
-		f.code = codeInvalidOutput
-	case errors.Is(err, ai.ErrUnavailable), errors.Is(err, ai.ErrBadAPIKey), errors.Is(err, ai.ErrBadModel):
-		f.code = codeUnavailable
-	default:
-		f.code, f.message = codeInternal, msgInternal
+	if e, ok := aierr.ForChat(ctx, logger, err); ok {
+		return answerFailure{status: statusFailed, code: e.Code, message: e.Message, retryAfter: e.RetryAfter}
 	}
-	return f
+	return answerFailure{status: statusFailed, code: codeInternal, message: msgInternal}
 }
 
 // send sends the event to every open socket of the user. A user with none

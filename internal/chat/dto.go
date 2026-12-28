@@ -137,7 +137,7 @@ func messageOf(m db.Message) MessageResponse {
 }
 
 // The data of the tutor's events on the WebSocket (see tutor.go and
-// README.md).
+// README.md). The data of chat:error is ws.ErrorData.
 
 // UserMessageData is chat:userMessage: the student's message, as it was
 // saved. After an edit, Edited is true, and every message after
@@ -166,26 +166,6 @@ type MessageData struct {
 	Message      MessageResponse `json:"message"`
 	SkippedFiles int             `json:"skippedFiles"`
 	ChatTitle    string          `json:"chatTitle,omitempty"`
-}
-
-// AnswerErrorData is the chat:error of an answer that failed, or that the
-// server's stop cut. MessageID is the answer (left out when no answer could
-// begin), Code says why (the error codes of tutor.go), Message is for the
-// student, and RetryAfter, for a 429, is how many seconds to wait.
-type AnswerErrorData struct {
-	ChatID     int64  `json:"chatId"`
-	MessageID  int64  `json:"messageId,omitempty"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	RetryAfter int    `json:"retryAfter,omitempty"`
-}
-
-// RefusalData is the chat:error that refuses a message before anything is
-// saved: why, and, for a 429, how many seconds to wait.
-type RefusalData struct {
-	ChatID     int64  `json:"chatId,omitempty"`
-	Message    string `json:"message"`
-	RetryAfter int    `json:"retryAfter,omitempty"`
 }
 
 // deref is the string s points to, and "" for nil.

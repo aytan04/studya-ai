@@ -132,12 +132,12 @@ func TestTheSocketThroughTheRouter(t *testing.T) {
 		`{"event":"chat:editMessage","id":"s1","data":{"chatId":12,"messageId":-40,"content":"What is a gene?"}}`,
 	} {
 		sendText(t, conn, msg)
-		if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s1" || string(e.Data) != `{"message":"Invalid message"}` {
+		if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s1" || string(e.Data) != `{"code":"invalid_message","message":"Invalid message"}` {
 			t.Errorf("%s: %+v, want chat:error Invalid message", msg, e)
 		}
 	}
 	sendText(t, conn, `{"event":"chat:sendMessage","id":"s2","data":{"chatId":12,"content":"What is a cell?"}}`)
-	if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s2" || string(e.Data) != `{"chatId":12,"message":"Internal server error"}` {
+	if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s2" || string(e.Data) != `{"chatId":12,"code":"internal","message":"Internal server error"}` {
 		t.Errorf("a panic of the tutor: %+v, want chat:error Internal server error", e)
 	}
 	if !strings.Contains(logs.String(), `msg="a chat message panicked" chat_id=12 user_id=42`) || !strings.Contains(logs.String(), `stack="goroutine `) {

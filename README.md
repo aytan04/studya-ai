@@ -307,15 +307,17 @@ GEMINI_API_KEY= go test ./...
 TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 ./...
 ```
 
-Three tests do call the real Gemini API, when you start them on purpose
-with `GEMINI_API_KEY` in the shell. Each uploads a tiny text file and
-deletes it again. The one in `internal/question` also asks the model for 3
-questions about it, and the one in `internal/flashcard` for 5 flashcards;
-each checks that all the model wrote follows the rules. Together they use
-3 uploads and 2 calls of the model, from the free tier.
+Four tests do call the real Gemini API, when you start them on purpose
+with `GEMINI_API_KEY` in the shell. Three of them upload a tiny text file
+and delete it again. The one in `internal/question` also asks the model for
+3 questions about it, and the one in `internal/flashcard` for 5 flashcards;
+each checks that all the model wrote follows the rules. The one in
+`internal/chat` asks the tutor "Say hello in one word", without a file, and
+checks that the answer streams and is saved. Together they use 3 uploads
+and 3 calls of the model, from the free tier.
 
 ```bash
-RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/ ./internal/flashcard/
+RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question/ ./internal/flashcard/ ./internal/chat/
 ```
 
 ### The race detector
@@ -662,34 +664,32 @@ The server sends `{"event", "id", "data"}`:
 | `chat:userMessage` | the student's message is saved | `{"chatId": 12, "message": {…}}`, after an edit also `"edited": true, "removedAfterId": 40` |
 | `chat:chunk` | the next piece of the AI's answer | `{"chatId": 12, "messageId": 41, "chunk": "Cells are "}` |
 | `chat:message` | the whole answer is saved | `{"chatId": 12, "message": {…}, "skippedFiles": 0}`, and `"chatTitle"` when the answer named the chat |
-| `chat:error` | a message that could not be served, or an answer that failed | `{"message": "..."}`, and more: see [The chat](#the-chat) |
+| `chat:error` | a message that could not be served, or an answer that failed | `{"chatId", "messageId", "code", "message", "retryAfter"}`: see [chat:error](#chaterror) |
 
 A `message` is a message as `GET /api/v1/chat/:id` sends it: `{id, role,
 content, status, errorCode, createdAt}`.
 
-The message of a `chat:error` that refuses a message as it comes is
-"Invalid message" (not JSON, no `event`, a binary message, or `data` of the
-wrong shape), "Unknown event", or "Too many messages, slow down". The socket
-stays open after it.
+A `chat:error` never closes the socket.
 
 ### The chat
 
 `chat:sendMessage {chatId, content}` asks the AI. These checks come first,
 in this order, and a message that fails one is not saved:
 
-1. `content`, trimmed: 1 to 4000 characters. Else "Message must be 1–4000
-   characters".
+1. `content`, trimmed: 1 to 4000 characters. Else `invalid_message`
+   "Message must be 1–4000 characters".
 2. The chat must be the student's own, in a workspace they are still in.
    Someone else's chat (the workspace's owner's too), a deleted one, and the
-   student's own in a workspace they have left are all "Chat not found".
-3. One answer per chat at a time: "Please wait for the current answer to
-   finish".
+   student's own in a workspace they have left are all `not_found` "Chat not
+   found".
+3. One answer per chat at a time: `busy` "Please wait for the current
+   answer to finish".
 4. The "ai-chat" limit: 30 messages an hour per user, apart from the 10 AI
-   generations. Past it: "Too many requests, try again later", with
-   `retryAfter`. It counts only the messages that passed 1 to 3.
+   generations. Past it: `rate_limited`, with `retryAfter` (up to 120
+   seconds: one message comes back every 2 minutes). It counts only the
+   messages that passed 1 to 3.
 
-These answer with `{"chatId": 12, "message": "...", "retryAfter": 42}`
-(`retryAfter` in seconds, only for a 429), and carry the message's `id`.
+These `chat:error`s carry the chat's `chatId` and the message's `id`.
 
 Then the server saves the message, and sends `chat:userMessage` to every
 socket of the student, so a second tab sees it too. It reads the
@@ -704,16 +704,14 @@ then `chat:message`. The first answer that ends well names a chat that is
 still "New chat" after its question (60 characters, "…" when cut).
 
 An answer that fails keeps the text that came, with its status "failed",
-and sends `{"chatId", "messageId", "code", "message", "retryAfter"}`. Its
-`code` is its `errorCode`: "rate_limited" (with `retryAfter`),
-"unavailable", "timeout", "invalid_output", "truncated" (the answer passed
-2048 tokens, or 20,000 characters), "not_configured" or "internal". The
-error of an answer that could not even begin has no `messageId`.
+and its code as its `errorCode`. Its `chat:error` carries the answer's
+`messageId`, but for an answer that could not even begin: its row was
+never made.
 
 `chat:editMessage {chatId, messageId, content}` changes one of the
 student's questions and asks again. It has the same checks, and also: the
-message must be a question of the student in this chat, else "Message not
-found". Then, in one transaction, the question changes and every message
+message must be a question of the student in this chat, else `not_found`
+"Message not found". Then, in one transaction, the question changes and every message
 after it is deleted; `chat:userMessage` says `"edited": true,
 "removedAfterId": <messageId>`: **the frontend removes every message after
 that one**, and a new answer comes, as for a new message.
@@ -727,13 +725,48 @@ written 5 seconds to end, and stops the rest: they are saved "stopped",
 with the text that came, and their sockets get a `chat:error` with the code
 "stopped". The sockets close after that.
 
+### chat:error
+
+Every error that the client gets is a `chat:error`, with a `code` for the
+frontend and a `message` for the student:
+
+```json
+{ "event": "chat:error", "id": "abc", "data": { "chatId": 12, "messageId": 41, "code": "unavailable", "message": "The AI service is not available. Try again later." } }
+```
+
+`id` is the id of the client's message that it answers. `chatId` is there
+when the error is about a chat, `messageId` when an answer was begun (its
+row exists, "failed" or "stopped"), and `retryAfter`, in seconds, only with
+`rate_limited`.
+
+| `code` | When | `message` |
+| --- | --- | --- |
+| `invalid_message` | not JSON, no `event` or an unknown one, a binary message, `data` of the wrong shape, a text of the wrong length | "Invalid message", "Unknown event", "Message must be 1–4000 characters" |
+| `not_found` | the chat, or the question to edit, is not the student's | "Chat not found", "Message not found" |
+| `busy` | the chat's answer is being written | "Please wait for the current answer to finish" |
+| `rate_limited` | the "ai-chat" limit, or Gemini's free tier (`retryAfter` 60); more than 10 messages in 10 seconds on one socket (`retryAfter` 1) | "The AI is busy right now (free limit reached). Try again in a minute.", "Too many messages, slow down" |
+| `unavailable` | the AI is down, or refuses the server's key or model; Redis is down; the server is restarting | "The AI service is not available. Try again later.", "Service temporarily unavailable", "The server is restarting. Please send your message again in a moment." |
+| `not_configured` | the server has no `GEMINI_API_KEY` | "AI is not configured on this server." |
+| `invalid_output` | the AI blocked its answer, or wrote nothing usable | "The AI could not answer this. Try asking in another way." |
+| `timeout` | the answer took too long (90 seconds of stream; 110 with the wait for a free AI place) | "The AI took too long. Try a shorter question." |
+| `truncated` | the answer passed 2048 tokens or 20,000 characters: its text is kept, cut | "The answer was too long, so it was cut off." |
+| `stopped` | the server stopped while the answer was being written | "The server is restarting, so the answer was stopped. Please send your message again." |
+| `internal` | a bug, or the database failed | "Internal server error", "Something went wrong with this answer. Please try again." |
+
+A failed answer keeps its code as its `errorCode`: `GET /api/v1/chat/:id`
+shows it. A stopped one keeps none (its `status` says "stopped"). One more
+`errorCode` comes only from the database: "interrupted", an answer that a
+server left half written when it crashed, which the next start marks. The
+codes and messages of the AI's errors come from the same table as the
+answers of the generation routes (`internal/ai/aierr`).
+
 ### Limits
 
 - A message may be 16 KB. A larger one closes the socket with 1009.
 - A client may send 10 messages at once, then 1 a second (10 per 10
-  seconds). A message over that gets `chat:error` "Too many messages, slow
-  down". The third time in the socket's life closes it with 1008 "too many
-  messages".
+  seconds). A message over that gets `chat:error` `rate_limited` "Too many
+  messages, slow down". The third time in the socket's life closes it with
+  1008 "too many messages".
 - A client that does not read what the server sends: when 64 messages wait
   for it, the socket closes with 1008 "slow consumer".
 - A student may send 30 messages an hour to the AI ("ai-chat"), and each

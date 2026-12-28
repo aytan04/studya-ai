@@ -300,8 +300,8 @@ func TestEvents(t *testing.T) {
 		{"an unknown event", `{"event":"chat:dance","id":"u1"}`, "u1", "Unknown event"},
 	} {
 		e := ask(tt.msg)
-		if got := errorOf(t, e); got != tt.want || e.ID != tt.id {
-			t.Errorf("%s: %s, want chat:error %q with id %q", tt.name, e.raw, tt.want, tt.id)
+		if got := errorOf(t, e); got != tt.want || e.ID != tt.id || codeOf(t, e) != "invalid_message" {
+			t.Errorf("%s: %s, want chat:error invalid_message %q with id %q", tt.name, e.raw, tt.want, tt.id)
 		}
 	}
 	clock.add(time.Second)
@@ -316,7 +316,7 @@ func TestEvents(t *testing.T) {
 	if e := ask(`{"event":"system:ping","id":"` + strings.Repeat("i", 64) + `"}`); e.Event != EventPong || len(e.ID) != 64 {
 		t.Errorf("an id of 64 characters: %s", e.raw)
 	}
-	if e := ask(`{"event":"chat:dance","id":"u2"}`); e.raw != `{"event":"chat:error","id":"u2","data":{"message":"Unknown event"}}` {
+	if e := ask(`{"event":"chat:dance","id":"u2"}`); e.raw != `{"event":"chat:error","id":"u2","data":{"code":"invalid_message","message":"Unknown event"}}` {
 		t.Errorf("an error as JSON: %s", e.raw)
 	}
 }
@@ -385,8 +385,8 @@ func TestTheMessageLimit(t *testing.T) {
 		}
 	}
 	send(t, conn, `{"event":"system:ping","id":"over1"}`)
-	if e := read(t, conn); errorOf(t, e) != "Too many messages, slow down" || e.ID != "over1" {
-		t.Errorf("message 11: %s, want chat:error Too many messages, slow down, with its id", e.raw)
+	if e := read(t, conn); e.raw != `{"event":"chat:error","id":"over1","data":{"code":"rate_limited","message":"Too many messages, slow down","retryAfter":1}}` {
+		t.Errorf("message 11: %s, want chat:error rate_limited, slow down, retryAfter 1, with its id", e.raw)
 	}
 	clock.add(time.Second) // one more token
 	send(t, conn, `{"event":"system:ping","id":"later"}`)

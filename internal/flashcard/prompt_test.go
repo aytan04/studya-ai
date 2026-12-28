@@ -31,11 +31,12 @@ func TestPromptGolden(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want, err := os.ReadFile(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("%v (run the test with -update to write it)", err)
 	}
-	if got != string(want) {
+	// Git on Windows may check the file out with CRLF line ends.
+	if want := strings.ReplaceAll(string(b), "\r\n", "\n"); got != want {
 		t.Errorf("the prompt is not the one in %s (run with -update if the change is meant):\n--- got\n%s\n--- want\n%s", path, got, want)
 	}
 }
