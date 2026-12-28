@@ -435,8 +435,13 @@ func TestMarkInterruptedWithPostgres(t *testing.T) {
 	ctx := context.Background()
 	chat := testutil.NewChat(t, tx, w.bench, w.member).ID
 	rateLimited := "rate_limited"
-	// now() is the transaction's start, a moment before these.
-	old, young := time.Now().Add(-3*time.Minute), time.Now().Add(-30*time.Second)
+	// The times come from the database's clock, which MarkInterrupted's now()
+	// reads: this machine's clock can be a minute off Docker's.
+	var now time.Time
+	if err := tx.QueryRow(ctx, "SELECT now()").Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	old, young := now.Add(-3*time.Minute), now.Add(-30*time.Second)
 	add := func(status string, code *string, at time.Time) int64 {
 		return testutil.NewMessage(t, tx, chat, func(m *db.Message) {
 			m.Role, m.Content, m.Status, m.ErrorCode, m.CreatedAt = "assistant", "", status, code, at

@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -25,8 +28,10 @@ var (
 )
 
 // Hub knows every open socket, by its user, and keeps the limits on how many
-// there are. Day 18 sends the AI's answers through it. It is safe for many
-// goroutines.
+// there are. The AI's answers go to the sockets through it (SendToUser), and
+// it runs the work that writes them (Go): work that outlives the socket
+// whose message started it, until the server stops (StopWork). It is safe
+// for many goroutines.
 type Hub struct {
 	mu         sync.Mutex
 	users      map[int64]map[*Client]struct{}
@@ -35,20 +40,35 @@ type Hub struct {
 	maxTotal   int
 	closing    bool          // CloseAll has run: Register refuses all
 	idle       chan struct{} // closed while no socket is registered
+
+	logger *slog.Logger
+	// The work that Go started: work counts it for StopWork's wait, and
+	// working says how many, which a WaitGroup cannot.
+	work     sync.WaitGroup
+	working  int
+	stopping bool               // StopWork has run: Go refuses new work
+	workCtx  context.Context    // the context of all the work; StopWork ends it
+	stopWork context.CancelFunc // ends workCtx
 }
 
 // NewHub makes a Hub that lets each user open maxPerUser sockets, and
 // everyone together maxTotal. A limit of 0 or less takes its default.
-func NewHub(maxPerUser, maxTotal int) *Hub {
+// logger gets the panics of the work (nil: they are not logged).
+func NewHub(maxPerUser, maxTotal int, logger *slog.Logger) *Hub {
 	if maxPerUser <= 0 {
 		maxPerUser = DefaultMaxConnsPerUser
 	}
 	if maxTotal <= 0 {
 		maxTotal = DefaultMaxConns
 	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	idle := make(chan struct{})
 	close(idle)
-	return &Hub{users: map[int64]map[*Client]struct{}{}, maxPerUser: maxPerUser, maxTotal: maxTotal, idle: idle}
+	workCtx, stopWork := context.WithCancel(context.Background())
+	return &Hub{users: map[int64]map[*Client]struct{}{}, maxPerUser: maxPerUser, maxTotal: maxTotal, idle: idle,
+		logger: logger, workCtx: workCtx, stopWork: stopWork}
 }
 
 // Register adds the client, unless that would pass a limit
@@ -95,11 +115,13 @@ func (h *Hub) Unregister(c *Client) {
 // SendToUser sends the event to every open socket of the user, and returns
 // how many it went to: 0 when the user has none open. It never waits: a
 // socket too slow to take it is closed (see Client.Send). The error is for
-// data that cannot be JSON, which then goes to nobody.
-func (h *Hub) SendToUser(userID int64, event string, data any) (int, error) {
-	b, err := encode(Event{Event: event, Data: data})
+// data that cannot be JSON, which then goes to nobody. The event's ID, when
+// it has one, goes to every socket: the one whose message it answers knows
+// it by it.
+func (h *Hub) SendToUser(userID int64, e Event) (int, error) {
+	b, err := encode(e)
 	if err != nil {
-		return 0, fmt.Errorf("encode %s for user %d: %w", event, userID, err)
+		return 0, fmt.Errorf("encode %s for user %d: %w", e.Event, userID, err)
 	}
 	sent := 0
 	for _, c := range h.clientsOf(userID) {
@@ -146,6 +168,93 @@ func (h *Hub) Wait(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Go runs f in a goroutine of its own: the work that a message starts, and
+// that must not hold the socket's reader, such as the AI's answer. f's
+// context has ctx's values (the socket's request id, for the logs), but it
+// does not end with ctx, nor with the socket: only when the server stops
+// (StopWork). So an answer goes on, and is saved, when the student closes
+// the tab. Go returns false, and f does not run, once StopWork has begun. A
+// panic in f is logged with its stack, and the server goes on.
+func (h *Hub) Go(ctx context.Context, f func(ctx context.Context)) bool {
+	h.mu.Lock()
+	if h.stopping {
+		h.mu.Unlock()
+		return false
+	}
+	h.working++
+	h.work.Add(1)
+	h.mu.Unlock()
+	workCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(h.workCtx, cancel)
+	go func() {
+		defer h.workDone()
+		defer cancel()
+		defer stop()
+		defer func() {
+			if r := recover(); r != nil {
+				h.logger.ErrorContext(workCtx, "websocket work panicked", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
+		f(workCtx)
+	}()
+	return true
+}
+
+// workDone counts one work of Go as ended.
+func (h *Hub) workDone() {
+	h.mu.Lock()
+	h.working--
+	h.mu.Unlock()
+	h.work.Done()
+}
+
+// Working is how many of the works that Go started still run.
+func (h *Hub) Working() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.working
+}
+
+// StopWork ends the work that Go started, when the server stops. From now
+// on Go refuses new work. The running work gets grace to end by itself;
+// then its context ends, and StopWork waits up to wait more for it to save
+// what it did. It returns how many were still running when grace was over
+// (0: every one ended by itself), and an error when some had not ended
+// after wait either. Call it before CloseAll, while the sockets can still
+// tell their users how the answers ended.
+func (h *Hub) StopWork(grace, wait time.Duration) (int, error) {
+	h.mu.Lock()
+	h.stopping = true
+	h.mu.Unlock()
+	if waitFor(&h.work, grace) {
+		return 0, nil
+	}
+	cut := h.Working()
+	h.stopWork()
+	if !waitFor(&h.work, wait) {
+		return cut, fmt.Errorf("%d of the hub's work had not ended %s after its context ended", h.Working(), wait)
+	}
+	return cut, nil
+}
+
+// waitFor waits up to d for wg, and reports whether it got to zero. Once d
+// is over, its goroutine still waits for wg, and ends with it.
+func waitFor(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
 	}
 }
 

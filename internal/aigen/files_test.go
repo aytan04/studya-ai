@@ -257,3 +257,40 @@ func TestStopsGeneration(t *testing.T) {
 		}
 	}
 }
+
+// CopiesOrSkip never stops: an error that would stop Copies leaves out only
+// its own file, the others are made, in the files' order, and it counts the
+// files it left out.
+func TestCopiesOrSkip(t *testing.T) {
+	f := &fakeFiles{errs: map[int64]error{
+		2: ai.ErrRateLimited,
+		4: fmt.Errorf("upload: %w", context.DeadlineExceeded),
+		5: resource.ErrNotFound,
+	}}
+	log, logs := logger()
+	refs, skipped := CopiesOrSkip(context.Background(), f, files(6), log)
+	if !slices.Equal(refs, refsOf(1, 3, 6)) || skipped != 3 {
+		t.Errorf("CopiesOrSkip = %v, %d; want 1, 3, 6 and 3 left out", refs, skipped)
+	}
+	if n := strings.Count(logs.String(), "a file is left out of the AI request"); n != 3 {
+		t.Errorf("%d warnings, want one for each file left out:\n%s", n, logs)
+	}
+	refs, skipped = CopiesOrSkip(context.Background(), f, nil, log)
+	if len(refs) != 0 || skipped != 0 {
+		t.Errorf("no files: %v, %d", refs, skipped)
+	}
+}
+
+// A ctx that ends while the copies are being made leaves out the ones not
+// made yet, and keeps the ones made.
+func TestCopiesOrSkipWithAnEndedContext(t *testing.T) {
+	f := &fakeFiles{delays: map[int64]time.Duration{2: 30 * time.Second}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	log, _ := logger()
+	start := time.Now()
+	refs, skipped := CopiesOrSkip(ctx, f, files(3), log)
+	if !slices.Equal(refs, refsOf(1, 3)) || skipped != 1 || time.Since(start) > 10*time.Second {
+		t.Errorf("CopiesOrSkip = %v, %d after %v; want 1 and 3, 1 left out, at once", refs, skipped, time.Since(start))
+	}
+}

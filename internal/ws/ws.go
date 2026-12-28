@@ -37,7 +37,6 @@ const (
 	reasonLoggedOut       = "logged out"
 	reasonSlowConsumer    = "slow consumer"
 	reasonTooManyMessages = "too many messages"
-	reasonServerError     = "server error"
 	// reasonMessageTooBig is only for the log: with 1009 the client gets
 	// coder/websocket's own reason, "read limited at 16385 bytes".
 	reasonMessageTooBig = "message too big"

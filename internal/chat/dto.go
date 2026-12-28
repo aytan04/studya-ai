@@ -106,14 +106,7 @@ func chatsOf(rows []db.ListChatsRow) []ChatResponse {
 func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetail {
 	messages := make([]MessageResponse, 0, len(page))
 	for _, m := range page {
-		messages = append(messages, MessageResponse{
-			ID:        m.ID,
-			Role:      m.Role,
-			Content:   m.Content,
-			Status:    m.Status,
-			ErrorCode: deref(m.ErrorCode),
-			CreatedAt: m.CreatedAt.UTC(),
-		})
+		messages = append(messages, messageOf(m))
 	}
 	return ChatDetail{
 		ChatResponse: ChatResponse{
@@ -128,6 +121,71 @@ func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetai
 		Messages: messages,
 		HasMore:  hasMore,
 	}
+}
+
+// messageOf is a message as the API sends it, in the routes and in the
+// events.
+func messageOf(m db.Message) MessageResponse {
+	return MessageResponse{
+		ID:        m.ID,
+		Role:      m.Role,
+		Content:   m.Content,
+		Status:    m.Status,
+		ErrorCode: deref(m.ErrorCode),
+		CreatedAt: m.CreatedAt.UTC(),
+	}
+}
+
+// The data of the tutor's events on the WebSocket (see tutor.go and
+// README.md).
+
+// UserMessageData is chat:userMessage: the student's message, as it was
+// saved. After an edit, Edited is true, and every message after
+// RemovedAfterID (the edited one) is gone: the frontend removes them.
+type UserMessageData struct {
+	ChatID         int64           `json:"chatId"`
+	Message        MessageResponse `json:"message"`
+	Edited         bool            `json:"edited,omitempty"`
+	RemovedAfterID int64           `json:"removedAfterId,omitempty"`
+}
+
+// ChunkData is chat:chunk: the next piece of the answer MessageID, as it
+// comes.
+type ChunkData struct {
+	ChatID    int64  `json:"chatId"`
+	MessageID int64  `json:"messageId"`
+	Chunk     string `json:"chunk"`
+}
+
+// MessageData is chat:message: the whole answer, as it was saved.
+// SkippedFiles is how many of the workbench's files the AI did not read:
+// still being read, failed, past the ten it reads, or without a Gemini
+// copy. ChatTitle is the chat's new title, when this answer named it.
+type MessageData struct {
+	ChatID       int64           `json:"chatId"`
+	Message      MessageResponse `json:"message"`
+	SkippedFiles int             `json:"skippedFiles"`
+	ChatTitle    string          `json:"chatTitle,omitempty"`
+}
+
+// AnswerErrorData is the chat:error of an answer that failed, or that the
+// server's stop cut. MessageID is the answer (left out when no answer could
+// begin), Code says why (the error codes of tutor.go), Message is for the
+// student, and RetryAfter, for a 429, is how many seconds to wait.
+type AnswerErrorData struct {
+	ChatID     int64  `json:"chatId"`
+	MessageID  int64  `json:"messageId,omitempty"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	RetryAfter int    `json:"retryAfter,omitempty"`
+}
+
+// RefusalData is the chat:error that refuses a message before anything is
+// saved: why, and, for a 429, how many seconds to wait.
+type RefusalData struct {
+	ChatID     int64  `json:"chatId,omitempty"`
+	Message    string `json:"message"`
+	RetryAfter int    `json:"retryAfter,omitempty"`
 }
 
 // deref is the string s points to, and "" for nil.

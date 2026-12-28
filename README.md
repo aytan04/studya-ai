@@ -585,7 +585,7 @@ Besides the tests that "Tests" lists (under `internal/`),
 | GET | `/api/v1/chat/:id?before=&limit=` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | DELETE | `/api/v1/chat/:id` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | POST | `/api/v1/chat/ws-ticket` | signed in | 300 per minute, and 30 tickets per minute, per user | `ws/ticket_test`, `ws/socket_test`, `server/socket_test` |
-| GET | `/chat` (the WebSocket) | a ticket or a token | 30 per minute per IP | `ws/socket_test`, `ws/message_test`, `server/socket_test` |
+| GET | `/chat` (the WebSocket) | a ticket or a token | 30 per minute per IP; its AI messages 30 per hour per user ("ai-chat") | `ws/socket_test`, `ws/message_test`, `ws/work_test`, `chat/tutor_test`, `server/socket_test`, `server/chat_ai_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by
@@ -599,9 +599,9 @@ error `{"success": false, "statusCode": 404, "message": "...", ...}`.
 The chat's messages, and the AI's answers, go over a WebSocket at
 `ws://localhost:3000/chat` (`wss://` behind HTTPS), outside `/api/v1`. It is
 a plain WebSocket, not Socket.IO: a browser opens it with its own
-`WebSocket`. For now it signs the user in and answers pings. Sending and
-editing a message come next: until then they answer `chat:error` "Not
-available yet".
+`WebSocket`. On it a student asks the AI tutor about the files of a
+workbench, and the answer comes back a piece at a time, as the AI writes
+it: see [The chat](#the-chat).
 
 ### Signing in
 
@@ -659,13 +659,73 @@ The server sends `{"event", "id", "data"}`:
 | --- | --- | --- |
 | `system:ready` | first, once the socket is signed in | `{"userId": 7, "serverTime": "2026-12-28T10:00:00Z"}` |
 | `system:pong` | the answer to `system:ping` | `{}` |
-| `chat:error` | a message that could not be served | `{"message": "..."}` |
+| `chat:userMessage` | the student's message is saved | `{"chatId": 12, "message": {…}}`, after an edit also `"edited": true, "removedAfterId": 40` |
+| `chat:chunk` | the next piece of the AI's answer | `{"chatId": 12, "messageId": 41, "chunk": "Cells are "}` |
+| `chat:message` | the whole answer is saved | `{"chatId": 12, "message": {…}, "skippedFiles": 0}`, and `"chatTitle"` when the answer named the chat |
+| `chat:error` | a message that could not be served, or an answer that failed | `{"message": "..."}`, and more: see [The chat](#the-chat) |
 
-The message of `chat:error` is "Invalid message" (not JSON, no `event`, or a
-binary message), "Unknown event", "Too many messages, slow down", or "Not
-available yet". The socket stays open after it. Later the server will also
-send `chat:userMessage`, `chat:chunk` (`{chatId, chunk}`: a piece of the
-AI's answer) and `chat:message`.
+A `message` is a message as `GET /api/v1/chat/:id` sends it: `{id, role,
+content, status, errorCode, createdAt}`.
+
+The message of a `chat:error` that refuses a message as it comes is
+"Invalid message" (not JSON, no `event`, a binary message, or `data` of the
+wrong shape), "Unknown event", or "Too many messages, slow down". The socket
+stays open after it.
+
+### The chat
+
+`chat:sendMessage {chatId, content}` asks the AI. These checks come first,
+in this order, and a message that fails one is not saved:
+
+1. `content`, trimmed: 1 to 4000 characters. Else "Message must be 1–4000
+   characters".
+2. The chat must be the student's own, in a workspace they are still in.
+   Someone else's chat (the workspace's owner's too), a deleted one, and the
+   student's own in a workspace they have left are all "Chat not found".
+3. One answer per chat at a time: "Please wait for the current answer to
+   finish".
+4. The "ai-chat" limit: 30 messages an hour per user, apart from the 10 AI
+   generations. Past it: "Too many requests, try again later", with
+   `retryAfter`. It counts only the messages that passed 1 to 3.
+
+These answer with `{"chatId": 12, "message": "...", "retryAfter": 42}`
+(`retryAfter` in seconds, only for a 429), and carry the message's `id`.
+
+Then the server saves the message, and sends `chat:userMessage` to every
+socket of the student, so a second tab sees it too. It reads the
+workbench's files: the ones that are ready, at most 10 (the lowest ids
+first). The others are left out, and counted in `skippedFiles`: still being
+read, failed, past the ten, or without a Gemini copy. A chat never fails
+for its files: without any, the AI says that it answers from general
+knowledge. The AI also reads the chat's last 20 messages before the
+question (only questions with their complete answers, at most 12,000
+characters), and answers in the student's language. The chunks follow,
+then `chat:message`. The first answer that ends well names a chat that is
+still "New chat" after its question (60 characters, "…" when cut).
+
+An answer that fails keeps the text that came, with its status "failed",
+and sends `{"chatId", "messageId", "code", "message", "retryAfter"}`. Its
+`code` is its `errorCode`: "rate_limited" (with `retryAfter`),
+"unavailable", "timeout", "invalid_output", "truncated" (the answer passed
+2048 tokens, or 20,000 characters), "not_configured" or "internal". The
+error of an answer that could not even begin has no `messageId`.
+
+`chat:editMessage {chatId, messageId, content}` changes one of the
+student's questions and asks again. It has the same checks, and also: the
+message must be a question of the student in this chat, else "Message not
+found". Then, in one transaction, the question changes and every message
+after it is deleted; `chat:userMessage` says `"edited": true,
+"removedAfterId": <messageId>`: **the frontend removes every message after
+that one**, and a new answer comes, as for a new message.
+
+The answer is written on the server's time, not the socket's: when the
+student closes the tab, it goes on, and is saved, so a reload shows it. It
+has used the AI's quota once begun, so stopping it would only lose it. When
+the server stops, it takes no new message ("The server is restarting.
+Please send your message again in a moment."), gives the answers being
+written 5 seconds to end, and stops the rest: they are saved "stopped",
+with the text that came, and their sockets get a `chat:error` with the code
+"stopped". The sockets close after that.
 
 ### Limits
 
@@ -676,6 +736,8 @@ AI's answer) and `chat:message`.
   messages".
 - A client that does not read what the server sends: when 64 messages wait
   for it, the socket closes with 1008 "slow consumer".
+- A student may send 30 messages an hour to the AI ("ai-chat"), and each
+  chat writes one answer at a time.
 - The server pings every 30 seconds. A client that does not answer within
   10 seconds is dropped, without a close frame: the browser sees 1006.
   Browsers answer pings by themselves.
@@ -692,7 +754,7 @@ AI's answer) and `chat:message`.
 | 1006 | (no close frame) | the connection was lost, or a ping got no answer: reconnect |
 | 1008 | slow consumer, too many messages | the client broke a limit |
 | 1009 | read limited at 16385 bytes | a message over 16 KB (the reason is coder/websocket's own) |
-| 1011 | try again later, server error | Redis is down, or a bug stopped the server's work for this socket: reconnect after a pause |
+| 1011 | try again later | Redis is down: reconnect after a pause |
 | 4401 | unauthorized, token expired, logged out | refresh the access token if it expired, get a new ticket, reconnect; after "logged out", sign out |
 | 4429 | too many connections | too many sockets are open: close one, or wait |
 

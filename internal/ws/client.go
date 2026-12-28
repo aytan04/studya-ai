@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -45,8 +44,8 @@ type Client struct {
 
 	send chan []byte // the messages that wait for the writer
 
-	// ctx ends when the socket ends. The handlers' work and the session
-	// checks run on it; a Read or a Write never does (see above).
+	// ctx ends when the socket ends. The handlers and the session checks
+	// run on it; a Read or a Write never does (see above).
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -58,43 +57,15 @@ type Client struct {
 	code   websocket.StatusCode
 	reason string
 
-	// work counts the goroutines that handlers started with Go: the socket
-	// leaves the hub only after they end.
-	work sync.WaitGroup
-
 	// The reader's own, so they need no lock.
 	limit   bucket
 	strikes int
 }
 
-// Context ends when the socket ends: Day 18's work for a message runs on it.
+// Context ends when the socket ends. Work that must outlive the socket,
+// such as an AI answer, runs on the hub's context instead (Hub.Go).
 func (c *Client) Context() context.Context {
 	return c.ctx
-}
-
-// Go runs f in a goroutine of its own, for a handler's work that takes
-// time, such as an AI answer: a handler runs in the reader, which reads
-// nothing else meanwhile. f gets the socket's context, which ends when the
-// socket ends. The socket leaves the hub only once f has returned, so the
-// server's shutdown (CloseAll, then Wait) waits for f too, while the
-// database is still open: f can still save what it was doing, on a context
-// of its own (context.WithoutCancel(ctx), with a timeout), since its ctx
-// has ended. A panic in f is logged with its stack, and closes the socket
-// with 1011: it does not stop the server. Call Go from a handler, or from
-// work that Go started.
-func (c *Client) Go(f func(ctx context.Context)) {
-	c.work.Add(1)
-	go func() {
-		defer c.work.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				c.logger.ErrorContext(c.ctx, "websocket work panicked",
-					"user_id", c.UserID, "panic", r, "stack", string(debug.Stack()))
-				c.stop(websocket.StatusInternalError, reasonServerError)
-			}
-		}()
-		f(c.ctx)
-	}()
 }
 
 // Send queues the event for the writer, and never waits. It returns false
@@ -178,7 +149,6 @@ func (c *Client) run() (websocket.StatusCode, string) {
 	default:
 		c.stop(0, "connection lost")
 	}
-	c.work.Wait() // the handlers' work, which sees ctx end and saves what it did
 	wg.Wait()
 	c.hub.Unregister(c)
 	_ = c.conn.CloseNow()
@@ -221,7 +191,7 @@ func (c *Client) handle(typ websocket.MessageType, b []byte) {
 		return
 	}
 	if !ok {
-		c.Error(m, msgInvalid)
+		c.Error(m, MsgInvalid)
 		return
 	}
 	h, found := c.handlers[m.Event]

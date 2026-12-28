@@ -15,7 +15,7 @@ type Rule struct {
 }
 
 // Every rate limit, in one place. No two may share a name, or they share their
-// counts. The limits of the AI features to come (chat) go here too.
+// counts.
 var (
 	Global         = Rule{"global", redis_rate.PerMinute(100), ByIP} // every route but GET /health
 	Login          = Rule{"login", redis_rate.PerMinute(5), ByIP}    // POST /auth/login
@@ -53,6 +53,12 @@ var (
 	// POST /chat/ws-ticket, after User. Each ticket is a key in Redis for
 	// 30 seconds.
 	WSTicket = Rule{"ws-ticket", redis_rate.PerMinute(30), ByUser}
+	// The chat's questions to the AI, chat:sendMessage and chat:editMessage
+	// on the WebSocket. Counted like AIGenerate, by the chat's tutor, once a
+	// message has passed its checks and taken the chat's lock, so a refused
+	// message uses none up. Its own budget, apart from AIGenerate: one chat
+	// message asks the AI far less than a generation does.
+	AIChat = Rule{"ai-chat", redis_rate.PerHour(30), ByUser}
 	// GET /chat, the WebSocket's handshake, after Global. The upgrade comes
 	// before the ticket is checked, so this limit, by IP, is what stops a
 	// client from opening sockets without one.

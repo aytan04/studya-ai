@@ -19,10 +19,11 @@ const (
 
 // The messages of chat:error.
 const (
-	msgInvalid      = "Invalid message"
-	msgUnknown      = "Unknown event"
-	msgSlowDown     = "Too many messages, slow down"
-	MsgNotAvailable = "Not available yet" // for the events that come later
+	// MsgInvalid: a message that is not what its event needs. Package chat
+	// says it too, for data of the wrong shape.
+	MsgInvalid  = "Invalid message"
+	msgUnknown  = "Unknown event"
+	msgSlowDown = "Too many messages, slow down"
 )
 
 // maxIDLength is the longest id a client's message may have.
@@ -53,7 +54,7 @@ type Event struct {
 // HandlerFunc serves one event of a client. ctx ends when the socket ends,
 // and the handler answers through c (Reply, Error, Send). It runs in the
 // socket's reader, which reads nothing else meanwhile: work that takes time
-// (Day 18: the AI) must go on in a goroutine of its own, on ctx.
+// (the AI's answer) must go on in Hub.Go, and the handler return at once.
 type HandlerFunc func(ctx context.Context, c *Client, m Message)
 
 // Handlers are the events a socket serves, by name.

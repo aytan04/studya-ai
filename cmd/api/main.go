@@ -114,7 +114,7 @@ func run() error {
 	jobs := &background.Jobs{}
 
 	// The open WebSockets: closeSockets ends them when the server stops.
-	hub := ws.NewHub(cfg.WSMaxConnsPerUser, cfg.WSMaxConns)
+	hub := ws.NewHub(cfg.WSMaxConnsPerUser, cfg.WSMaxConns, logger)
 
 	router := server.NewRouter(server.Deps{
 		Config:     cfg,
@@ -156,7 +156,10 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	// The sockets first, while the database and Redis still run.
+	// The AI answers first, while the sockets, the database and Redis are
+	// all still there: an answer that ends in time reaches its student.
+	stopAnswers(hub, 5*time.Second, logger)
+	// The sockets next, while the database and Redis still run.
 	closeSockets(hub, 5*time.Second, logger)
 
 	logger.Info("shutting down, waiting up to 10s for open requests")
@@ -174,6 +177,23 @@ func run() error {
 		logger.Warn("some emails were still being sent after 10s; they may be lost")
 	}
 	return err
+}
+
+// stopAnswers stops the chat's AI answers when the server stops. From now
+// on no new one begins; the ones being written get grace to end; the rest
+// are then stopped, and saved as 'stopped' with the text they have (see
+// ws.Hub.StopWork and chat.Tutor). It waits up to 5 seconds for those
+// saves. An answer that does not even end then stays 'streaming', and the
+// next start marks it interrupted.
+func stopAnswers(hub *ws.Hub, grace time.Duration, logger *slog.Logger) {
+	logger.Info("stopping the AI answers", "running", hub.Working(), "grace", grace)
+	stopped, err := hub.StopWork(grace, 5*time.Second)
+	if stopped > 0 {
+		logger.Warn("AI answers were stopped by the shutdown", "stopped", stopped)
+	}
+	if err != nil {
+		logger.Warn("some AI answers did not end; the next start marks them interrupted", "error", err)
+	}
 }
 
 // closeSockets closes every open WebSocket with 1001 "server restarting",

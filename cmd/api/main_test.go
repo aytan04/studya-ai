@@ -118,3 +118,54 @@ func TestCloseSocketsWaitsNoLonger(t *testing.T) {
 		t.Errorf("the logs: %s", got)
 	}
 }
+
+// stopAnswers gives the answers being written their grace, then stops the
+// rest, and says so in the log; from then on the hub takes no new one. An
+// answer that ends within the grace is not cut.
+func TestStopAnswers(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{NoDatabase: true})
+	quick, slow := make(chan error, 1), make(chan error, 1)
+	srv.Hub.Go(context.Background(), func(ctx context.Context) {
+		select {
+		case <-time.After(50 * time.Millisecond):
+			quick <- nil
+		case <-ctx.Done():
+			quick <- ctx.Err()
+		}
+	})
+	srv.Hub.Go(context.Background(), func(ctx context.Context) {
+		<-ctx.Done()
+		slow <- ctx.Err()
+	})
+	var logs bytes.Buffer
+	start := time.Now()
+	stopAnswers(srv.Hub, 300*time.Millisecond, slog.New(slog.NewTextHandler(&logs, nil)))
+	if took := time.Since(start); took < 300*time.Millisecond || took > 3*time.Second {
+		t.Errorf("stopAnswers took %v, want the grace of 300ms", took)
+	}
+	if err := <-quick; err != nil {
+		t.Errorf("the answer that ended in its grace was cut: %v", err)
+	}
+	if err := <-slow; err != context.Canceled {
+		t.Errorf("the slow answer ended with %v, want context.Canceled", err)
+	}
+	if got := logs.String(); !strings.Contains(got, `msg="stopping the AI answers" running=2 grace=300ms`) ||
+		!strings.Contains(got, `level=WARN msg="AI answers were stopped by the shutdown" stopped=1`) {
+		t.Errorf("the logs: %s", got)
+	}
+	if srv.Hub.Go(context.Background(), func(context.Context) {}) {
+		t.Error("the hub took new work after stopAnswers")
+	}
+}
+
+// With no answer being written, stopAnswers returns at once, and warns of
+// nothing.
+func TestStopAnswersWithNone(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{NoDatabase: true})
+	var logs bytes.Buffer
+	start := time.Now()
+	stopAnswers(srv.Hub, 5*time.Second, slog.New(slog.NewTextHandler(&logs, nil)))
+	if took := time.Since(start); took > time.Second || strings.Contains(logs.String(), "WARN") {
+		t.Errorf("stopAnswers took %v, logs %s", took, logs.String())
+	}
+}

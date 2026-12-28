@@ -124,7 +124,7 @@ func newSocketTest(t *testing.T, change ...func(*Deps)) *socketTest {
 		Tickets:   st.tickets,
 		Auth:      authn,
 		Blocklist: st.blocks,
-		Hub:       NewHub(0, 0),
+		Hub:       NewHub(0, 0, logger),
 		Handlers:  Handlers{"test:echo": echo},
 		Origins:   []string{testOrigin},
 		Logger:    logger,

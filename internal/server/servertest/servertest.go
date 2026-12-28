@@ -166,8 +166,13 @@ func New(t testing.TB, opts Options) *Server {
 	})
 	// After Redis in this list too, so the sockets end before Redis stops:
 	// their session checks ask it.
-	s.Hub = ws.NewHub(ws.DefaultMaxConnsPerUser, ws.DefaultMaxConns)
+	s.Hub = ws.NewHub(ws.DefaultMaxConnsPerUser, ws.DefaultMaxConns, logger)
 	t.Cleanup(func() {
+		// The AI answers first, as main stops them, while the database is
+		// still there for their saves.
+		if _, err := s.Hub.StopWork(5*time.Second, 5*time.Second); err != nil {
+			t.Errorf("servertest: the AI answers did not end: %v", err)
+		}
 		s.Hub.CloseAll(websocket.StatusGoingAway, ws.ReasonRestarting)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

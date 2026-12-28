@@ -77,6 +77,24 @@ type GeminiFiles interface {
 // out, with a warning: so the list may be shorter than files, or even empty.
 // An error that would hit every file stops them all (see stopsGeneration).
 func Copies(ctx context.Context, gf GeminiFiles, files []resource.Resource, logger *slog.Logger) ([]ai.FileRef, error) {
+	refs, _, err := copies(ctx, gf, files, logger, stopsGeneration)
+	return refs, err
+}
+
+// CopiesOrSkip is Copies for a feature that answers without its files when
+// it must: the chat. A copy that cannot be made, for any reason (an outage,
+// the end of ctx), leaves out only its own file, with a warning, and never
+// stops the others. It returns the copies, in the files' order, and how
+// many files it left out.
+func CopiesOrSkip(ctx context.Context, gf GeminiFiles, files []resource.Resource, logger *slog.Logger) ([]ai.FileRef, int) {
+	refs, skipped, _ := copies(ctx, gf, files, logger, func(error) bool { return false })
+	return refs, skipped
+}
+
+// copies makes the copies of Copies and CopiesOrSkip. An error for which
+// stop is true stops them all, and is returned; any other leaves out its
+// file, and is counted.
+func copies(ctx context.Context, gf GeminiFiles, files []resource.Resource, logger *slog.Logger, stop func(error) bool) ([]ai.FileRef, int, error) {
 	refs := make([]*ai.FileRef, len(files))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(CopyWorkers)
@@ -87,7 +105,7 @@ func Copies(ctx context.Context, gf GeminiFiles, files []resource.Resource, logg
 				refs[i] = &ref
 				return nil
 			}
-			if stopsGeneration(err) {
+			if stop(err) {
 				return err
 			}
 			logger.WarnContext(ctx, "a file is left out of the AI request: its Gemini copy cannot be made",
@@ -96,7 +114,7 @@ func Copies(ctx context.Context, gf GeminiFiles, files []resource.Resource, logg
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	list := make([]ai.FileRef, 0, len(refs))
 	for _, ref := range refs {
@@ -104,7 +122,7 @@ func Copies(ctx context.Context, gf GeminiFiles, files []resource.Resource, logg
 			list = append(list, *ref)
 		}
 	}
-	return list, nil
+	return list, len(files) - len(list), nil
 }
 
 // stopsGeneration reports whether an error of EnsureGeminiFile ends the

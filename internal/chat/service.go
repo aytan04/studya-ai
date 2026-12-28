@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/workbench"
 	"github.com/aytan04/studya/internal/workspace"
@@ -58,6 +59,29 @@ type Repository interface {
 	// MarkInterrupted marks the AI answers that are still 'streaming' and
 	// older than olderThan as failed, "interrupted", and returns how many.
 	MarkInterrupted(ctx context.Context, olderThan time.Duration) (int64, error)
+
+	// What the tutor needs besides (see tutor.go).
+
+	// ListWorkbenchFiles gives the resources linked to the workbench, lowest
+	// id first.
+	ListWorkbenchFiles(ctx context.Context, workbenchID int64) ([]resource.Resource, error)
+	// AddMessage adds a message to the user's own chat, and marks the chat
+	// as just used: ErrNotFound when there is no such chat for the user.
+	AddMessage(ctx context.Context, chatID, userID int64, role, content, status string) (db.Message, error)
+	// FindQuestion finds the user's question in the chat:
+	// ErrMessageNotFound when there is none with that id.
+	FindQuestion(ctx context.Context, chatID, messageID int64) (db.Message, error)
+	// EditMessage changes the user's question, and deletes every message
+	// after it, in one transaction: ErrMessageNotFound when there is no
+	// such question of the user.
+	EditMessage(ctx context.Context, chatID, messageID, userID int64, content string) (db.Message, error)
+	// CompleteAnswer saves a 'streaming' answer as complete, and names its
+	// chat with title while it has the default one; true when it did.
+	// ErrNotFound when the answer is not 'streaming', or not the user's.
+	CompleteAnswer(ctx context.Context, answerID, userID int64, content, title string) (db.Message, bool, error)
+	// FailAnswer saves a 'streaming' answer as failed or stopped, with its
+	// error code. ErrNotFound as for CompleteAnswer.
+	FailAnswer(ctx context.Context, answerID, userID int64, content, status string, errorCode *string) (db.Message, error)
 }
 
 const (
@@ -70,10 +94,10 @@ const (
 	// request names no limit.
 	defaultPageSize = 50
 	// interruptedAfter is how old an AI answer that is still 'streaming'
-	// must be before the sweep takes it for interrupted. An answer is
-	// written in at most 90 seconds (package ai's timeout, which the whole
-	// answer must keep to, the wait for a free AI place too): an older one
-	// is no longer being written by any server.
+	// must be before the sweep takes it for interrupted. The tutor writes an
+	// answer within answerBudget (110 seconds: the wait for a free AI place,
+	// and the stream) and saves it within saveTimeout (see tutor.go): an
+	// older one is no longer being written by any server.
 	interruptedAfter = 2 * time.Minute
 )
 
@@ -221,12 +245,18 @@ func (s *Service) findWorkbench(ctx context.Context, userID, workbenchID int64) 
 	return w, nil
 }
 
-// get is the child-row check on a chat: it finds the user's own chat with
-// the user's role in its workspace, then checks that the role may chat. A
-// chat that does not exist, someone else's, and one in a workspace the user
-// is not in, are the same 404.
+// get is the child-row check on a chat (see findChat).
 func (s *Service) get(ctx context.Context, userID, id int64) (db.GetChatForUserRow, error) {
-	c, err := s.repo.GetForUser(ctx, id, userID)
+	return findChat(ctx, s.repo, userID, id)
+}
+
+// findChat is the child-row check on a chat, for the routes and for the
+// tutor: it finds the user's own chat with the user's role in its
+// workspace, then checks that the role may chat. A chat that does not
+// exist, someone else's, and one in a workspace the user is not in, are the
+// same 404 "Chat not found".
+func findChat(ctx context.Context, repo Repository, userID, id int64) (db.GetChatForUserRow, error) {
+	c, err := repo.GetForUser(ctx, id, userID)
 	if err != nil {
 		return db.GetChatForUserRow{}, notFound(fmt.Errorf("get chat %d for user %d: %w", id, userID, err))
 	}

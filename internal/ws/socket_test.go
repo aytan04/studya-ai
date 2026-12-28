@@ -239,7 +239,7 @@ func TestAPlainGETIsNoSocket(t *testing.T) {
 // WS_MAX_CONNS: past either, the new one closes with 4429. A socket that
 // ends frees its place.
 func TestTheConnectionLimits(t *testing.T) {
-	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(2, 3) })
+	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(2, 3, nil) })
 	a1, _ := st.open(1)
 	st.open(1)
 	p, _ := st.principal(1)
@@ -451,7 +451,7 @@ func TestAFloodIsClosed(t *testing.T) {
 // With the default limit, WS_MAX_CONNS_PER_USER=5, a user's 6th socket is
 // closed with 4429, and the 5 others stay open.
 func TestTheSixthSocketOfAUser(t *testing.T) {
-	st := newSocketTest(t) // NewHub(0, 0): the defaults, 5 and 1000
+	st := newSocketTest(t) // NewHub(0, 0, logger): the defaults, 5 and 1000
 	var open []*websocket.Conn
 	for range 5 {
 		conn, _ := st.open(7)
@@ -483,7 +483,7 @@ func TestASlowConsumerIsClosed(t *testing.T) {
 	sent := 0
 	start := time.Now()
 	for range 500 {
-		n, err := st.hub.SendToUser(7, "test:big", big)
+		n, err := st.hub.SendToUser(7, Event{Event: "test:big", Data: big})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -504,7 +504,7 @@ func TestASlowConsumerIsClosed(t *testing.T) {
 // newTestClient is a client as the handler makes it, without a connection:
 // enough for what does not write or read.
 func newTestClient(userID int64, handlers Handlers) *Client {
-	h := NewHandler(Deps{Hub: NewHub(0, 0), Handlers: handlers, Logger: slog.New(slog.DiscardHandler)})
+	h := NewHandler(Deps{Hub: NewHub(0, 0, nil), Handlers: handlers, Logger: slog.New(slog.DiscardHandler)})
 	return h.newClient(context.Background(), nil, auth.Principal{UserID: userID})
 }
 
@@ -699,18 +699,19 @@ func TestCloseAll(t *testing.T) {
 	check() // no goroutine of the sockets is left
 }
 
-// SendToUser reaches every socket of the user, and nobody else's. Data
-// that cannot be JSON goes to nobody, and is an error.
+// SendToUser reaches every socket of the user, and nobody else's, with the
+// event's id when it has one. Data that cannot be JSON goes to nobody, and
+// is an error.
 func TestSendToUser(t *testing.T) {
 	st := newSocketTest(t)
 	a1, _ := st.open(1)
 	a2, _ := st.open(1)
 	b, _ := st.open(2)
-	if n, err := st.hub.SendToUser(1, "test:hello", map[string]int{"n": 1}); n != 2 || err != nil {
+	if n, err := st.hub.SendToUser(1, Event{Event: "test:hello", ID: "r1", Data: map[string]int{"n": 1}}); n != 2 || err != nil {
 		t.Errorf("SendToUser = %d, %v; want 2 sockets", n, err)
 	}
 	for _, conn := range []*websocket.Conn{a1, a2} {
-		if e := read(t, conn); e.raw != `{"event":"test:hello","data":{"n":1}}` {
+		if e := read(t, conn); e.raw != `{"event":"test:hello","id":"r1","data":{"n":1}}` {
 			t.Errorf("user 1 got %s", e.raw)
 		}
 	}
@@ -718,16 +719,16 @@ func TestSendToUser(t *testing.T) {
 	if e := read(t, b); e.Event != EventPong {
 		t.Errorf("user 2's next message is %s, want only the pong", e.raw)
 	}
-	if n, err := st.hub.SendToUser(2, "test:empty", nil); n != 1 || err != nil {
+	if n, err := st.hub.SendToUser(2, Event{Event: "test:empty"}); n != 1 || err != nil {
 		t.Errorf("SendToUser with no data = %d, %v", n, err)
 	}
 	if e := read(t, b); e.raw != `{"event":"test:empty","data":{}}` {
 		t.Errorf("no data: %s, want data {}", e.raw)
 	}
-	if n, err := st.hub.SendToUser(3, "test:hello", nil); n != 0 || err != nil {
+	if n, err := st.hub.SendToUser(3, Event{Event: "test:hello"}); n != 0 || err != nil {
 		t.Errorf("a user without sockets: %d, %v", n, err)
 	}
-	if n, err := st.hub.SendToUser(1, "test:bad", func() {}); n != 0 || err == nil {
+	if n, err := st.hub.SendToUser(1, Event{Event: "test:bad", Data: func() {}}); n != 0 || err == nil {
 		t.Errorf("data that is no JSON: %d, %v; want 0 and an error", n, err)
 	}
 }
@@ -740,7 +741,7 @@ func TestAWriteThatHangsDropsTheSocket(t *testing.T) {
 	st.open(7)
 	big := strings.Repeat("x", 1<<20)
 	for range 30 { // 30 MB: more than the connection holds, fewer messages than the queue
-		if _, err := st.hub.SendToUser(7, "test:big", big); err != nil {
+		if _, err := st.hub.SendToUser(7, Event{Event: "test:big", Data: big}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -888,7 +889,7 @@ func TestNoGoroutineOutlivesItsSocket(t *testing.T) {
 // Two sockets of one user that open at the same moment cannot both take its
 // last place.
 func TestTheLimitHoldsForSocketsOpenedTogether(t *testing.T) {
-	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(1, 100) })
+	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(1, 100, nil) })
 	tickets := make([]string, 8)
 	for i := range tickets {
 		p, _ := st.principal(7)
@@ -968,7 +969,7 @@ func TestTheTicketRoute(t *testing.T) {
 // Register checks the limits and adds under one lock; Unregister frees the
 // place; after CloseAll, Register refuses all.
 func TestHubRegister(t *testing.T) {
-	h := NewHub(2, 3)
+	h := NewHub(2, 3, nil)
 	client := func(userID int64) *Client {
 		return &Client{UserID: userID, done: make(chan struct{}), cancel: func() {}}
 	}
@@ -1004,17 +1005,17 @@ func TestHubRegister(t *testing.T) {
 	if err := h.Register(client(4)); !errors.Is(err, ErrClosing) {
 		t.Errorf("after CloseAll: %v", err)
 	}
-	for _, d := range []*Hub{NewHub(0, 0), NewHub(-1, -1)} {
+	for _, d := range []*Hub{NewHub(0, 0, nil), NewHub(-1, -1, nil)} {
 		if d.maxPerUser != 5 || d.maxTotal != 1000 {
 			t.Errorf("the defaults: %d, %d; want 5 and 1000", d.maxPerUser, d.maxTotal)
 		}
 	}
-	if err := NewHub(0, 0).Wait(context.Background()); err != nil {
+	if err := NewHub(0, 0, nil).Wait(context.Background()); err != nil {
 		t.Errorf("Wait on an empty hub: %v", err)
 	}
 	// A user whose last socket ends is forgotten: the map does not grow
 	// with every user who ever opened one.
-	gone := NewHub(0, 0)
+	gone := NewHub(0, 0, nil)
 	c := client(9)
 	if err := gone.Register(c); err != nil {
 		t.Fatal(err)
@@ -1022,91 +1023,5 @@ func TestHubRegister(t *testing.T) {
 	gone.Unregister(c)
 	if len(gone.users) != 0 || gone.Count() != 0 {
 		t.Errorf("after the last socket: %d users, %d sockets", len(gone.users), gone.Count())
-	}
-}
-
-// Work that a handler starts with Go keeps its socket in the hub until it
-// ends: its ctx ends with the socket, and the hub's Wait, the server's
-// shutdown, waits until the work has saved what it did.
-func TestTheSocketWaitsForItsWork(t *testing.T) {
-	check := testutil.GoroutineCheck(t, "github.com/aytan04/studya/internal/ws")
-	saved := make(chan time.Time, 2)
-	st := newSocketTest(t, func(d *Deps) {
-		d.Handlers["test:work"] = func(_ context.Context, c *Client, m Message) {
-			c.Go(func(ctx context.Context) {
-				c.Reply(m, "test:started", nil)
-				<-ctx.Done()                       // the socket ended
-				time.Sleep(200 * time.Millisecond) // saving what it did
-				saved <- time.Now()
-			})
-		}
-	})
-	conn, _ := st.open(7)
-	send(t, conn, `{"event":"test:work"}`)
-	if e := read(t, conn); e.Event != "test:started" {
-		t.Fatalf("got %s, want test:started", e.raw)
-	}
-	if err := conn.Close(websocket.StatusNormalClosure, ""); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := st.hub.Count(); n != 1 {
-		t.Errorf("%d sockets in the hub while the work saves, want 1", n)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := st.hub.Wait(ctx); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-saved:
-	default:
-		t.Error("Wait returned before the work had saved")
-	}
-
-	// The server's shutdown: CloseAll ends the work's ctx, Wait waits for it.
-	other, _ := st.open(8)
-	send(t, other, `{"event":"test:work"}`)
-	read(t, other)
-	answered := make(chan struct{})
-	go func() { // the client reads, so it answers the close
-		defer close(answered)
-		_, _, _ = other.Read(context.Background())
-	}()
-	start := time.Now()
-	st.hub.CloseAll(websocket.StatusGoingAway, ReasonRestarting)
-	if err := st.hub.Wait(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d < 200*time.Millisecond {
-		t.Errorf("Wait took %v, want the 200 ms of the work at least", d)
-	}
-	select {
-	case <-saved:
-	default:
-		t.Error("Wait returned before the work had saved")
-	}
-	<-answered
-	check()
-}
-
-// A panic in a handler's work is logged with its stack, and closes that
-// socket with 1011 "server error"; the server goes on serving.
-func TestAPanicInTheWorkClosesOnlyItsSocket(t *testing.T) {
-	st := newSocketTest(t, func(d *Deps) {
-		d.Handlers["test:boom"] = func(_ context.Context, c *Client, _ Message) {
-			c.Go(func(context.Context) { panic("a bug in the work") })
-		}
-	})
-	conn, _ := st.open(7)
-	send(t, conn, `{"event":"test:boom"}`)
-	wantClose(t, conn, websocket.StatusInternalError, "server error")
-	if logs := st.logs.String(); !strings.Contains(logs, `msg="websocket work panicked" user_id=7 panic="a bug in the work" stack="goroutine `) {
-		t.Errorf("the log has no panic with its stack:\n%s", logs)
-	}
-	other, _ := st.open(8)
-	send(t, other, `{"event":"system:ping","id":"x"}`)
-	if e := read(t, other); e.Event != EventPong {
-		t.Errorf("after the panic: %s, want the server to go on", e.raw)
 	}
 }

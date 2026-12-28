@@ -170,14 +170,20 @@ func NewRouter(d Deps) *gin.Engine {
 		// check, as the question service does.
 		quizService := quiz.NewService(quiz.NewRepository(d.DB), quiz.Limits{Attempt: limits.ForUser(ratelimit.QuizAttempt)})
 		quiz.RegisterRoutes(api, quiz.NewHandler(quizService), protected)
-		chat.RegisterRoutes(api, chat.NewHandler(chat.NewService(chat.NewRepository(d.DB))), protected)
+		chatRepo := chat.NewRepository(d.DB)
+		chat.RegisterRoutes(api, chat.NewHandler(chat.NewService(chatRepo)), protected)
 		// The chat's WebSocket: POST /api/v1/chat/ws-ticket gives a ticket,
 		// with which GET /chat (outside /api/v1) opens a socket. The tickets
 		// live in Redis.
 		hub := d.Hub
 		if hub == nil {
-			hub = ws.NewHub(d.Config.WSMaxConnsPerUser, d.Config.WSMaxConns)
+			hub = ws.NewHub(d.Config.WSMaxConnsPerUser, d.Config.WSMaxConns, d.Logger)
 		}
+		// The tutor answers the chat's messages on the sockets. It makes the
+		// Gemini copies through the resource service, takes its locks on the
+		// same Redis, and counts its own "ai-chat" limit after its checks.
+		// The hub sends its events to the sockets, and runs its answers.
+		tutor := chat.NewTutor(chatRepo, resourceService, d.AI, locks, limits.ForUser(ratelimit.AIChat), hub, d.Logger)
 		wsOptions := d.WS
 		if wsOptions.SessionCheck == 0 {
 			wsOptions.SessionCheck = d.Config.WSSessionCheck
@@ -187,7 +193,7 @@ func NewRouter(d Deps) *gin.Engine {
 			Auth:      authn,
 			Blocklist: d.Blocklist,
 			Hub:       hub,
-			Handlers:  chat.SocketHandlers(),
+			Handlers:  chat.SocketHandlers(tutor, hub, d.Logger),
 			Origins:   d.Config.AllowedOrigins,
 			Options:   wsOptions,
 			Logger:    d.Logger,
