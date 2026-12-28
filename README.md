@@ -156,8 +156,8 @@ What works now:
   the chat with a page of its messages, oldest first: the newest 50
   (`limit`, up to 100) of those older than `before`, a message id, and
   `hasMore` when older ones are left. The workspace overview counts only
-  the user's own chats. The messages, and the AI's answers, come over a
-  WebSocket, which comes later.
+  the user's own chats. The messages, and the AI's answers, go over the
+  chat's WebSocket: see [The WebSocket](#the-websocket).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -218,8 +218,10 @@ macOS. `make` needs GNU make; each step also shows the command without it.
 
 5. Start the API. It listens on `http://localhost:3000` (`PORT` in `.env`),
    and `GET /health` checks the database and Redis. Ctrl+C stops it
-   cleanly: it waits up to 10 seconds each for the open requests, for the
-   emails they started, and for the files being processed.
+   cleanly: first it closes the WebSockets (code 1001) and waits up to 5
+   seconds for them; then it waits up to 10 seconds each for the open
+   requests, for the emails they started, and for the files being
+   processed.
 
    ```bash
    make run
@@ -417,7 +419,10 @@ The helpers that the tests share are in two packages:
   as `cmd/api` builds it, with fakes for what is outside the app: miniredis
   for Redis, the `aitest` fakes for Gemini and the AI model, a mailbox that
   keeps the emails, and a fake Google sign-in. The rate limits are off
-  unless the test turns them on. It imports every feature package, so only
+  unless the test turns them on. For a WebSocket, `srv.URL(t)` starts a
+  real HTTP server on the router, and `srv.Socket(t, "?ticket=…", nil)`
+  opens a socket on it; `srv.Hub` holds the open sockets, and they are
+  closed when the test ends. It imports every feature package, so only
   external test packages (`package workspace_test`) can use it.
 
 Every new protected route must be added to the isolation matrix,
@@ -479,9 +484,9 @@ docker compose exec -T postgres psql -U study -d study -c \
 
 ## Routes
 
-All paths but `/health` start with `/api/v1`. A protected route needs the
-header `Authorization: Bearer <access token>`; sign up, sign in and refresh
-give you the token. Every route but `GET /health` also counts against a global
+All paths but `/health` and the WebSocket (`/chat`) start with `/api/v1`.
+A protected route needs the header `Authorization: Bearer <access token>`;
+sign up, sign in and refresh give you the token. Every route but `GET /health` also counts against a global
 limit of 100 requests per minute per IP.
 
 "Who" says who may call a route. A route of a workspace answers 404 to a
@@ -493,7 +498,10 @@ user who is not in the workspace, and 403 to a member whose role may not:
 - editor: the owner or an editor;
 - owner: the owner only;
 - the chat's user: only the user who made the chat, while they are a
-  member; anyone else gets 404, even the owner of its workspace.
+  member; anyone else gets 404, even the owner of its workspace;
+- a ticket or a token: the WebSocket signs its user in by itself, after
+  the upgrade, and closes with 4401 when that fails (see
+  [The WebSocket](#the-websocket)).
 
 Besides the tests that "Tests" lists (under `internal/`),
 `server/router_test.go` checks that every route exists, and
@@ -564,6 +572,8 @@ Besides the tests that "Tests" lists (under `internal/`),
 | GET | `/api/v1/chat?workbenchId=` | member (their own chats) | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | GET | `/api/v1/chat/:id?before=&limit=` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | DELETE | `/api/v1/chat/:id` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
+| POST | `/api/v1/chat/ws-ticket` | signed in | 300 per minute, and 30 tickets per minute, per user | `ws/ticket_test`, `ws/socket_test`, `server/socket_test` |
+| GET | `/chat` (the WebSocket) | a ticket or a token | 30 per minute per IP | `ws/socket_test`, `ws/message_test`, `server/socket_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by
@@ -571,3 +581,118 @@ default) and never serves that folder as it is.
 
 Every answer has the same shape: `{"success": true, "data": ...}`, or for an
 error `{"success": false, "statusCode": 404, "message": "...", ...}`.
+
+## The WebSocket
+
+The chat's messages, and the AI's answers, go over a WebSocket at
+`ws://localhost:3000/chat` (`wss://` behind HTTPS), outside `/api/v1`. It is
+a plain WebSocket, not Socket.IO: a browser opens it with its own
+`WebSocket`. For now it signs the user in and answers pings. Sending and
+editing a message come next: until then they answer `chat:error` "Not
+available yet".
+
+### Signing in
+
+A browser cannot send an `Authorization` header on a WebSocket. A token in
+the URL would end up in proxy logs and in the browser's history, so the
+socket takes no `?token=`. Instead:
+
+1. The page calls `POST /api/v1/chat/ws-ticket` with its access token, as
+   for any route. The answer is `{"ticket": "…", "expiresIn": 30}`.
+2. Within 30 seconds, it opens `wss://host/chat?ticket=<ticket>`. A ticket
+   opens one socket only: Redis deletes it when it is used. Redis keeps only
+   the ticket's SHA-256, never the ticket.
+
+A client that can send headers (a test, a mobile app) may send
+`Authorization: Bearer <access token>` on the handshake instead. When both
+come, the ticket counts.
+
+The socket stays signed in as the access token's user until that token
+expires (4401 "token expired") or a logout revokes it (4401 "logged out").
+The socket asks for a logout every `WS_SESSION_CHECK` (60 seconds by
+default), so it closes within that time after one.
+
+The handshake checks, in this order:
+
+1. The `Origin`: a page of another site gets 403, and no socket. It must be
+   in `ALLOWED_ORIGINS`, or be the API's own host. A client without an
+   `Origin` (not a browser) may connect.
+2. The limit of 30 handshakes per minute per IP: 429.
+3. After the upgrade, the ticket or the token: when it is missing, wrong,
+   used or expired, the socket closes at once with 4401 "unauthorized".
+   This check comes after the upgrade because a browser cannot read the
+   status of a failed handshake, only "connection failed", but it can read
+   a close code.
+4. The number of sockets: `WS_MAX_CONNS_PER_USER` for one user (5) and
+   `WS_MAX_CONNS` in all (1000). Past either: 4429 "too many connections".
+
+Then the server sends `system:ready`.
+
+### Messages
+
+Every message is a JSON text message. The client sends:
+
+```json
+{ "event": "system:ping", "id": "abc" }
+{ "event": "chat:sendMessage", "id": "abc", "data": { "chatId": 12, "content": "..." } }
+{ "event": "chat:editMessage", "id": "abc", "data": { "chatId": 12, "messageId": 40, "content": "..." } }
+```
+
+`id` may be left out. It is the client's own, up to 64 characters: the
+answer carries it back, so the client knows which message it answers.
+
+The server sends `{"event", "id", "data"}`:
+
+| Event | When | `data` |
+| --- | --- | --- |
+| `system:ready` | first, once the socket is signed in | `{"userId": 7, "serverTime": "2026-12-28T10:00:00Z"}` |
+| `system:pong` | the answer to `system:ping` | `{}` |
+| `chat:error` | a message that could not be served | `{"message": "..."}` |
+
+The message of `chat:error` is "Invalid message" (not JSON, no `event`, or a
+binary message), "Unknown event", "Too many messages, slow down", or "Not
+available yet". The socket stays open after it. Later the server will also
+send `chat:userMessage`, `chat:chunk` (`{chatId, chunk}`: a piece of the
+AI's answer) and `chat:message`.
+
+### Limits
+
+- A message may be 16 KB. A larger one closes the socket with 1009.
+- A client may send 10 messages at once, then 1 a second (10 per 10
+  seconds). A message over that gets `chat:error` "Too many messages, slow
+  down". The third time in the socket's life closes it with 1008 "too many
+  messages".
+- A client that does not read what the server sends: when 64 messages wait
+  for it, the socket closes with 1008 "slow consumer".
+- The server pings every 30 seconds. A client that does not answer within
+  10 seconds is dropped, without a close frame: the browser sees 1006.
+  Browsers answer pings by themselves.
+- The HTTP server's `ReadTimeout` (30 s) and `WriteTimeout` (60 s) do not cut
+  a socket: net/http clears them when the socket takes the connection over.
+  `server/socket_test` proves it, with timeouts of 1 second.
+
+### Close codes
+
+| Code | Reason | What the frontend does |
+| --- | --- | --- |
+| 1000 | | a normal close, by either side |
+| 1001 | server restarting | the server is stopping: reconnect after a moment |
+| 1006 | (no close frame) | the connection was lost, or a ping got no answer: reconnect |
+| 1008 | slow consumer, too many messages | the client broke a limit |
+| 1009 | | a message over 16 KB |
+| 1011 | try again later | Redis is down: reconnect after a pause |
+| 4401 | unauthorized, token expired, logged out | refresh the access token if it expired, get a new ticket, reconnect; after "logged out", sign out |
+| 4429 | too many connections | too many sockets are open: close one, or wait |
+
+A browser:
+
+```js
+const { ticket } = await post("/chat/ws-ticket"); // POST /api/v1/chat/ws-ticket, with the access token
+const ws = new WebSocket(`wss://api.example.com/chat?ticket=${ticket}`);
+ws.onmessage = (e) => { const msg = JSON.parse(e.data); … };
+ws.onclose = (e) => { if (e.code === 4401) { /* get a new ticket and reconnect */ } };
+```
+
+The server logs each socket's open and close, with the user id, the close
+code and how long it was open. It never logs the ticket, the token or what
+the messages say.

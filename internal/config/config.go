@@ -71,6 +71,15 @@ type Config struct {
 	UploadDir   string `env:"UPLOAD_DIR" envDefault:"./uploads"`
 	MaxUploadMB int64  `env:"MAX_UPLOAD_MB" envDefault:"20"`
 
+	// WebSocket (Day 17). WSMaxConnsPerUser is how many sockets one user may
+	// have open at the same time, WSMaxConns how many the server holds in
+	// all: past either, a new socket is closed with 4429. WSSessionCheck is
+	// how often an open socket asks the blocklist whether its access token
+	// was revoked (a logout). Load checks all three.
+	WSMaxConnsPerUser int           `env:"WS_MAX_CONNS_PER_USER" envDefault:"5"`
+	WSMaxConns        int           `env:"WS_MAX_CONNS" envDefault:"1000"`
+	WSSessionCheck    time.Duration `env:"WS_SESSION_CHECK" envDefault:"60s"`
+
 	// Monitoring (Day 19).
 	SentryDSN string `env:"SENTRY_DSN"`
 }
@@ -130,6 +139,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := validateAI(c.GeminiModel, c.AIWorkers); err != nil {
+		return err
+	}
+	if err := validateWS(c.WSMaxConnsPerUser, c.WSMaxConns, c.WSSessionCheck); err != nil {
 		return err
 	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
@@ -205,6 +217,30 @@ func validateTrustedProxies(proxies []string) error {
 		if _, _, err := net.ParseCIDR(proxy); err != nil && net.ParseIP(proxy) == nil {
 			return fmt.Errorf("TRUSTED_PROXIES: %q must be an IP address or a CIDR range such as 10.0.0.0/8", proxy)
 		}
+	}
+	return nil
+}
+
+// The largest WebSocket limits that Load takes. Each open socket holds
+// three goroutines and a buffer of messages, so a typo must not let one
+// user open thousands.
+const (
+	maxWSConnsPerUser = 100
+	maxWSConns        = 100000
+)
+
+// validateWS checks the WebSocket settings.
+func validateWS(perUser, total int, sessionCheck time.Duration) error {
+	if perUser < 1 || perUser > maxWSConnsPerUser {
+		return fmt.Errorf("WS_MAX_CONNS_PER_USER must be between 1 and %d, got %d", maxWSConnsPerUser, perUser)
+	}
+	if total < 1 || total > maxWSConns {
+		return fmt.Errorf("WS_MAX_CONNS must be between 1 and %d, got %d", maxWSConns, total)
+	}
+	// An access token lives minutes: a check rarer than an hour would let a
+	// logged-out socket stay open long after the logout.
+	if sessionCheck < time.Second || sessionCheck > time.Hour {
+		return fmt.Errorf("WS_SESSION_CHECK must be between 1s and 1h, got %v", sessionCheck)
 	}
 	return nil
 }

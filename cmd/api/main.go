@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/go-redis/redis_rate/v10"
 	"github.com/joho/godotenv"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/storage"
+	"github.com/aytan04/studya/internal/ws"
 )
 
 // maxAICalls is how many AI calls the whole server makes at the same time,
@@ -105,6 +107,9 @@ func run() error {
 	// the server can wait for them when it stops.
 	jobs := &background.Jobs{}
 
+	// The open WebSockets: closeSockets ends them when the server stops.
+	hub := ws.NewHub(cfg.WSMaxConnsPerUser, cfg.WSMaxConns)
+
 	router := server.NewRouter(server.Deps{
 		Config:     cfg,
 		Logger:     logger,
@@ -127,6 +132,7 @@ func run() error {
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
 		Background: jobs,
+		Hub:        hub,
 	})
 	srv := server.NewHTTPServer(cfg.Port, router)
 
@@ -144,6 +150,9 @@ func run() error {
 	case <-ctx.Done():
 	}
 
+	// The sockets first, while the database and Redis still run.
+	closeSockets(hub, 5*time.Second, logger)
+
 	logger.Info("shutting down, waiting up to 10s for open requests")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -159,6 +168,21 @@ func run() error {
 		logger.Warn("some emails were still being sent after 10s; they may be lost")
 	}
 	return err
+}
+
+// closeSockets closes every open WebSocket with 1001 "server restarting",
+// so that the frontend opens a new one, and waits up to wait for them to
+// end. From then on the hub refuses new sockets with the same code.
+// srv.Shutdown cannot do this: it neither closes nor waits for the
+// connections that a WebSocket took over.
+func closeSockets(hub *ws.Hub, wait time.Duration, logger *slog.Logger) {
+	logger.Info("closing the WebSockets", "open", hub.Count(), "wait", wait)
+	hub.CloseAll(websocket.StatusGoingAway, ws.ReasonRestarting)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if err := hub.Wait(ctx); err != nil {
+		logger.Warn("some WebSockets were still closing", "open", hub.Count(), "wait", wait)
+	}
 }
 
 // newAI returns the model that writes the AI answers, and the store of the

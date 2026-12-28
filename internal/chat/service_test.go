@@ -156,12 +156,12 @@ func TestGetAndDeleteAreForTheChatsUserOnly(t *testing.T) {
 		t.Fatal("a refused Delete deleted the chat")
 	}
 
-	delete(repo.roles[ws], member) // the member leaves the workspace
+	delete(repo.roles[wsID], member) // the member leaves the workspace
 	_, err = svc.Get(ctx, member, chat, MessagesQuery{})
 	wantError(t, err, http.StatusNotFound, "Chat not found")
 	wantError(t, svc.Delete(ctx, member, chat), http.StatusNotFound, "Chat not found")
 
-	repo.roles[ws][member] = workspace.RoleMember // and comes back
+	repo.roles[wsID][member] = workspace.RoleMember // and comes back
 	if err := svc.Delete(ctx, member, chat); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestAnUnknownRoleMayNotChat(t *testing.T) {
 	repo := newFakeRepo()
 	svc := NewService(repo)
 	const guest int64 = 9
-	repo.roles[ws][guest] = "guest"
+	repo.roles[wsID][guest] = "guest"
 	chat, _ := repo.add(guest, bench, 1)
 	const msg = "You don't have permission to do this"
 	_, err := svc.Create(ctx, guest, CreateRequest{WorkbenchID: bench})

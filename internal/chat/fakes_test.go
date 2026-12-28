@@ -23,7 +23,7 @@ const (
 	member   int64 = 3 // a member of workspace 7
 	outsider int64 = 4 // the owner of workspace 8, and in no other
 
-	ws      int64 = 7
+	wsID    int64 = 7 // not ws: that is the name of package ws
 	otherWS int64 = 8
 
 	bench       int64 = 10 // a workbench of workspace 7
@@ -51,10 +51,10 @@ type fakeRepo struct {
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
 		roles: map[int64]map[int64]workspace.Role{
-			ws:      {owner: workspace.RoleOwner, editor: workspace.RoleEditor, member: workspace.RoleMember},
+			wsID:    {owner: workspace.RoleOwner, editor: workspace.RoleEditor, member: workspace.RoleMember},
 			otherWS: {outsider: workspace.RoleOwner},
 		},
-		benches:  map[int64]int64{bench: ws, secondBench: ws, otherBench: otherWS},
+		benches:  map[int64]int64{bench: wsID, secondBench: wsID, otherBench: otherWS},
 		chats:    map[int64]db.Chat{},
 		messages: map[int64][]db.Message{},
 		nextID:   1000,

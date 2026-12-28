@@ -460,6 +460,9 @@ var matrix = []matrixRoute{
 	{"DELETE /api/v1/chat/:id", own, "Chat", http.StatusOK, func(c call) testutil.Result {
 		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/chat/%d", c.of.chat), nil)
 	}},
+	{"POST /api/v1/chat/ws-ticket", signedIn, "", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/chat/ws-ticket", nil)
+	}},
 }
 
 // roleIn is the role that the user named who has in W1 (inW1) or in W2;
@@ -627,6 +630,11 @@ func TestIsolationMatrix(t *testing.T) {
 			"POST /api/v1/auth/forgot-password": true,
 			"POST /api/v1/auth/reset-password":  true,
 		}
+		// The WebSocket: its sign-in is a ticket or an Authorization header,
+		// which it checks after the upgrade, closing with 4401, never a 401.
+		// So the matrix cannot send it: internal/ws and socket_test.go test
+		// it, as five users too.
+		socket := map[string]bool{"GET /chat": true}
 		inMatrix := map[string]bool{}
 		for _, r := range matrix {
 			if inMatrix[r.name] {
@@ -638,10 +646,10 @@ func TestIsolationMatrix(t *testing.T) {
 		for _, r := range srv.Router.Routes() {
 			name := r.Method + " " + r.Path
 			routes[name] = true
-			if public[name] && inMatrix[name] {
-				t.Errorf("%s is public, and in the matrix too", name)
+			if (public[name] || socket[name]) && inMatrix[name] {
+				t.Errorf("%s is public or the WebSocket, and in the matrix too", name)
 			}
-			if !public[name] && !inMatrix[name] {
+			if !public[name] && !socket[name] && !inMatrix[name] {
 				t.Errorf("%s is a protected route that the isolation matrix does not test: add it to the matrix", name)
 			}
 		}
@@ -653,6 +661,11 @@ func TestIsolationMatrix(t *testing.T) {
 		for name := range public {
 			if !routes[name] {
 				t.Errorf("%s is listed as public, but is not a route", name)
+			}
+		}
+		for name := range socket {
+			if !routes[name] {
+				t.Errorf("%s is listed as the WebSocket, but is not a route", name)
 			}
 		}
 	})
