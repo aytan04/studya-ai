@@ -188,3 +188,66 @@ func TestFakesWithAContextThatEnded(t *testing.T) {
 		t.Error("a call with an ended context was recorded")
 	}
 }
+
+// StreamText sends the Chunks in order, each after ChunkDelay, and records
+// the call; the result is their text, FinishReason and StreamUsage.
+func TestFakeStreamText(t *testing.T) {
+	g := &FakeGenerator{Chunks: []string{"One", " two", " three"}, ChunkDelay: 20 * time.Millisecond, StreamUsage: ai.Usage{InputTokens: 7, OutputTokens: 3}}
+	usage := &ai.Usage{}
+	var got []string
+	start := time.Now()
+	res, err := g.StreamText(context.Background(), ai.Request{Prompt: "p", Usage: usage}, func(c string) error {
+		got = append(got, c)
+		return nil
+	})
+	if err != nil || res != (ai.StreamResult{Text: "One two three", InputTokens: 7, OutputTokens: 3, FinishReason: "STOP"}) {
+		t.Errorf("StreamText = %+v, %v", res, err)
+	}
+	if strings.Join(got, "|") != "One| two| three" || time.Since(start) < 60*time.Millisecond {
+		t.Errorf("chunks %q after %v, want 3, each after 20 ms", got, time.Since(start))
+	}
+	if *usage != (ai.Usage{InputTokens: 7, OutputTokens: 3}) {
+		t.Errorf("Usage %+v", *usage)
+	}
+	if calls := g.Calls(); len(calls) != 1 || !calls[0].Stream || calls[0].JSON || calls[0].Request.Prompt != "p" {
+		t.Errorf("calls %+v", calls)
+	}
+	g.FinishReason = "MAX_TOKENS"
+	if res, _ := g.StreamText(context.Background(), ai.Request{Prompt: "p"}, func(string) error { return nil }); res.FinishReason != "MAX_TOKENS" {
+		t.Errorf("FinishReason %q", res.FinishReason)
+	}
+}
+
+// With StreamErr, the stream fails after FailAfter chunks, with the text so
+// far; an error of onChunk stops it at once; so does the end of ctx.
+func TestFakeStreamTextStops(t *testing.T) {
+	errBusy := ai.RateLimitError(time.Second)
+	chunks := []string{"a", "b", "c"}
+	for _, tt := range []struct {
+		failAfter int
+		text      string
+	}{{0, ""}, {2, "ab"}, {3, "abc"}} {
+		g := &FakeGenerator{Chunks: chunks, StreamErr: errBusy, FailAfter: tt.failAfter}
+		res, err := g.StreamText(context.Background(), ai.Request{Prompt: "p"}, func(string) error { return nil })
+		if !errors.Is(err, ai.ErrRateLimited) || res.Text != tt.text || res.FinishReason != "" {
+			t.Errorf("FailAfter %d: %+v, %v; want %q and the error", tt.failAfter, res, err, tt.text)
+		}
+	}
+	g := &FakeGenerator{Chunks: chunks}
+	errStop := errors.New("stop")
+	res, err := g.StreamText(context.Background(), ai.Request{Prompt: "p"}, func(c string) error {
+		if c == "b" {
+			return errStop
+		}
+		return nil
+	})
+	if !errors.Is(err, errStop) || res.Text != "ab" {
+		t.Errorf("onChunk's error: %+v, %v", res, err)
+	}
+	g = &FakeGenerator{Chunks: chunks, ChunkDelay: time.Hour}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := g.StreamText(ctx, ai.Request{Prompt: "p"}, func(string) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("past the deadline: %v", err)
+	}
+}

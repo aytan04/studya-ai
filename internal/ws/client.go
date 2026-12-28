@@ -2,7 +2,9 @@ package ws
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -43,8 +45,8 @@ type Client struct {
 
 	send chan []byte // the messages that wait for the writer
 
-	// ctx ends when the socket ends. The handlers' work and the session
-	// checks run on it; a Read or a Write never does (see above).
+	// ctx ends when the socket ends. The handlers and the session checks
+	// run on it; a Read or a Write never does (see above).
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -61,7 +63,8 @@ type Client struct {
 	strikes int
 }
 
-// Context ends when the socket ends: Day 18's work for a message runs on it.
+// Context ends when the socket ends. Work that must outlive the socket,
+// such as an AI answer, runs on the hub's context instead (Hub.Go).
 func (c *Client) Context() context.Context {
 	return c.ctx
 }
@@ -85,9 +88,9 @@ func (c *Client) Reply(m Message, event string, data any) bool {
 	return c.Send(Event{Event: event, ID: m.ID, Data: data})
 }
 
-// Error answers m with chat:error {message: text}.
-func (c *Client) Error(m Message, text string) bool {
-	return c.Reply(m, EventError, errorData{Message: text})
+// Error answers m with chat:error, whose data is d.
+func (c *Client) Error(m Message, d ErrorData) bool {
+	return c.Reply(m, EventError, d)
 }
 
 // sendRaw queues an event that is JSON already (see Send).
@@ -132,11 +135,19 @@ func (c *Client) run() (websocket.StatusCode, string) {
 		c.watch()
 	}()
 	err := c.read()
-	// The other end closed the socket, or the connection broke: then
-	// nobody has called stop yet. (After a stop, these calls do nothing.)
-	if websocket.CloseStatus(err) != -1 {
+	// The other end closed the socket, sent too much, or the connection
+	// broke: then nobody has called stop yet. (After a stop, these calls do
+	// nothing.)
+	switch {
+	case errors.Is(err, websocket.ErrMessageTooBig):
+		// coder/websocket has sent the close frame 1009 already. The writer's
+		// Close sends no second one: it reads the rest of the message, and
+		// waits for the other end's answer. Closed with that rest unread, the
+		// connection would be reset, and the client could lose the 1009.
+		c.stop(websocket.StatusMessageTooBig, reasonMessageTooBig)
+	case websocket.CloseStatus(err) != -1:
 		c.stop(websocket.CloseStatus(err), "closed by the client")
-	} else {
+	default:
 		c.stop(0, "connection lost")
 	}
 	wg.Wait()
@@ -177,16 +188,16 @@ func (c *Client) handle(typ websocket.MessageType, b []byte) {
 			c.stop(websocket.StatusPolicyViolation, reasonTooManyMessages)
 			return
 		}
-		c.Error(m, msgSlowDown)
+		c.Error(m, ErrorData{Code: CodeRateLimited, Message: msgSlowDown, RetryAfter: int(math.Ceil(slowDownWait.Seconds()))})
 		return
 	}
 	if !ok {
-		c.Error(m, msgInvalid)
+		c.Error(m, ErrorData{Code: CodeInvalidMessage, Message: MsgInvalid})
 		return
 	}
 	h, found := c.handlers[m.Event]
 	if !found {
-		c.Error(m, msgUnknown)
+		c.Error(m, ErrorData{Code: CodeInvalidMessage, Message: msgUnknown})
 		return
 	}
 	h(c.ctx, c, m)

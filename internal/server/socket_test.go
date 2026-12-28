@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,10 +97,14 @@ func openSocket(t *testing.T, srv *servertest.Server, token string) (*websocket.
 }
 
 // The socket through the real router: a ticket from POST
-// /api/v1/chat/ws-ticket opens GET /chat once; system:ping answers, and the
-// chat's events say "Not available yet" until Day 18.
+// /api/v1/chat/ws-ticket opens GET /chat once; system:ping answers; the
+// chat's events refuse data of the wrong shape with "Invalid message", and
+// the message's id. Without a database, a message of the right shape makes
+// the tutor panic: the client still gets its chat:error, and the log the
+// stack.
 func TestTheSocketThroughTheRouter(t *testing.T) {
-	srv := servertest.New(t, servertest.Options{NoDatabase: true})
+	logs := &lockedLog{}
+	srv := servertest.New(t, servertest.Options{NoDatabase: true, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	token := srv.Token(t, 42)
 	res := testutil.MustStatus(t, testutil.Do(t, srv, http.MethodPost, "/api/v1/chat/ws-ticket", token, nil), http.StatusCreated)
 	got := testutil.Data[ws.TicketResponse](t, res)
@@ -117,13 +123,25 @@ func TestTheSocketThroughTheRouter(t *testing.T) {
 		t.Errorf("ping: %+v", e)
 	}
 	for _, msg := range []string{
-		`{"event":"chat:sendMessage","id":"s1","data":{"chatId":12,"content":"What is a cell?"}}`,
-		`{"event":"chat:editMessage","id":"s1","data":{"chatId":12,"messageId":40,"content":"What is a gene?"}}`,
+		`{"event":"chat:sendMessage","id":"s1","data":{"chatId":"12","content":"What is a cell?"}}`,
+		`{"event":"chat:sendMessage","id":"s1","data":{"chatId":12.5,"content":"What is a cell?"}}`,
+		`{"event":"chat:sendMessage","id":"s1","data":{"chatId":0,"content":"What is a cell?"}}`,
+		`{"event":"chat:sendMessage","id":"s1","data":{"chatId":12,"content":null}}`,
+		`{"event":"chat:sendMessage","id":"s1","data":[12]}`,
+		`{"event":"chat:editMessage","id":"s1","data":{"chatId":12,"content":"What is a gene?"}}`,
+		`{"event":"chat:editMessage","id":"s1","data":{"chatId":12,"messageId":-40,"content":"What is a gene?"}}`,
 	} {
 		sendText(t, conn, msg)
-		if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s1" || string(e.Data) != `{"message":"Not available yet"}` {
-			t.Errorf("%s: %+v, want chat:error Not available yet", msg, e)
+		if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s1" || string(e.Data) != `{"code":"invalid_message","message":"Invalid message"}` {
+			t.Errorf("%s: %+v, want chat:error Invalid message", msg, e)
 		}
+	}
+	sendText(t, conn, `{"event":"chat:sendMessage","id":"s2","data":{"chatId":12,"content":"What is a cell?"}}`)
+	if e := readEvent(t, conn); e.Event != ws.EventError || e.ID != "s2" || string(e.Data) != `{"chatId":12,"code":"internal","message":"Internal server error"}` {
+		t.Errorf("a panic of the tutor: %+v, want chat:error Internal server error", e)
+	}
+	if !strings.Contains(logs.String(), `msg="a chat message panicked" chat_id=12 user_id=42`) || !strings.Contains(logs.String(), `stack="goroutine `) {
+		t.Errorf("the log has no panic with its stack:\n%s", logs)
 	}
 	again, _, err := srv.Socket(t, "?ticket="+got.Ticket, nil)
 	if err != nil {
@@ -328,4 +346,23 @@ func TestTheRouterMakesAHubFromTheConfig(t *testing.T) {
 	if ce := closeOf(t, second); ce.Code != ws.CodeTooManySockets || ce.Reason != "too many connections" {
 		t.Errorf("a second socket: %v, want 4429 too many connections", ce)
 	}
+}
+
+// lockedLog is a log buffer that the server's goroutines may write to at
+// the same time.
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

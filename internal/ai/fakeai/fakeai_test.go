@@ -269,3 +269,48 @@ func TestCardsRepeatNone(t *testing.T) {
 		t.Errorf("cards %v, want %v", got.Cards, want)
 	}
 }
+
+// StreamText streams TutorAnswer word by word, WordDelay apart (50 ms from
+// NewGenerator), and stops at an error of onChunk or the end of ctx.
+func TestStreamText(t *testing.T) {
+	if d := NewGenerator().WordDelay; d != 50*time.Millisecond {
+		t.Errorf("NewGenerator's WordDelay is %v, want 50ms", d)
+	}
+	if TutorAnswer != "This is a fake tutor answer about your materials." {
+		t.Errorf("TutorAnswer is %q", TutorAnswer)
+	}
+	g := &Generator{WordDelay: 10 * time.Millisecond}
+	var got []string
+	start := time.Now()
+	res, err := g.StreamText(context.Background(), ai.Request{Prompt: "What is a cell?"}, func(c string) error {
+		got = append(got, c)
+		return nil
+	})
+	want := []string{"This", " is", " a", " fake", " tutor", " answer", " about", " your", " materials."}
+	if err != nil || !slices.Equal(got, want) || res.Text != TutorAnswer || res.FinishReason != "STOP" {
+		t.Errorf("StreamText = %+v, %v, chunks %q", res, err, got)
+	}
+	if d := time.Since(start); d < 9*10*time.Millisecond {
+		t.Errorf("it took %v, want 10 ms before each of the 9 words", d)
+	}
+	errStop := errors.New("stop")
+	res, err = g.StreamText(context.Background(), ai.Request{Prompt: "p"}, func(c string) error {
+		if c == " a" {
+			return errStop
+		}
+		return nil
+	})
+	if !errors.Is(err, errStop) || res.Text != "This is a" {
+		t.Errorf("onChunk's error: %+v, %v", res, err)
+	}
+}
+
+// A ctx that ends while a word waits stops the stream with ctx's error.
+func TestStreamTextStopsWithTheContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	res, err := (&Generator{WordDelay: 20 * time.Millisecond}).StreamText(ctx, ai.Request{Prompt: "p"}, func(string) error { return nil })
+	if !errors.Is(err, context.DeadlineExceeded) || res.Text != "This" {
+		t.Errorf("StreamText = %+v, %v; want the first word, then the deadline", res, err)
+	}
+}

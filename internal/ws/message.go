@@ -17,12 +17,25 @@ const (
 	EventError = "chat:error"   // the server: a message could not be served
 )
 
-// The messages of chat:error.
+// The messages of the chat:errors that package ws sends itself.
 const (
-	msgInvalid      = "Invalid message"
-	msgUnknown      = "Unknown event"
-	msgSlowDown     = "Too many messages, slow down"
-	MsgNotAvailable = "Not available yet" // for the events that come later
+	// MsgInvalid: a message that is not what its event needs. Package chat
+	// says it too, for data of the wrong shape.
+	MsgInvalid  = "Invalid message"
+	msgUnknown  = "Unknown event"
+	msgSlowDown = "Too many messages, slow down"
+)
+
+// The codes of the chat:errors that package ws sends itself. Package chat
+// sends the others, and these two too (see README.md).
+const (
+	// CodeInvalidMessage: a message that cannot be served as it is: not
+	// JSON, no event or an unknown one, data of the wrong shape, a text of
+	// the wrong length.
+	CodeInvalidMessage = "invalid_message"
+	// CodeRateLimited: too many messages; for package chat, a limit of the
+	// AI. RetryAfter says how many seconds to wait.
+	CodeRateLimited = "rate_limited"
 )
 
 // maxIDLength is the longest id a client's message may have.
@@ -53,15 +66,23 @@ type Event struct {
 // HandlerFunc serves one event of a client. ctx ends when the socket ends,
 // and the handler answers through c (Reply, Error, Send). It runs in the
 // socket's reader, which reads nothing else meanwhile: work that takes time
-// (Day 18: the AI) must go on in a goroutine of its own, on ctx.
+// (the AI's answer) must go on in Hub.Go, and the handler return at once.
 type HandlerFunc func(ctx context.Context, c *Client, m Message)
 
 // Handlers are the events a socket serves, by name.
 type Handlers map[string]HandlerFunc
 
-// errorData is the data of chat:error.
-type errorData struct {
-	Message string `json:"message"`
+// ErrorData is the data of chat:error, of every error the client gets: Code
+// for the frontend, Message for the student. ChatID and MessageID are there
+// when the error is about a chat, and about an answer that was begun;
+// RetryAfter, in seconds, only with rate_limited. The fields go out in this
+// order.
+type ErrorData struct {
+	ChatID     int64  `json:"chatId,omitempty"`
+	MessageID  int64  `json:"messageId,omitempty"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	RetryAfter int    `json:"retryAfter,omitempty"`
 }
 
 // readyData is the data of system:ready.

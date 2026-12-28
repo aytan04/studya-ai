@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/testutil"
@@ -419,5 +421,101 @@ func TestDeleteChatWithPostgres(t *testing.T) {
 	}
 	if n := w.count(t, "SELECT count(*) FROM messages WHERE chat_id = $1", kept); n != 1 {
 		t.Error("a refused Delete deleted messages")
+	}
+}
+
+// MarkInterruptedMessages marks only the answers that are still
+// 'streaming' and older than the age it gets: 'failed', "interrupted". A
+// younger one, which the old server of a deploy may still be writing, and
+// every message that is not streaming keep their state. ListMessages gives
+// each message's state back.
+func TestMarkInterruptedWithPostgres(t *testing.T) {
+	tx := testutil.Tx(t)
+	w := newDBWorld(t, tx)
+	ctx := context.Background()
+	chat := testutil.NewChat(t, tx, w.bench, w.member).ID
+	rateLimited := "rate_limited"
+	// The times come from the database's clock, which MarkInterrupted's now()
+	// reads: this machine's clock can be a minute off Docker's.
+	var now time.Time
+	if err := tx.QueryRow(ctx, "SELECT now()").Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	old, young := now.Add(-3*time.Minute), now.Add(-30*time.Second)
+	add := func(status string, code *string, at time.Time) int64 {
+		return testutil.NewMessage(t, tx, chat, func(m *db.Message) {
+			m.Role, m.Content, m.Status, m.ErrorCode, m.CreatedAt = "assistant", "", status, code, at
+		}).ID
+	}
+	want := map[int64]string{
+		add("streaming", nil, old):                 "failed/interrupted",
+		add("streaming", nil, young):               "streaming/",
+		add("complete", nil, old):                  "complete/",
+		add("failed", &rateLimited, old):           "failed/rate_limited",
+		add("stopped", nil, old):                   "stopped/",
+		add("streaming", nil, old.Add(-time.Hour)): "failed/interrupted",
+	}
+	n, err := w.repo.MarkInterrupted(ctx, 2*time.Minute)
+	if err != nil || n < 2 {
+		// Other tests' rows count too, but only old streaming ones: never fewer than ours.
+		t.Fatalf("MarkInterrupted = %d, %v; want at least the 2 old streaming answers", n, err)
+	}
+	page, err := w.repo.Messages(ctx, chat, math.MaxInt64, 10)
+	if err != nil || len(page) != len(want) {
+		t.Fatalf("Messages = %d messages, %v", len(page), err)
+	}
+	for _, m := range page {
+		code := ""
+		if m.ErrorCode != nil {
+			code = *m.ErrorCode
+		}
+		if got := m.Status + "/" + code; got != want[m.ID] {
+			t.Errorf("message %d: %s, want %s", m.ID, got, want[m.ID])
+		}
+	}
+}
+
+// A new message is 'complete', without an error code; a status or an error
+// code outside their lists is refused (23514, check_violation).
+func TestMessageStatusColumnsWithPostgres(t *testing.T) {
+	tx := testutil.Tx(t)
+	w := newDBWorld(t, tx)
+	ctx := context.Background()
+	chat := testutil.NewChat(t, tx, w.bench, w.member).ID
+	var status string
+	var code *string
+	if err := tx.QueryRow(ctx, `INSERT INTO messages (chat_id, role, content) VALUES ($1, 'user', 'Hi')
+		RETURNING status, error_code`, chat).Scan(&status, &code); err != nil || status != "complete" || code != nil {
+		t.Errorf("a new message: %q, %v, %v; want complete, no error code", status, code, err)
+	}
+	for _, bad := range []struct{ name, status, code string }{
+		{"an unknown status", "thinking", ""},
+		{"an unknown error code", "failed", "oops"},
+		{"a status in capitals", "COMPLETE", ""},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			sp, err := tx.Begin(ctx) // a savepoint: the error must not end the test's transaction
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = sp.Rollback(ctx) }()
+			_, err = sp.Exec(ctx, `INSERT INTO messages (chat_id, role, content, status, error_code)
+				VALUES ($1, 'assistant', '', $2, NULLIF($3, ''))`, chat, bad.status, bad.code)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+				t.Errorf("got %v, want a check_violation", err)
+			}
+		})
+	}
+	for _, good := range []string{"rate_limited", "unavailable", "timeout", "invalid_output", "truncated", "not_configured", "interrupted", "internal"} {
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sp.Exec(ctx, `INSERT INTO messages (chat_id, role, content, status, error_code)
+			VALUES ($1, 'assistant', '', 'failed', $2)`, chat, good); err != nil {
+			t.Errorf("error code %s: %v", good, err)
+		}
+		_ = sp.Rollback(ctx)
 	}
 }

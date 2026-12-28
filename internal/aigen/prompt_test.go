@@ -98,4 +98,11 @@ func TestNoModel(t *testing.T) {
 	if err := (NoModel{}).GenerateJSON(context.Background(), ai.Request{Prompt: "Hi"}, &ai.Schema{Type: ai.TypeString}, &out); !errors.Is(err, ai.ErrNotConfigured) {
 		t.Errorf("GenerateJSON = %v, want ai.ErrNotConfigured", err)
 	}
+	called := false
+	if _, err := (NoModel{}).StreamText(context.Background(), ai.Request{Prompt: "Hi"}, func(string) error {
+		called = true
+		return nil
+	}); !errors.Is(err, ai.ErrNotConfigured) || called {
+		t.Errorf("StreamText = %v (onChunk called: %v), want ai.ErrNotConfigured and no chunk", err, called)
+	}
 }

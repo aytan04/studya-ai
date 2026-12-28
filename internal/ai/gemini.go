@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -284,33 +285,10 @@ func (g *Gemini) GenerateJSON(ctx context.Context, req Request, schema *Schema, 
 // generate sends req to the model, in at most generateTimeout. With a
 // schema, the answer must be JSON that fits it.
 func (g *Gemini) generate(ctx context.Context, req Request, schema *Schema) (*genai.GenerateContentResponse, error) {
-	if strings.TrimSpace(req.Prompt) == "" {
-		return nil, errors.New("ai: the request has no prompt")
+	contents, config, err := build(req, schema)
+	if err != nil {
+		return nil, err
 	}
-	// The files come first, then the question: the order Google's examples use.
-	parts := make([]*genai.Part, 0, len(req.FileURIs)+1)
-	for _, f := range req.FileURIs {
-		parts = append(parts, genai.NewPartFromURI(f.URI, f.MIMEType))
-	}
-	parts = append(parts, genai.NewPartFromText(req.Prompt))
-	contents := []*genai.Content{genai.NewContentFromParts(parts, genai.RoleUser)}
-
-	config := &genai.GenerateContentConfig{
-		Temperature:     req.Temperature,
-		MaxOutputTokens: req.MaxOutputTokens,
-		// Without this, the SDK sends more requests by itself to finish an
-		// answer that the server cut, and each one counts against the free
-		// tier's limits. Here one call is one request.
-		AutomaticContinuation: genai.Ptr(false),
-	}
-	if req.System != "" {
-		config.SystemInstruction = genai.NewContentFromText(req.System, genai.RoleUser)
-	}
-	if schema != nil {
-		config.ResponseMIMEType = "application/json"
-		config.ResponseSchema = toGenaiSchema(schema)
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, g.generateTimeout)
 	defer cancel()
 	resp, err := safeCall(func() (*genai.GenerateContentResponse, error) {
@@ -324,6 +302,162 @@ func (g *Gemini) generate(ctx context.Context, req Request, schema *Schema) (*ge
 	}
 	addUsage(req.Usage, resp.UsageMetadata)
 	return resp, nil
+}
+
+// build turns req into what the SDK sends: a content for each turn of the
+// History, then one user turn with the files and the question, and the
+// config. With a schema, the answer must be JSON that fits it.
+func build(req Request, schema *Schema) ([]*genai.Content, *genai.GenerateContentConfig, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, nil, errors.New("ai: the request has no prompt")
+	}
+	contents := make([]*genai.Content, 0, len(req.History)+1)
+	for i, turn := range req.History {
+		if turn.Role != RoleUser && turn.Role != RoleModel {
+			return nil, nil, fmt.Errorf("ai: turn %d of the history has the role %q, not %s or %s", i, turn.Role, RoleUser, RoleModel)
+		}
+		if strings.TrimSpace(turn.Text) == "" {
+			return nil, nil, fmt.Errorf("ai: turn %d of the history has no text", i)
+		}
+		contents = append(contents, genai.NewContentFromText(turn.Text, genai.Role(turn.Role)))
+	}
+	// The files come first, then the question: the order Google's examples use.
+	parts := make([]*genai.Part, 0, len(req.FileURIs)+1)
+	for _, f := range req.FileURIs {
+		parts = append(parts, genai.NewPartFromURI(f.URI, f.MIMEType))
+	}
+	parts = append(parts, genai.NewPartFromText(req.Prompt))
+	contents = append(contents, genai.NewContentFromParts(parts, genai.RoleUser))
+
+	config := &genai.GenerateContentConfig{
+		Temperature:     req.Temperature,
+		MaxOutputTokens: req.MaxOutputTokens,
+		// Without this, the SDK sends more requests by itself to finish an
+		// answer that the server cut, and each one counts against the free
+		// tier's limits: in a stream too. Here one call is one request.
+		AutomaticContinuation: genai.Ptr(false),
+	}
+	if req.System != "" {
+		config.SystemInstruction = genai.NewContentFromText(req.System, genai.RoleUser)
+	}
+	if schema != nil {
+		config.ResponseMIMEType = "application/json"
+		config.ResponseSchema = toGenaiSchema(schema)
+	}
+	return contents, config, nil
+}
+
+// StreamText asks the model req, as GenerateText does, and streams its
+// answer to onChunk (see Generator). The whole stream has generateTimeout.
+func (g *Gemini) StreamText(ctx context.Context, req Request, onChunk func(chunk string) error) (StreamResult, error) {
+	if g.client == nil {
+		return StreamResult{}, ErrNotConfigured
+	}
+	contents, config, err := build(req, nil)
+	if err != nil {
+		return StreamResult{}, err
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, g.generateTimeout)
+	defer cancel()
+	var s streamed
+	err = s.read(ctx, g.client.Models.GenerateContentStream(ctx, g.model, contents, config), onChunk)
+	addUsage(req.Usage, s.usage)
+	switch {
+	case s.stop != nil:
+		err = s.stop
+	case err == nil:
+		err = s.outcome()
+	}
+	g.logStream(ctx, start, &s, err)
+	return s.result(), err
+}
+
+// streamed is what a stream has brought: the text, how many chunks held
+// some, the last token counts (each chunk carries the totals so far), why
+// the model stopped, whether the question was blocked, and the error with
+// which onChunk stopped the stream.
+type streamed struct {
+	text    strings.Builder
+	chunks  int
+	usage   *genai.GenerateContentResponseUsageMetadata
+	reason  genai.FinishReason
+	blocked genai.BlockedReason
+	stop    error
+}
+
+// read reads the chunks until the stream ends, and calls onChunk with the
+// text of each. It returns the stream's error, mapped; an error of onChunk
+// ends it too, and goes to s.stop. Leaving the loop early closes the
+// stream: the SDK's iterator closes the answer's body when it returns. A
+// panic, in the SDK or in onChunk, comes back as ErrUnavailable, as in
+// safeCall.
+func (s *streamed) read(ctx context.Context, chunks iter.Seq2[*genai.GenerateContentResponse, error], onChunk func(string) error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &apiError{kind: ErrUnavailable, err: fmt.Errorf("the stream panicked, in the Gemini SDK or in onChunk: %v", r)}
+		}
+	}()
+	for resp, cerr := range chunks {
+		if cerr != nil {
+			return mapError(ctx, cerr, ErrBadModel)
+		}
+		if resp == nil {
+			continue
+		}
+		if resp.UsageMetadata != nil {
+			s.usage = resp.UsageMetadata
+		}
+		if fb := resp.PromptFeedback; fb != nil && fb.BlockReason != "" {
+			s.blocked = fb.BlockReason
+			return nil
+		}
+		if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
+			s.reason = resp.Candidates[0].FinishReason
+		}
+		chunk := resp.Text()
+		if chunk == "" {
+			continue
+		}
+		s.text.WriteString(chunk)
+		s.chunks++
+		if err := onChunk(chunk); err != nil {
+			s.stop = err
+			return nil
+		}
+	}
+	return nil
+}
+
+// outcome is how a stream that read to its end went: nil for an answer the
+// model finished; ErrTruncated for one that reached MaxOutputTokens;
+// ErrInvalidOutput for a blocked question, an empty answer, or an answer
+// that the model stopped for any other reason (SAFETY, RECITATION, …). By
+// then the caller may have shown some of it: it still must not count as
+// an answer.
+func (s *streamed) outcome() error {
+	if s.blocked != "" {
+		return fmt.Errorf("%w: the question was blocked (%s)", ErrInvalidOutput, s.blocked)
+	}
+	if strings.TrimSpace(s.text.String()) == "" {
+		return fmt.Errorf("%w: the answer is empty (finish reason %q)", ErrInvalidOutput, s.reason)
+	}
+	switch s.reason {
+	case genai.FinishReasonStop, genai.FinishReasonUnspecified, "":
+		return nil
+	case genai.FinishReasonMaxTokens:
+		return fmt.Errorf("%w (finish reason %s)", ErrTruncated, s.reason)
+	}
+	return fmt.Errorf("%w: the model stopped the answer (finish reason %s)", ErrInvalidOutput, s.reason)
+}
+
+// result is the StreamResult of what came.
+func (s *streamed) result() StreamResult {
+	res := StreamResult{Text: s.text.String(), FinishReason: string(s.reason)}
+	if s.usage != nil {
+		res.InputTokens, res.OutputTokens = s.usage.PromptTokenCount, s.usage.CandidatesTokenCount
+	}
+	return res
 }
 
 // addUsage adds the tokens of an answer to u, when the caller asked for them.
@@ -451,17 +585,43 @@ func safeCall[T any](call func() (T, error)) (result T, err error) {
 // logGenerate logs one generate call: the model, the tokens, how long it
 // took and how it failed. Never the question or the answer.
 func (g *Gemini) logGenerate(ctx context.Context, start time.Time, op string, resp *genai.GenerateContentResponse, err error) {
-	args := []any{"op", op, "model", g.model}
-	if resp != nil && resp.UsageMetadata != nil {
-		u := resp.UsageMetadata
-		args = append(args, "input_tokens", u.PromptTokenCount, "output_tokens", u.CandidatesTokenCount,
-			"thinking_tokens", u.ThoughtsTokenCount)
+	var usage *genai.GenerateContentResponseUsageMetadata
+	if resp != nil {
+		usage = resp.UsageMetadata
 	}
+	args := usageArgs([]any{"op", op, "model", g.model}, usage)
 	if err != nil {
 		g.logFailure(ctx, start, args, err)
 		return
 	}
 	g.logDone(ctx, start, args)
+}
+
+// logStream logs one streamed answer as logGenerate logs a call, with how
+// many chunks came and why the model stopped. A stream that its caller
+// stopped, with onChunk's error or by cancelling ctx (the user left), is
+// no failure of Gemini: it is logged as stopped. Never a chunk.
+func (g *Gemini) logStream(ctx context.Context, start time.Time, s *streamed, err error) {
+	args := usageArgs([]any{"op", "stream_text", "model", g.model, "chunks", s.chunks, "finish_reason", string(s.reason)}, s.usage)
+	switch {
+	case s.stop != nil || errors.Is(err, context.Canceled):
+		args = append(args, "duration", time.Since(start).Round(time.Millisecond))
+		g.logger.InfoContext(ctx, "gemini stream stopped by its caller", args...)
+	case err != nil:
+		g.logFailure(ctx, start, args, err)
+	default:
+		g.logDone(ctx, start, args)
+	}
+}
+
+// usageArgs adds the token counts of u to the log's args, when there are
+// some.
+func usageArgs(args []any, u *genai.GenerateContentResponseUsageMetadata) []any {
+	if u == nil {
+		return args
+	}
+	return append(args, "input_tokens", u.PromptTokenCount, "output_tokens", u.CandidatesTokenCount,
+		"thinking_tokens", u.ThoughtsTokenCount)
 }
 
 // logDone logs a call that worked.

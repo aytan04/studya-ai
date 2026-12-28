@@ -58,12 +58,50 @@ type Generator interface {
 	// unmarshals the answer into out, which must be a pointer. An answer that
 	// is not such JSON, or that was cut, is ErrInvalidOutput.
 	GenerateJSON(ctx context.Context, req Request, schema *Schema, out any) error
+	// StreamText asks the model req, and calls onChunk with each piece of
+	// the answer as it comes, in order. An error of onChunk stops the
+	// stream at once, and StreamText returns it as it is. The result holds
+	// the whole text, also next to an error: then the text that came before
+	// it. An answer that reached MaxOutputTokens is ErrTruncated; a blocked
+	// question, an empty answer, or an answer that the model stopped for
+	// safety or another reason is ErrInvalidOutput.
+	StreamText(ctx context.Context, req Request, onChunk func(chunk string) error) (StreamResult, error)
+}
+
+// The roles of a Turn, as Gemini names them: the user's message, and the
+// model's answer.
+const (
+	RoleUser  = "user"
+	RoleModel = "model"
+)
+
+// Turn is one earlier message of a conversation, as text: the user's
+// (RoleUser) or the model's (RoleModel).
+type Turn struct {
+	Role string
+	Text string
+}
+
+// StreamResult is how a streamed answer ended: its whole text, the tokens
+// the API counted (OutputTokens without the thinking), and why the model
+// stopped, as Gemini names it: "STOP", "MAX_TOKENS", "SAFETY", …, or empty
+// when the stream ended before the model said. StreamText returns it with
+// its error too: Text is then what came before the error.
+type StreamResult struct {
+	Text         string
+	InputTokens  int32
+	OutputTokens int32
+	FinishReason string
 }
 
 // Request is one question to the model.
 type Request struct {
-	System          string    // how to answer: the model's instructions; may be empty
-	Prompt          string    // the question itself
+	System string // how to answer: the model's instructions; may be empty
+	// History is the conversation before Prompt, oldest first, for a chat:
+	// the model answers Prompt with it in mind. Every turn needs a role and
+	// some text. Empty for a question on its own.
+	History         []Turn
+	Prompt          string    // the question itself: the last turn, the user's
 	FileURIs        []FileRef // the files the model reads with the question
 	Temperature     *float32  // how much answers may vary; nil: the model's default
 	MaxOutputTokens int32     // the longest answer, in tokens; 0: the model's own limit
@@ -102,12 +140,14 @@ var (
 	// key can use. The server is misconfigured too.
 	ErrBadModel = errors.New("ai: the model does not exist")
 	// ErrInvalidOutput: the model's answer cannot be used: there is none, it
-	// was blocked, or its JSON does not fit.
+	// was blocked, or its JSON does not fit. A stream also gets it when the
+	// model stopped the answer for safety, copyright or another reason.
 	ErrInvalidOutput = errors.New("ai: the model's answer cannot be used")
-	// ErrTruncated: the answer stopped before its end. It reached
-	// MaxOutputTokens, or the model stopped for another reason (safety,
-	// copyright). GenerateText returns it together with the part that was
-	// written.
+	// ErrTruncated: the answer stopped before its end. GenerateText returns
+	// it together with the part that was written, when the answer reached
+	// MaxOutputTokens or the model stopped for another reason (safety,
+	// copyright). StreamText returns it only for MaxOutputTokens, with the
+	// text in its result.
 	ErrTruncated = errors.New("ai: the answer was cut off")
 )
 

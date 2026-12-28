@@ -43,8 +43,10 @@ var delayInText = regexp.MustCompile(`retryDelay:([0-9.]+s)`)
 
 // bodyInError marks the SDK errors whose text quotes a whole request or
 // answer: what the user sent, or what the model wrote. mapError replaces
-// them, so no log ever holds a prompt or an answer.
-var bodyInError = []string{"error unmarshalling response", "error encoding body", "error reading response body"}
+// them, so no log ever holds a prompt or an answer. A stream's chunk that
+// the SDK cannot read comes back as "iterateResponseStream: … data:{the
+// chunk}".
+var bodyInError = []string{"error unmarshalling response", "error encoding body", "error reading response body", "iterateResponseStream:"}
 
 // mapError turns an error of the SDK into one of the package's errors. It is
 // the one place that knows how the SDK and the API report errors. ctx is the

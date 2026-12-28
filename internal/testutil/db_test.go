@@ -438,14 +438,20 @@ func TestChatFactories(t *testing.T) {
 	}
 	question := NewMessage(t, tx, chat.ID)
 	answer := NewMessage(t, tx, chat.ID, func(m *db.Message) { m.Role, m.Content, m.CreatedAt = "assistant", "The unit of life.", hourAgo })
-	if question.Role != "user" || question.Content != "What is a cell?" || question.ChatID != chat.ID || question.CreatedAt.IsZero() {
+	if question.Role != "user" || question.Content != "What is a cell?" || question.ChatID != chat.ID || question.CreatedAt.IsZero() ||
+		question.Status != "complete" || question.ErrorCode != nil {
 		t.Errorf("the question: %+v", question)
+	}
+	code := "rate_limited"
+	failed := NewMessage(t, tx, chat.ID, func(m *db.Message) { m.Role, m.Status, m.ErrorCode = "assistant", "failed", &code })
+	if failed.Status != "failed" || failed.ErrorCode == nil || *failed.ErrorCode != "rate_limited" {
+		t.Errorf("the failed answer: %+v", failed)
 	}
 	if answer.Role != "assistant" || answer.Content != "The unit of life." || !answer.CreatedAt.Equal(hourAgo) || answer.ID <= question.ID {
 		t.Errorf("the answer: %+v", answer)
 	}
 	rows, err := db.New(tx).ListChats(ctx, db.ListChatsParams{WorkbenchID: wb.ID, UserID: u.ID})
-	if err != nil || len(rows) != 2 || rows[0].ID != chat.ID || rows[0].MessageCount != 2 || rows[1].ID != named.ID {
-		t.Errorf("ListChats: %+v, %v; want the chat with 2 messages, then the one updated an hour ago", rows, err)
+	if err != nil || len(rows) != 2 || rows[0].ID != chat.ID || rows[0].MessageCount != 3 || rows[1].ID != named.ID {
+		t.Errorf("ListChats: %+v, %v; want the chat with 3 messages, then the one updated an hour ago", rows, err)
 	}
 }

@@ -124,7 +124,7 @@ func newSocketTest(t *testing.T, change ...func(*Deps)) *socketTest {
 		Tickets:   st.tickets,
 		Auth:      authn,
 		Blocklist: st.blocks,
-		Hub:       NewHub(0, 0),
+		Hub:       NewHub(0, 0, logger),
 		Handlers:  Handlers{"test:echo": echo},
 		Origins:   []string{testOrigin},
 		Logger:    logger,
@@ -288,6 +288,16 @@ func errorOf(t *testing.T, e received) string {
 		t.Fatalf("got %s, want a chat:error", e.raw)
 	}
 	return d.Message
+}
+
+// codeOf is the code of a chat:error.
+func codeOf(t *testing.T, e received) string {
+	t.Helper()
+	var d ErrorData
+	if e.Event != EventError || json.Unmarshal(e.Data, &d) != nil {
+		t.Fatalf("got %s, want a chat:error", e.raw)
+	}
+	return d.Code
 }
 
 // eventually waits up to 5 seconds for ok.

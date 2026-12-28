@@ -57,11 +57,18 @@ type ChatDetail struct {
 }
 
 // MessageResponse is a message as the API sends it. Role is "user" for what
-// the user wrote, "assistant" for the AI's answer.
+// the user wrote, "assistant" for the AI's answer. Status is "complete" for
+// every message of the user, and for an answer that was fully written; an
+// answer may also be "streaming" (being written: Content is empty until
+// it ends), "failed" or "stopped". ErrorCode says why it failed
+// ("rate_limited", "unavailable", "interrupted", …), and is left out when
+// nothing went wrong.
 type MessageResponse struct {
 	ID        int64     `json:"id"`
 	Role      string    `json:"role"`
 	Content   string    `json:"content"`
+	Status    string    `json:"status"`
+	ErrorCode string    `json:"errorCode,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -99,7 +106,7 @@ func chatsOf(rows []db.ListChatsRow) []ChatResponse {
 func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetail {
 	messages := make([]MessageResponse, 0, len(page))
 	for _, m := range page {
-		messages = append(messages, MessageResponse{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt.UTC()})
+		messages = append(messages, messageOf(m))
 	}
 	return ChatDetail{
 		ChatResponse: ChatResponse{
@@ -114,6 +121,59 @@ func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetai
 		Messages: messages,
 		HasMore:  hasMore,
 	}
+}
+
+// messageOf is a message as the API sends it, in the routes and in the
+// events.
+func messageOf(m db.Message) MessageResponse {
+	return MessageResponse{
+		ID:        m.ID,
+		Role:      m.Role,
+		Content:   m.Content,
+		Status:    m.Status,
+		ErrorCode: deref(m.ErrorCode),
+		CreatedAt: m.CreatedAt.UTC(),
+	}
+}
+
+// The data of the tutor's events on the WebSocket (see tutor.go and
+// README.md). The data of chat:error is ws.ErrorData.
+
+// UserMessageData is chat:userMessage: the student's message, as it was
+// saved. After an edit, Edited is true, and every message after
+// RemovedAfterID (the edited one) is gone: the frontend removes them.
+type UserMessageData struct {
+	ChatID         int64           `json:"chatId"`
+	Message        MessageResponse `json:"message"`
+	Edited         bool            `json:"edited,omitempty"`
+	RemovedAfterID int64           `json:"removedAfterId,omitempty"`
+}
+
+// ChunkData is chat:chunk: the next piece of the answer MessageID, as it
+// comes.
+type ChunkData struct {
+	ChatID    int64  `json:"chatId"`
+	MessageID int64  `json:"messageId"`
+	Chunk     string `json:"chunk"`
+}
+
+// MessageData is chat:message: the whole answer, as it was saved.
+// SkippedFiles is how many of the workbench's files the AI did not read:
+// still being read, failed, past the ten it reads, or without a Gemini
+// copy. ChatTitle is the chat's new title, when this answer named it.
+type MessageData struct {
+	ChatID       int64           `json:"chatId"`
+	Message      MessageResponse `json:"message"`
+	SkippedFiles int             `json:"skippedFiles"`
+	ChatTitle    string          `json:"chatTitle,omitempty"`
+}
+
+// deref is the string s points to, and "" for nil.
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // utc is at in UTC, and nil for nil.

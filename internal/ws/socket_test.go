@@ -239,7 +239,7 @@ func TestAPlainGETIsNoSocket(t *testing.T) {
 // WS_MAX_CONNS: past either, the new one closes with 4429. A socket that
 // ends frees its place.
 func TestTheConnectionLimits(t *testing.T) {
-	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(2, 3) })
+	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(2, 3, nil) })
 	a1, _ := st.open(1)
 	st.open(1)
 	p, _ := st.principal(1)
@@ -300,8 +300,8 @@ func TestEvents(t *testing.T) {
 		{"an unknown event", `{"event":"chat:dance","id":"u1"}`, "u1", "Unknown event"},
 	} {
 		e := ask(tt.msg)
-		if got := errorOf(t, e); got != tt.want || e.ID != tt.id {
-			t.Errorf("%s: %s, want chat:error %q with id %q", tt.name, e.raw, tt.want, tt.id)
+		if got := errorOf(t, e); got != tt.want || e.ID != tt.id || codeOf(t, e) != "invalid_message" {
+			t.Errorf("%s: %s, want chat:error invalid_message %q with id %q", tt.name, e.raw, tt.want, tt.id)
 		}
 	}
 	clock.add(time.Second)
@@ -316,7 +316,7 @@ func TestEvents(t *testing.T) {
 	if e := ask(`{"event":"system:ping","id":"` + strings.Repeat("i", 64) + `"}`); e.Event != EventPong || len(e.ID) != 64 {
 		t.Errorf("an id of 64 characters: %s", e.raw)
 	}
-	if e := ask(`{"event":"chat:dance","id":"u2"}`); e.raw != `{"event":"chat:error","id":"u2","data":{"message":"Unknown event"}}` {
+	if e := ask(`{"event":"chat:dance","id":"u2"}`); e.raw != `{"event":"chat:error","id":"u2","data":{"code":"invalid_message","message":"Unknown event"}}` {
 		t.Errorf("an error as JSON: %s", e.raw)
 	}
 }
@@ -338,12 +338,18 @@ func TestTheMessageSizeLimit(t *testing.T) {
 	if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
 		t.Errorf("a message of 16 KB + 1: %v, want a close with 1009", err)
 	}
-	// The spec's 20 KB, on a socket of its own: 1009 too.
+	// The spec's 20 KB, on a socket of its own: 1009 too, also for a client
+	// that reads it only later. The server reads the rest of the message
+	// before it closes the connection: closed with unread data, it would be
+	// reset, and the client's system would drop the 1009 it had not read.
 	second, _ := st.open(8)
 	send(t, second, head+strings.Repeat("x", 20<<10)+tail)
+	time.Sleep(300 * time.Millisecond)
 	if _, _, err := second.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
-		t.Errorf("a message of 20 KB: %v, want a close with 1009", err)
+		t.Errorf("a message of 20 KB, read later: %v, want a close with 1009", err)
 	}
+	want := `msg="websocket closed" user_id=8 code=1009 reason="message too big" duration=`
+	eventually(t, "the close in the log", func() bool { return strings.Contains(st.logs.String(), want) })
 }
 
 // fakeClock is a clock that moves only when the test moves it.
@@ -379,8 +385,8 @@ func TestTheMessageLimit(t *testing.T) {
 		}
 	}
 	send(t, conn, `{"event":"system:ping","id":"over1"}`)
-	if e := read(t, conn); errorOf(t, e) != "Too many messages, slow down" || e.ID != "over1" {
-		t.Errorf("message 11: %s, want chat:error Too many messages, slow down, with its id", e.raw)
+	if e := read(t, conn); e.raw != `{"event":"chat:error","id":"over1","data":{"code":"rate_limited","message":"Too many messages, slow down","retryAfter":1}}` {
+		t.Errorf("message 11: %s, want chat:error rate_limited, slow down, retryAfter 1, with its id", e.raw)
 	}
 	clock.add(time.Second) // one more token
 	send(t, conn, `{"event":"system:ping","id":"later"}`)
@@ -445,7 +451,7 @@ func TestAFloodIsClosed(t *testing.T) {
 // With the default limit, WS_MAX_CONNS_PER_USER=5, a user's 6th socket is
 // closed with 4429, and the 5 others stay open.
 func TestTheSixthSocketOfAUser(t *testing.T) {
-	st := newSocketTest(t) // NewHub(0, 0): the defaults, 5 and 1000
+	st := newSocketTest(t) // NewHub(0, 0, logger): the defaults, 5 and 1000
 	var open []*websocket.Conn
 	for range 5 {
 		conn, _ := st.open(7)
@@ -477,7 +483,7 @@ func TestASlowConsumerIsClosed(t *testing.T) {
 	sent := 0
 	start := time.Now()
 	for range 500 {
-		n, err := st.hub.SendToUser(7, "test:big", big)
+		n, err := st.hub.SendToUser(7, Event{Event: "test:big", Data: big})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -498,7 +504,7 @@ func TestASlowConsumerIsClosed(t *testing.T) {
 // newTestClient is a client as the handler makes it, without a connection:
 // enough for what does not write or read.
 func newTestClient(userID int64, handlers Handlers) *Client {
-	h := NewHandler(Deps{Hub: NewHub(0, 0), Handlers: handlers, Logger: slog.New(slog.DiscardHandler)})
+	h := NewHandler(Deps{Hub: NewHub(0, 0, nil), Handlers: handlers, Logger: slog.New(slog.DiscardHandler)})
 	return h.newClient(context.Background(), nil, auth.Principal{UserID: userID})
 }
 
@@ -693,18 +699,19 @@ func TestCloseAll(t *testing.T) {
 	check() // no goroutine of the sockets is left
 }
 
-// SendToUser reaches every socket of the user, and nobody else's. Data
-// that cannot be JSON goes to nobody, and is an error.
+// SendToUser reaches every socket of the user, and nobody else's, with the
+// event's id when it has one. Data that cannot be JSON goes to nobody, and
+// is an error.
 func TestSendToUser(t *testing.T) {
 	st := newSocketTest(t)
 	a1, _ := st.open(1)
 	a2, _ := st.open(1)
 	b, _ := st.open(2)
-	if n, err := st.hub.SendToUser(1, "test:hello", map[string]int{"n": 1}); n != 2 || err != nil {
+	if n, err := st.hub.SendToUser(1, Event{Event: "test:hello", ID: "r1", Data: map[string]int{"n": 1}}); n != 2 || err != nil {
 		t.Errorf("SendToUser = %d, %v; want 2 sockets", n, err)
 	}
 	for _, conn := range []*websocket.Conn{a1, a2} {
-		if e := read(t, conn); e.raw != `{"event":"test:hello","data":{"n":1}}` {
+		if e := read(t, conn); e.raw != `{"event":"test:hello","id":"r1","data":{"n":1}}` {
 			t.Errorf("user 1 got %s", e.raw)
 		}
 	}
@@ -712,16 +719,16 @@ func TestSendToUser(t *testing.T) {
 	if e := read(t, b); e.Event != EventPong {
 		t.Errorf("user 2's next message is %s, want only the pong", e.raw)
 	}
-	if n, err := st.hub.SendToUser(2, "test:empty", nil); n != 1 || err != nil {
+	if n, err := st.hub.SendToUser(2, Event{Event: "test:empty"}); n != 1 || err != nil {
 		t.Errorf("SendToUser with no data = %d, %v", n, err)
 	}
 	if e := read(t, b); e.raw != `{"event":"test:empty","data":{}}` {
 		t.Errorf("no data: %s, want data {}", e.raw)
 	}
-	if n, err := st.hub.SendToUser(3, "test:hello", nil); n != 0 || err != nil {
+	if n, err := st.hub.SendToUser(3, Event{Event: "test:hello"}); n != 0 || err != nil {
 		t.Errorf("a user without sockets: %d, %v", n, err)
 	}
-	if n, err := st.hub.SendToUser(1, "test:bad", func() {}); n != 0 || err == nil {
+	if n, err := st.hub.SendToUser(1, Event{Event: "test:bad", Data: func() {}}); n != 0 || err == nil {
 		t.Errorf("data that is no JSON: %d, %v; want 0 and an error", n, err)
 	}
 }
@@ -734,7 +741,7 @@ func TestAWriteThatHangsDropsTheSocket(t *testing.T) {
 	st.open(7)
 	big := strings.Repeat("x", 1<<20)
 	for range 30 { // 30 MB: more than the connection holds, fewer messages than the queue
-		if _, err := st.hub.SendToUser(7, "test:big", big); err != nil {
+		if _, err := st.hub.SendToUser(7, Event{Event: "test:big", Data: big}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -882,7 +889,7 @@ func TestNoGoroutineOutlivesItsSocket(t *testing.T) {
 // Two sockets of one user that open at the same moment cannot both take its
 // last place.
 func TestTheLimitHoldsForSocketsOpenedTogether(t *testing.T) {
-	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(1, 100) })
+	st := newSocketTest(t, func(d *Deps) { d.Hub = NewHub(1, 100, nil) })
 	tickets := make([]string, 8)
 	for i := range tickets {
 		p, _ := st.principal(7)
@@ -962,7 +969,7 @@ func TestTheTicketRoute(t *testing.T) {
 // Register checks the limits and adds under one lock; Unregister frees the
 // place; after CloseAll, Register refuses all.
 func TestHubRegister(t *testing.T) {
-	h := NewHub(2, 3)
+	h := NewHub(2, 3, nil)
 	client := func(userID int64) *Client {
 		return &Client{UserID: userID, done: make(chan struct{}), cancel: func() {}}
 	}
@@ -998,17 +1005,17 @@ func TestHubRegister(t *testing.T) {
 	if err := h.Register(client(4)); !errors.Is(err, ErrClosing) {
 		t.Errorf("after CloseAll: %v", err)
 	}
-	for _, d := range []*Hub{NewHub(0, 0), NewHub(-1, -1)} {
+	for _, d := range []*Hub{NewHub(0, 0, nil), NewHub(-1, -1, nil)} {
 		if d.maxPerUser != 5 || d.maxTotal != 1000 {
 			t.Errorf("the defaults: %d, %d; want 5 and 1000", d.maxPerUser, d.maxTotal)
 		}
 	}
-	if err := NewHub(0, 0).Wait(context.Background()); err != nil {
+	if err := NewHub(0, 0, nil).Wait(context.Background()); err != nil {
 		t.Errorf("Wait on an empty hub: %v", err)
 	}
 	// A user whose last socket ends is forgotten: the map does not grow
 	// with every user who ever opened one.
-	gone := NewHub(0, 0)
+	gone := NewHub(0, 0, nil)
 	c := client(9)
 	if err := gone.Register(c); err != nil {
 		t.Fatal(err)

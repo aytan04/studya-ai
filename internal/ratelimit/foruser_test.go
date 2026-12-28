@@ -186,3 +186,17 @@ func TestQuizAttemptLimitWithRedis(t *testing.T) {
 		t.Errorf("another user: err = %v, want nil", err)
 	}
 }
+
+// The chat's limit: "ai-chat", 30 messages an hour, a budget of its own.
+func TestTheAIChatRule(t *testing.T) {
+	if AIChat.Name != "ai-chat" || AIChat.Limit != redis_rate.PerHour(30) {
+		t.Errorf("AIChat = %q, %v; want ai-chat, 30 an hour", AIChat.Name, AIChat.Limit)
+	}
+	l := &limitRecorder{res: &redis_rate.Result{Allowed: 1, Remaining: 29, RetryAfter: -1}}
+	if err := (Builder{Limiter: l, Logger: testLogger, Enabled: true}).ForUser(AIChat)(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(l.keys, ",") != "rl:ai-chat:42" || len(l.limits) != 1 || l.limits[0] != redis_rate.PerHour(30) {
+		t.Errorf("counted %q with %v, want rl:ai-chat:42 with 30 an hour", l.keys, l.limits)
+	}
+}

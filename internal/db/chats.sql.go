@@ -10,6 +10,57 @@ import (
 	"time"
 )
 
+const addMessage = `-- name: AddMessage :one
+WITH chat AS (
+    UPDATE chats
+    SET updated_at = now()
+    WHERE chats.id = $4 AND chats.user_id = $5
+      AND EXISTS (
+          SELECT 1 FROM workbenches w
+          JOIN workspace_members m ON m.workspace_id = w.workspace_id
+          WHERE w.id = chats.workbench_id AND m.user_id = $5
+      )
+    RETURNING chats.id
+)
+INSERT INTO messages (chat_id, role, content, status)
+SELECT chat.id, $1::text, $2::text, $3::text
+FROM chat
+RETURNING id, chat_id, role, content, created_at, status, error_code
+`
+
+type AddMessageParams struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+	ChatID  int64  `json:"chatId"`
+	UserID  int64  `json:"userId"`
+}
+
+// AddMessage adds a message to the user's own chat, while the user is still
+// in its workspace: the rule of GetChatForUser again, in SQL. It marks the
+// chat as just used (its updated_at), so the chat goes first in the list.
+// No row: there is no such chat for the user any more.
+func (q *Queries) AddMessage(ctx context.Context, arg AddMessageParams) (Message, error) {
+	row := q.db.QueryRow(ctx, addMessage,
+		arg.Role,
+		arg.Content,
+		arg.Status,
+		arg.ChatID,
+		arg.UserID,
+	)
+	var i Message
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.Role,
+		&i.Content,
+		&i.CreatedAt,
+		&i.Status,
+		&i.ErrorCode,
+	)
+	return i, err
+}
+
 const countChats = `-- name: CountChats :one
 SELECT count(*) FROM chats
 WHERE chats.workbench_id = $1 AND chats.user_id = $2
@@ -84,6 +135,121 @@ func (q *Queries) DeleteChat(ctx context.Context, arg DeleteChatParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const deleteMessagesAfter = `-- name: DeleteMessagesAfter :execrows
+DELETE FROM messages
+WHERE messages.chat_id = $1 AND messages.id > $2
+`
+
+type DeleteMessagesAfterParams struct {
+	ChatID  int64 `json:"chatId"`
+	AfterID int64 `json:"afterId"`
+}
+
+// DeleteMessagesAfter deletes the messages of the chat that came after the
+// message after_id: its old answer, and everything since. Run it in the
+// transaction of EditUserMessage, which checked the user's right to the
+// chat.
+func (q *Queries) DeleteMessagesAfter(ctx context.Context, arg DeleteMessagesAfterParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteMessagesAfter, arg.ChatID, arg.AfterID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const editUserMessage = `-- name: EditUserMessage :one
+UPDATE messages
+SET content = $1
+FROM chats c
+WHERE messages.id = $2 AND messages.chat_id = $3 AND messages.role = 'user'
+  AND c.id = messages.chat_id AND c.user_id = $4
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = c.workbench_id AND m.user_id = $4
+  )
+RETURNING messages.id, messages.chat_id, messages.role, messages.content, messages.created_at, messages.status, messages.error_code
+`
+
+type EditUserMessageParams struct {
+	Content string `json:"content"`
+	ID      int64  `json:"id"`
+	ChatID  int64  `json:"chatId"`
+	UserID  int64  `json:"userId"`
+}
+
+// EditUserMessage changes the text of the user's question in their own
+// chat, while they are still in its workspace. Only a 'user' message of
+// that chat: an answer of the AI, a message of another chat, or one that is
+// gone is no row. Run it in one transaction with DeleteMessagesAfter.
+func (q *Queries) EditUserMessage(ctx context.Context, arg EditUserMessageParams) (Message, error) {
+	row := q.db.QueryRow(ctx, editUserMessage,
+		arg.Content,
+		arg.ID,
+		arg.ChatID,
+		arg.UserID,
+	)
+	var i Message
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.Role,
+		&i.Content,
+		&i.CreatedAt,
+		&i.Status,
+		&i.ErrorCode,
+	)
+	return i, err
+}
+
+const finishAnswer = `-- name: FinishAnswer :one
+UPDATE messages
+SET content = $1, status = $2, error_code = $3
+FROM chats c
+WHERE messages.id = $4 AND messages.role = 'assistant' AND messages.status = 'streaming'
+  AND c.id = messages.chat_id AND c.user_id = $5
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = c.workbench_id AND m.user_id = $5
+  )
+RETURNING messages.id, messages.chat_id, messages.role, messages.content, messages.created_at, messages.status, messages.error_code
+`
+
+type FinishAnswerParams struct {
+	Content   string  `json:"content"`
+	Status    string  `json:"status"`
+	ErrorCode *string `json:"errorCode"`
+	ID        int64   `json:"id"`
+	UserID    int64   `json:"userId"`
+}
+
+// FinishAnswer saves how an answer of the AI ended: its text, its status
+// ('complete', 'failed' or 'stopped') and its error code (NULL when nothing
+// went wrong). Only while it is still 'streaming', in the user's own chat,
+// while they are in its workspace: an answer that the startup sweep took
+// for interrupted stays so, and one whose chat is gone has no row.
+func (q *Queries) FinishAnswer(ctx context.Context, arg FinishAnswerParams) (Message, error) {
+	row := q.db.QueryRow(ctx, finishAnswer,
+		arg.Content,
+		arg.Status,
+		arg.ErrorCode,
+		arg.ID,
+		arg.UserID,
+	)
+	var i Message
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.Role,
+		&i.Content,
+		&i.CreatedAt,
+		&i.Status,
+		&i.ErrorCode,
+	)
+	return i, err
+}
+
 const getChatForUser = `-- name: GetChatForUser :one
 SELECT c.id, c.workbench_id, c.user_id, c.title, c.created_at, c.updated_at, m.role,
        (SELECT count(*) FROM messages msg WHERE msg.chat_id = c.id) AS message_count,
@@ -131,6 +297,35 @@ func (q *Queries) GetChatForUser(ctx context.Context, arg GetChatForUserParams) 
 		&i.Role,
 		&i.MessageCount,
 		&i.LastMessageAt,
+	)
+	return i, err
+}
+
+const getUserMessage = `-- name: GetUserMessage :one
+SELECT id, chat_id, role, content, created_at, status, error_code FROM messages
+WHERE messages.id = $1 AND messages.chat_id = $2 AND messages.role = 'user'
+`
+
+type GetUserMessageParams struct {
+	ID     int64 `json:"id"`
+	ChatID int64 `json:"chatId"`
+}
+
+// GetUserMessage finds the user's question in the chat: a 'user' message of
+// that chat. An answer of the AI, a message of another chat, or one that is
+// gone is pgx.ErrNoRows. It checks no right to the chat: use
+// GetChatForUser first.
+func (q *Queries) GetUserMessage(ctx context.Context, arg GetUserMessageParams) (Message, error) {
+	row := q.db.QueryRow(ctx, getUserMessage, arg.ID, arg.ChatID)
+	var i Message
+	err := row.Scan(
+		&i.ID,
+		&i.ChatID,
+		&i.Role,
+		&i.Content,
+		&i.CreatedAt,
+		&i.Status,
+		&i.ErrorCode,
 	)
 	return i, err
 }
@@ -196,7 +391,7 @@ func (q *Queries) ListChats(ctx context.Context, arg ListChatsParams) ([]ListCha
 }
 
 const listMessages = `-- name: ListMessages :many
-SELECT id, chat_id, role, content, created_at FROM messages
+SELECT id, chat_id, role, content, created_at, status, error_code FROM messages
 WHERE messages.chat_id = $1 AND messages.id < $2
 ORDER BY messages.id DESC
 LIMIT $3
@@ -227,6 +422,8 @@ func (q *Queries) ListMessages(ctx context.Context, arg ListMessagesParams) ([]M
 			&i.Role,
 			&i.Content,
 			&i.CreatedAt,
+			&i.Status,
+			&i.ErrorCode,
 		); err != nil {
 			return nil, err
 		}
@@ -264,4 +461,58 @@ func (q *Queries) LockMemberForChat(ctx context.Context, arg LockMemberForChatPa
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const markInterruptedMessages = `-- name: MarkInterruptedMessages :execrows
+UPDATE messages
+SET status = 'failed', error_code = 'interrupted'
+WHERE messages.status = 'streaming'
+  AND messages.created_at < now() - $1::int * interval '1 second'
+`
+
+// MarkInterruptedMessages marks the AI answers that a stopped server left
+// half written: 'failed', with error_code 'interrupted'. Only those older
+// than older_than_seconds: a younger one may still be written, by the old
+// server of a deploy, which runs for a moment beside the new one. The
+// partial index messages_streaming_idx finds them.
+func (q *Queries) MarkInterruptedMessages(ctx context.Context, olderThanSeconds int32) (int64, error) {
+	result, err := q.db.Exec(ctx, markInterruptedMessages, olderThanSeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setFirstTitle = `-- name: SetFirstTitle :execrows
+UPDATE chats SET title = $1
+WHERE chats.id = $2 AND chats.title = $3
+`
+
+type SetFirstTitleParams struct {
+	Title        string `json:"title"`
+	ID           int64  `json:"id"`
+	DefaultTitle string `json:"defaultTitle"`
+}
+
+// SetFirstTitle names the chat, only while it still has the default title:
+// its first answer names a chat after the question. 0 rows: the chat has a
+// title of its own already. Run it in the transaction of FinishAnswer,
+// which checked the user's right to the chat.
+func (q *Queries) SetFirstTitle(ctx context.Context, arg SetFirstTitleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setFirstTitle, arg.Title, arg.ID, arg.DefaultTitle)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const touchChat = `-- name: TouchChat :exec
+UPDATE chats SET updated_at = now() WHERE chats.id = $1
+`
+
+// TouchChat marks the chat as just used, so it goes first in the list. It
+// checks nothing: run it after a query that did.
+func (q *Queries) TouchChat(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, touchChat, id)
+	return err
 }

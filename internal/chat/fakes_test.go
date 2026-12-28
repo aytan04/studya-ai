@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/workbench"
 	"github.com/aytan04/studya/internal/workspace"
@@ -46,6 +47,11 @@ type fakeRepo struct {
 
 	before int64 // what Messages was last asked for
 	limit  int
+
+	swept       []time.Duration // the ages MarkInterrupted was asked for, in order
+	interrupted int64           // how many answers MarkInterrupted says it marked
+
+	files map[int64][]resource.Resource // the files linked to each workbench, lowest id first
 }
 
 func newFakeRepo() *fakeRepo {
@@ -59,6 +65,7 @@ func newFakeRepo() *fakeRepo {
 		messages: map[int64][]db.Message{},
 		nextID:   1000,
 		fail:     map[string]error{},
+		files:    map[int64][]resource.Resource{},
 	}
 }
 
@@ -211,6 +218,25 @@ func (f *fakeRepo) Delete(_ context.Context, id, userID int64) error {
 	return nil
 }
 
+// MarkInterrupted records the age it is asked for, and answers
+// f.interrupted. Which rows the query marks, queries_test checks.
+func (f *fakeRepo) MarkInterrupted(_ context.Context, olderThan time.Duration) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.swept = append(f.swept, olderThan)
+	if err := f.called("MarkInterrupted"); err != nil {
+		return 0, err
+	}
+	return f.interrupted, nil
+}
+
+// sweeps is a copy of the ages MarkInterrupted was asked for.
+func (f *fakeRepo) sweeps() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.swept)
+}
+
 // add makes a chat of the user in the workbench, with n messages, the
 // user's and the AI's in turn, one second apart, and returns the chat's id
 // and the ids of its messages, oldest first.
@@ -229,7 +255,7 @@ func (f *fakeRepo) add(userID, workbenchID int64, n int) (int64, []int64) {
 			role = "assistant"
 		}
 		f.messages[c.ID] = append(f.messages[c.ID], db.Message{ID: f.nextID, ChatID: c.ID, Role: role,
-			Content: "Message " + string(rune('A'+i%26)), CreatedAt: start.Add(time.Duration(i) * time.Second)})
+			Content: "Message " + string(rune('A'+i%26)), Status: "complete", CreatedAt: start.Add(time.Duration(i) * time.Second)})
 		ids = append(ids, f.nextID)
 	}
 	return c.ID, ids
@@ -266,4 +292,167 @@ func ids(page []MessageResponse) []int64 {
 		list = append(list, m.ID)
 	}
 	return list
+}
+
+// The tutor's part of the fake. It keeps the rules of its queries: a
+// message goes only into the user's own chat while they are in its
+// workspace, an edit only changes a question of the user, and an answer is
+// finished only while it is 'streaming'.
+
+func (f *fakeRepo) ListWorkbenchFiles(_ context.Context, workbenchID int64) ([]resource.Resource, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("ListWorkbenchFiles"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.files[workbenchID]), nil
+}
+
+// AddMessage adds the message, and marks the chat as just used, as
+// AddMessage does.
+func (f *fakeRepo) AddMessage(_ context.Context, chatID, userID int64, role, content, status string) (db.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("AddMessage"); err != nil {
+		return db.Message{}, err
+	}
+	c, _, ok := f.ownLocked(chatID, userID)
+	if !ok {
+		return db.Message{}, ErrNotFound
+	}
+	f.nextID++
+	now := time.Now()
+	m := db.Message{ID: f.nextID, ChatID: chatID, Role: role, Content: content, Status: status, CreatedAt: now}
+	f.messages[chatID] = append(f.messages[chatID], m)
+	c.UpdatedAt = now
+	f.chats[chatID] = c
+	return m, nil
+}
+
+// FindQuestion finds a 'user' message of the chat, as GetUserMessage does.
+func (f *fakeRepo) FindQuestion(_ context.Context, chatID, messageID int64) (db.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("FindQuestion"); err != nil {
+		return db.Message{}, err
+	}
+	for _, m := range f.messages[chatID] {
+		if m.ID == messageID && m.Role == roleUser {
+			return m, nil
+		}
+	}
+	return db.Message{}, ErrMessageNotFound
+}
+
+// EditMessage changes the user's question, and deletes the messages after
+// it, as its transaction does.
+func (f *fakeRepo) EditMessage(_ context.Context, chatID, messageID, userID int64, content string) (db.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("EditMessage"); err != nil {
+		return db.Message{}, err
+	}
+	if _, _, ok := f.ownLocked(chatID, userID); !ok {
+		return db.Message{}, ErrMessageNotFound
+	}
+	list := f.messages[chatID]
+	for i, m := range list {
+		if m.ID == messageID && m.Role == roleUser {
+			m.Content = content
+			f.messages[chatID] = append(list[:i:i], m)
+			return m, nil
+		}
+	}
+	return db.Message{}, ErrMessageNotFound
+}
+
+// CompleteAnswer finishes a 'streaming' answer as complete, and names its
+// chat while it has the default title, as its transaction does.
+func (f *fakeRepo) CompleteAnswer(_ context.Context, answerID, userID int64, content, title string) (db.Message, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("CompleteAnswer"); err != nil {
+		return db.Message{}, false, err
+	}
+	m, err := f.finishLocked(answerID, userID, content, statusComplete, nil)
+	if err != nil {
+		return db.Message{}, false, err
+	}
+	c := f.chats[m.ChatID]
+	c.UpdatedAt = time.Now()
+	titled := title != "" && c.Title == defaultTitle
+	if titled {
+		c.Title = title
+	}
+	f.chats[m.ChatID] = c
+	return m, titled, nil
+}
+
+func (f *fakeRepo) FailAnswer(_ context.Context, answerID, userID int64, content, status string, errorCode *string) (db.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.called("FailAnswer"); err != nil {
+		return db.Message{}, err
+	}
+	return f.finishLocked(answerID, userID, content, status, errorCode)
+}
+
+// finishLocked is FinishAnswer: only a 'streaming' answer, in the user's
+// own chat, while they are in its workspace.
+func (f *fakeRepo) finishLocked(answerID, userID int64, content, status string, errorCode *string) (db.Message, error) {
+	for chatID, list := range f.messages {
+		for i, m := range list {
+			if m.ID != answerID {
+				continue
+			}
+			if _, _, ok := f.ownLocked(chatID, userID); !ok || m.Role != roleAssistant || m.Status != statusStreaming {
+				return db.Message{}, ErrNotFound
+			}
+			m.Content, m.Status, m.ErrorCode = content, status, errorCode
+			list[i] = m
+			return m, nil
+		}
+	}
+	return db.Message{}, ErrNotFound
+}
+
+// chatMessages is a copy of the chat's messages, oldest first.
+func (f *fakeRepo) chatMessages(chatID int64) []db.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.messages[chatID])
+}
+
+// chat is the chat as it is now.
+func (f *fakeRepo) chat(chatID int64) db.Chat {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chats[chatID]
+}
+
+// setTitle gives the chat a title.
+func (f *fakeRepo) setTitle(chatID int64, title string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.chats[chatID]
+	c.Title = title
+	f.chats[chatID] = c
+}
+
+// setMessage puts m in its chat, in the place of the message with its id.
+func (f *fakeRepo) setMessage(m db.Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, old := range f.messages[m.ChatID] {
+		if old.ID == m.ID {
+			f.messages[m.ChatID][i] = m
+		}
+	}
+}
+
+// leave takes the user out of the workspace.
+func (f *fakeRepo) leave(workspaceID, userID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.roles[workspaceID], userID)
 }

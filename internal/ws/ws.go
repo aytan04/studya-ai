@@ -37,6 +37,9 @@ const (
 	reasonLoggedOut       = "logged out"
 	reasonSlowConsumer    = "slow consumer"
 	reasonTooManyMessages = "too many messages"
+	// reasonMessageTooBig is only for the log: with 1009 the client gets
+	// coder/websocket's own reason, "read limited at 16385 bytes".
+	reasonMessageTooBig = "message too big"
 	// ReasonRestarting goes with 1001 when the server stops (main, CloseAll).
 	ReasonRestarting = "server restarting"
 )
@@ -55,6 +58,9 @@ const (
 	messageBurst  = 10
 	messageWindow = 10 * time.Second
 	maxStrikes    = 3
+	// slowDownWait is how long a client that got "slow down" waits for its
+	// next message: one more comes back in that time. Its retryAfter.
+	slowDownWait = messageWindow / messageBurst
 	// checkTimeout is the longest a Redis call of the session checks may
 	// take, at the handshake and later.
 	checkTimeout = 5 * time.Second

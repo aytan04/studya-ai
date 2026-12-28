@@ -65,6 +65,102 @@ WHERE messages.chat_id = sqlc.arg(chat_id) AND messages.id < sqlc.arg(before)
 ORDER BY messages.id DESC
 LIMIT sqlc.arg('limit');
 
+-- name: AddMessage :one
+-- AddMessage adds a message to the user's own chat, while the user is still
+-- in its workspace: the rule of GetChatForUser again, in SQL. It marks the
+-- chat as just used (its updated_at), so the chat goes first in the list.
+-- No row: there is no such chat for the user any more.
+WITH chat AS (
+    UPDATE chats
+    SET updated_at = now()
+    WHERE chats.id = sqlc.arg(chat_id) AND chats.user_id = sqlc.arg(user_id)
+      AND EXISTS (
+          SELECT 1 FROM workbenches w
+          JOIN workspace_members m ON m.workspace_id = w.workspace_id
+          WHERE w.id = chats.workbench_id AND m.user_id = sqlc.arg(user_id)
+      )
+    RETURNING chats.id
+)
+INSERT INTO messages (chat_id, role, content, status)
+SELECT chat.id, sqlc.arg(role)::text, sqlc.arg(content)::text, sqlc.arg(status)::text
+FROM chat
+RETURNING *;
+
+-- name: GetUserMessage :one
+-- GetUserMessage finds the user's question in the chat: a 'user' message of
+-- that chat. An answer of the AI, a message of another chat, or one that is
+-- gone is pgx.ErrNoRows. It checks no right to the chat: use
+-- GetChatForUser first.
+SELECT * FROM messages
+WHERE messages.id = sqlc.arg(id) AND messages.chat_id = sqlc.arg(chat_id) AND messages.role = 'user';
+
+-- name: EditUserMessage :one
+-- EditUserMessage changes the text of the user's question in their own
+-- chat, while they are still in its workspace. Only a 'user' message of
+-- that chat: an answer of the AI, a message of another chat, or one that is
+-- gone is no row. Run it in one transaction with DeleteMessagesAfter.
+UPDATE messages
+SET content = sqlc.arg(content)
+FROM chats c
+WHERE messages.id = sqlc.arg(id) AND messages.chat_id = sqlc.arg(chat_id) AND messages.role = 'user'
+  AND c.id = messages.chat_id AND c.user_id = sqlc.arg(user_id)
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = c.workbench_id AND m.user_id = sqlc.arg(user_id)
+  )
+RETURNING messages.*;
+
+-- name: DeleteMessagesAfter :execrows
+-- DeleteMessagesAfter deletes the messages of the chat that came after the
+-- message after_id: its old answer, and everything since. Run it in the
+-- transaction of EditUserMessage, which checked the user's right to the
+-- chat.
+DELETE FROM messages
+WHERE messages.chat_id = sqlc.arg(chat_id) AND messages.id > sqlc.arg(after_id);
+
+-- name: TouchChat :exec
+-- TouchChat marks the chat as just used, so it goes first in the list. It
+-- checks nothing: run it after a query that did.
+UPDATE chats SET updated_at = now() WHERE chats.id = sqlc.arg(id);
+
+-- name: FinishAnswer :one
+-- FinishAnswer saves how an answer of the AI ended: its text, its status
+-- ('complete', 'failed' or 'stopped') and its error code (NULL when nothing
+-- went wrong). Only while it is still 'streaming', in the user's own chat,
+-- while they are in its workspace: an answer that the startup sweep took
+-- for interrupted stays so, and one whose chat is gone has no row.
+UPDATE messages
+SET content = sqlc.arg(content), status = sqlc.arg(status), error_code = sqlc.narg(error_code)
+FROM chats c
+WHERE messages.id = sqlc.arg(id) AND messages.role = 'assistant' AND messages.status = 'streaming'
+  AND c.id = messages.chat_id AND c.user_id = sqlc.arg(user_id)
+  AND EXISTS (
+      SELECT 1 FROM workbenches w
+      JOIN workspace_members m ON m.workspace_id = w.workspace_id
+      WHERE w.id = c.workbench_id AND m.user_id = sqlc.arg(user_id)
+  )
+RETURNING messages.*;
+
+-- name: SetFirstTitle :execrows
+-- SetFirstTitle names the chat, only while it still has the default title:
+-- its first answer names a chat after the question. 0 rows: the chat has a
+-- title of its own already. Run it in the transaction of FinishAnswer,
+-- which checked the user's right to the chat.
+UPDATE chats SET title = sqlc.arg(title)
+WHERE chats.id = sqlc.arg(id) AND chats.title = sqlc.arg(default_title);
+
+-- name: MarkInterruptedMessages :execrows
+-- MarkInterruptedMessages marks the AI answers that a stopped server left
+-- half written: 'failed', with error_code 'interrupted'. Only those older
+-- than older_than_seconds: a younger one may still be written, by the old
+-- server of a deploy, which runs for a moment beside the new one. The
+-- partial index messages_streaming_idx finds them.
+UPDATE messages
+SET status = 'failed', error_code = 'interrupted'
+WHERE messages.status = 'streaming'
+  AND messages.created_at < now() - sqlc.arg(older_than_seconds)::int * interval '1 second';
+
 -- name: DeleteChat :execrows
 -- DeleteChat deletes the chat, and with it (ON DELETE CASCADE) its
 -- messages, only when it is the user's own and the user is still in its

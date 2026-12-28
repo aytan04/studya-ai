@@ -52,6 +52,8 @@ type fakeAPI struct {
 
 	// answer answers generateContent; nil: okAnswer.
 	answer func(w http.ResponseWriter, r *http.Request)
+	// stream answers streamGenerateContent; nil: okStream.
+	stream func(w http.ResponseWriter, r *http.Request)
 	// onGet, if set, runs at each look at the file, before the answer.
 	onGet func()
 
@@ -61,6 +63,7 @@ type fakeAPI struct {
 	gets      int              // how many looks at the file
 	deleted   []string         // the path of each delete
 	generated []map[string]any // the body of each generateContent
+	streamed  []map[string]any // the body of each streamGenerateContent
 	keys      []string         // the x-goog-api-key header of each request
 	queries   []string         // the URL query of each request
 }
@@ -110,6 +113,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.delete(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/models/test-model:generateContent":
 		f.generate(w, r, body)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/models/test-model:streamGenerateContent":
+		f.streamGenerate(w, r, body)
 	default:
 		f.t.Errorf("the fake API got an unexpected request: %s %s", r.Method, r.URL.Path)
 		http.NotFound(w, r)
