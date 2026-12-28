@@ -362,6 +362,48 @@ func NewFlashcard(t testing.TB, conn db.DBTX, setID int64, change ...func(*db.Fl
 	return c
 }
 
+// NewChat inserts a chat titled "New chat" of the user in the workbench,
+// with no messages. The database does not check that the user is in the
+// workbench's workspace: the app does.
+func NewChat(t testing.TB, conn db.DBTX, workbenchID, userID int64, change ...func(*db.Chat)) db.Chat {
+	t.Helper()
+	c := db.Chat{WorkbenchID: workbenchID, UserID: userID, Title: "New chat"}
+	for _, ch := range change {
+		ch(&c)
+	}
+	err := conn.QueryRow(context.Background(), `
+		INSERT INTO chats (workbench_id, user_id, title, created_at, updated_at)
+		VALUES ($1, $2, $3, COALESCE($4, now()), COALESCE($5, now()))
+		RETURNING id, workbench_id, user_id, title, created_at, updated_at`,
+		c.WorkbenchID, c.UserID, c.Title, nullIfZero(c.CreatedAt), nullIfZero(c.UpdatedAt),
+	).Scan(&c.ID, &c.WorkbenchID, &c.UserID, &c.Title, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		t.Fatalf("testutil.NewChat: %v", err)
+	}
+	return c
+}
+
+// NewMessage inserts a message of the chat: the user's question "What is a
+// cell?", unless a change gives it another Role ("assistant", for the AI's
+// answer) or Content.
+func NewMessage(t testing.TB, conn db.DBTX, chatID int64, change ...func(*db.Message)) db.Message {
+	t.Helper()
+	m := db.Message{ChatID: chatID, Role: "user", Content: "What is a cell?"}
+	for _, ch := range change {
+		ch(&m)
+	}
+	err := conn.QueryRow(context.Background(), `
+		INSERT INTO messages (chat_id, role, content, created_at)
+		VALUES ($1, $2, $3, COALESCE($4, now()))
+		RETURNING id, chat_id, role, content, created_at`,
+		m.ChatID, m.Role, m.Content, nullIfZero(m.CreatedAt),
+	).Scan(&m.ID, &m.ChatID, &m.Role, &m.Content, &m.CreatedAt)
+	if err != nil {
+		t.Fatalf("testutil.NewMessage: %v", err)
+	}
+	return m
+}
+
 // nullIfZero is nil for the zero time, so that the INSERT's COALESCE puts
 // now() in its place.
 func nullIfZero(at time.Time) *time.Time {

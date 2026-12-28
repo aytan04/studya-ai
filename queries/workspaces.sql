@@ -86,8 +86,9 @@ ORDER BY id;
 
 -- name: GetWorkspaceCounts :one
 -- GetWorkspaceCounts counts what the workspace holds, in one query. Questions
--- and chats belong to a workbench, so they are counted through workbenches;
--- chats counts the chats of every member. It checks no membership: call
+-- and chats belong to a workbench, so they are counted through workbenches.
+-- chats counts only the user's own chats: a chat is private, so even the
+-- number of the others' is theirs. It checks no membership: call
 -- workspace.Access.Require first.
 SELECT
     (SELECT count(*) FROM workspace_members m WHERE m.workspace_id = sqlc.arg(workspace_id)) AS members,
@@ -100,7 +101,7 @@ SELECT
     (SELECT count(*) FROM flashcard_sets fs WHERE fs.workspace_id = sqlc.arg(workspace_id)) AS flashcard_sets,
     (SELECT count(*) FROM chats c
         JOIN workbenches wb ON wb.id = c.workbench_id
-        WHERE wb.workspace_id = sqlc.arg(workspace_id)) AS chats;
+        WHERE wb.workspace_id = sqlc.arg(workspace_id) AND c.user_id = sqlc.arg(user_id)) AS chats;
 
 -- name: ListRecentActivity :many
 -- ListRecentActivity returns the newest workbenches, resources, quizzes and

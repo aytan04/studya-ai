@@ -44,7 +44,8 @@ type OverviewResponse struct {
 }
 
 // CountsResponse is how much a workspace holds. Questions and chats are those
-// of all its workbenches; chats those of every member.
+// of all its workbenches; chats only the signed-in user's own, since a chat
+// is private.
 type CountsResponse struct {
 	Members       int64 `json:"members"`
 	Workbenches   int64 `json:"workbenches"`

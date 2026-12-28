@@ -40,6 +40,7 @@ type fakeRepository struct {
 	lastID int64
 
 	activityLimit int32 // what ListRecentActivity was last asked for
+	countsUser    int64 // whose chats GetCounts was last asked to count
 }
 
 var _ Repository = (*fakeRepository)(nil)
@@ -132,7 +133,8 @@ func (f *fakeRepository) row(workspaceID, userID int64) (db.GetWorkspaceForUserR
 	}, true
 }
 
-func (f *fakeRepository) GetCounts(_ context.Context, workspaceID int64) (db.GetWorkspaceCountsRow, error) {
+func (f *fakeRepository) GetCounts(_ context.Context, workspaceID, userID int64) (db.GetWorkspaceCountsRow, error) {
+	f.countsUser = userID
 	if err := f.fail["GetCounts"]; err != nil {
 		return db.GetWorkspaceCountsRow{}, err
 	}
@@ -323,9 +325,9 @@ func TestList(t *testing.T) {
 	}
 }
 
-// Overview is for members only. It sends the workspace, what it holds and its
-// newest activity, of which it asks the repository for 10; no activity goes
-// out as [], not null.
+// Overview is for members only. It sends the workspace, what it holds (the
+// chats of the caller only) and its newest activity, of which it asks the
+// repository for 10; no activity goes out as [], not null.
 func TestOverview(t *testing.T) {
 	repo := newFakeRepository()
 	repo.counts[workspaceID] = db.GetWorkspaceCountsRow{Members: 3, Workbenches: 2, Resources: 5, Questions: 40, Quizzes: 1, FlashcardSets: 2, Chats: 4}
@@ -345,6 +347,9 @@ func TestOverview(t *testing.T) {
 	}
 	if repo.activityLimit != 10 {
 		t.Errorf("asked for %d activity items, want 10", repo.activityLimit)
+	}
+	if repo.countsUser != member {
+		t.Errorf("counted the chats of user %d, want the caller's (%d)", repo.countsUser, member)
 	}
 
 	got, err = s.Overview(ctx, outsider, otherWorkspaceID)

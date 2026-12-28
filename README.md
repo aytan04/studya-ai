@@ -144,8 +144,20 @@ What works now:
   AI's cards hold for these too; besides, two cards of a set may not have
   the same front (409), and a set holds at most 200 cards (409). A change
   of a card counts as a change of its set, for the order of the list.
-
-The database already has the tables of a feature that comes later: chats.
+- Chats: `POST /chat` with `{workbenchId, title}` makes a chat in a
+  workbench; any member may chat. The title is trimmed, and "New chat" when
+  it is left out or empty. A user may have 100 chats in one workbench
+  (409). A chat is private: only the user who made it lists it (`GET
+  /chat?workbenchId=`, the last changed first, each with its
+  `messageCount` and `lastMessageAt`), reads it, or deletes it with its
+  messages (`DELETE /chat/:id`). For anyone else, the owner of the
+  workspace too, it is 404, as for a chat that does not exist; so is the
+  user's own chat once they have left the workspace. `GET /chat/:id` gives
+  the chat with a page of its messages, oldest first: the newest 50
+  (`limit`, up to 100) of those older than `before`, a message id, and
+  `hasMore` when older ones are left. The workspace overview counts only
+  the user's own chats. The messages, and the AI's answers, come over a
+  WebSocket, which comes later.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -441,9 +453,9 @@ func TestCreateWorkspace(t *testing.T) {
 
 The factories (`NewUser`, `NewWorkspace`, `AddMember`, `NewWorkbench`,
 `NewResource`, `NewQuestion`, `NewQuiz`, `NewAttempt`, `NewAttemptAnswer`,
-`NewFlashcardSet`, `NewFlashcard`) take a `Tx` or the pool, and return the
-row they inserted. A function as the last argument may change the row
-first:
+`NewFlashcardSet`, `NewFlashcard`, `NewChat`, `NewMessage`) take a `Tx` or
+the pool, and return the row they inserted. A function as the last argument
+may change the row first:
 
 ```go
 tx := testutil.Tx(t)
@@ -479,7 +491,9 @@ user who is not in the workspace, and 403 to a member whose role may not:
 - signed in: any signed-in user (the route names no workspace);
 - member: any member of the workspace: the owner, an editor or a member;
 - editor: the owner or an editor;
-- owner: the owner only.
+- owner: the owner only;
+- the chat's user: only the user who made the chat, while they are a
+  member; anyone else gets 404, even the owner of its workspace.
 
 Besides the tests that "Tests" lists (under `internal/`),
 `server/router_test.go` checks that every route exists, and
@@ -546,6 +560,10 @@ Besides the tests that "Tests" lists (under `internal/`),
 | POST | `/api/v1/flashcards/sets/:id/cards` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
 | PATCH | `/api/v1/flashcards/cards/:id` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test`, `server/flashcards_test` |
 | DELETE | `/api/v1/flashcards/cards/:id` | editor | 300 per minute per user | `flashcard/service_test`, `flashcard/handler_test`, `flashcard/queries_test` |
+| POST | `/api/v1/chat` | member | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
+| GET | `/api/v1/chat?workbenchId=` | member (their own chats) | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
+| GET | `/api/v1/chat/:id?before=&limit=` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
+| DELETE | `/api/v1/chat/:id` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

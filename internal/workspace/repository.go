@@ -72,8 +72,9 @@ func (r queriesRepository) GetForUser(ctx context.Context, workspaceID, userID i
 	return ws, noRowsAs(err, ErrNotMember)
 }
 
-func (r queriesRepository) GetCounts(ctx context.Context, workspaceID int64) (db.GetWorkspaceCountsRow, error) {
-	return r.q.GetWorkspaceCounts(ctx, workspaceID)
+// GetCounts counts what the workspace holds; its chats only the user's own.
+func (r queriesRepository) GetCounts(ctx context.Context, workspaceID, userID int64) (db.GetWorkspaceCountsRow, error) {
+	return r.q.GetWorkspaceCounts(ctx, db.GetWorkspaceCountsParams{WorkspaceID: workspaceID, UserID: userID})
 }
 
 func (r queriesRepository) ListRecentActivity(ctx context.Context, workspaceID int64, limit int32) ([]db.ListRecentActivityRow, error) {

@@ -12,6 +12,7 @@ import (
 	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/background"
+	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/flashcard"
@@ -162,6 +163,7 @@ func NewRouter(d Deps) *gin.Engine {
 		// check, as the question service does.
 		quizService := quiz.NewService(quiz.NewRepository(d.DB), quiz.Limits{Attempt: limits.ForUser(ratelimit.QuizAttempt)})
 		quiz.RegisterRoutes(api, quiz.NewHandler(quizService), protected)
+		chat.RegisterRoutes(api, chat.NewHandler(chat.NewService(chat.NewRepository(d.DB))), protected)
 	}
 
 	return r
