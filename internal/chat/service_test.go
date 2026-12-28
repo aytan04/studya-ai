@@ -1,15 +1,20 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aytan04/studya/internal/response"
+	"github.com/aytan04/studya/internal/testutil"
 	"github.com/aytan04/studya/internal/workbench"
 	"github.com/aytan04/studya/internal/workspace"
 )
@@ -336,4 +341,95 @@ func TestServiceMapsRepositoryErrors(t *testing.T) {
 			t.Errorf("%s fails, and no call failed", method)
 		}
 	}
+}
+
+// lockedBuffer is a log that the sweep's goroutine and the test may use at
+// the same time.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// SweepInterrupted marks the interrupted answers at once, with the age of
+// interruptedAfter, 2 minutes, then once more after that age, and no more.
+// It logs what it marked; a failure is only logged. When ctx ends first,
+// the second run never comes, and no goroutine is left.
+func TestSweepInterrupted(t *testing.T) {
+	check := testutil.GoroutineCheck(t, "github.com/aytan04/studya/internal/chat.(*Service)")
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+
+	repo := newFakeRepo()
+	repo.interrupted = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	start := time.Now()
+	NewService(repo).sweepInterrupted(ctx, logger, 50*time.Millisecond)
+	if got := repo.sweeps(); len(got) != 1 || got[0] != 50*time.Millisecond {
+		t.Fatalf("right after: %v, want one run with the age, before it returns", got)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(repo.sweeps()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The second run comes once the age has passed, so the answers that were
+	// too young for the first run are old enough then: not before, and not
+	// much later.
+	if d := time.Since(start); d < 50*time.Millisecond || d > time.Second {
+		t.Errorf("the second run came after %v, want about 50ms", d)
+	}
+	time.Sleep(150 * time.Millisecond) // no third run comes
+	if got := repo.sweeps(); len(got) != 2 || got[1] != 50*time.Millisecond {
+		t.Errorf("runs %v, want two with the age", got)
+	}
+	if n := strings.Count(logs.String(), `msg="marked the interrupted AI answers as failed" count=2`); n != 2 {
+		t.Errorf("%d log lines of the sweep, want 2:\n%s", n, logs)
+	}
+	cancel()
+
+	early := newFakeRepo()
+	ctx, cancel = context.WithCancel(context.Background())
+	NewService(early).sweepInterrupted(ctx, logger, 100*time.Millisecond)
+	cancel()
+	time.Sleep(250 * time.Millisecond)
+	if got := early.sweeps(); len(got) != 1 {
+		t.Errorf("ctx ended before the second run: %d runs, want 1", len(got))
+	}
+
+	real := newFakeRepo()
+	ctx, cancel = context.WithCancel(context.Background())
+	NewService(real).SweepInterrupted(ctx, logger)
+	cancel()
+	if got := real.sweeps(); len(got) != 1 || got[0] != 2*time.Minute {
+		t.Errorf("SweepInterrupted asked %v, want answers older than 2 minutes", got)
+	}
+
+	failing := newFakeRepo()
+	failing.fail["MarkInterrupted"] = errors.New("connection refused")
+	ctx, cancel = context.WithCancel(context.Background())
+	NewService(failing).sweepInterrupted(ctx, logger, time.Hour)
+	cancel()
+	if !strings.Contains(logs.String(), `level=ERROR msg="could not mark the interrupted AI answers" error="connection refused"`) {
+		t.Errorf("a failing sweep is not logged:\n%s", logs)
+	}
+	nothing := newFakeRepo() // 0 marked: no line
+	before := logs.String()
+	ctx, cancel = context.WithCancel(context.Background())
+	NewService(nothing).sweepInterrupted(ctx, logger, time.Hour)
+	cancel()
+	if logs.String() != before {
+		t.Errorf("a sweep that marked nothing logged: %s", strings.TrimPrefix(logs.String(), before))
+	}
+	check()
 }

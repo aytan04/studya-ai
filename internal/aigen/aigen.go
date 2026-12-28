@@ -37,3 +37,7 @@ func (NoModel) GenerateText(context.Context, ai.Request) (string, error) {
 func (NoModel) GenerateJSON(context.Context, ai.Request, *ai.Schema, any) error {
 	return ai.ErrNotConfigured
 }
+
+func (NoModel) StreamText(context.Context, ai.Request, func(string) error) (ai.StreamResult, error) {
+	return ai.StreamResult{}, ai.ErrNotConfigured
+}

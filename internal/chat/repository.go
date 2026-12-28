@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -101,6 +102,13 @@ func (r queriesRepository) Messages(ctx context.Context, chatID, before int64, l
 		Before: before,
 		Limit:  int32(limit), //nolint:gosec // G115: at most 101 (MessagesQuery, and one more)
 	})
+}
+
+// MarkInterrupted marks the answers that were still 'streaming' and are
+// older than olderThan as failed, "interrupted", and returns how many.
+func (r queriesRepository) MarkInterrupted(ctx context.Context, olderThan time.Duration) (int64, error) {
+	seconds := int32(olderThan / time.Second) //nolint:gosec // G115: minutes, never near 2^31 seconds
+	return r.q.MarkInterruptedMessages(ctx, seconds)
 }
 
 func (r queriesRepository) Delete(ctx context.Context, id, userID int64) error {

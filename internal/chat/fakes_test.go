@@ -46,6 +46,9 @@ type fakeRepo struct {
 
 	before int64 // what Messages was last asked for
 	limit  int
+
+	swept       []time.Duration // the ages MarkInterrupted was asked for, in order
+	interrupted int64           // how many answers MarkInterrupted says it marked
 }
 
 func newFakeRepo() *fakeRepo {
@@ -211,6 +214,25 @@ func (f *fakeRepo) Delete(_ context.Context, id, userID int64) error {
 	return nil
 }
 
+// MarkInterrupted records the age it is asked for, and answers
+// f.interrupted. Which rows the query marks, queries_test checks.
+func (f *fakeRepo) MarkInterrupted(_ context.Context, olderThan time.Duration) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.swept = append(f.swept, olderThan)
+	if err := f.called("MarkInterrupted"); err != nil {
+		return 0, err
+	}
+	return f.interrupted, nil
+}
+
+// sweeps is a copy of the ages MarkInterrupted was asked for.
+func (f *fakeRepo) sweeps() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.swept)
+}
+
 // add makes a chat of the user in the workbench, with n messages, the
 // user's and the AI's in turn, one second apart, and returns the chat's id
 // and the ids of its messages, oldest first.
@@ -229,7 +251,7 @@ func (f *fakeRepo) add(userID, workbenchID int64, n int) (int64, []int64) {
 			role = "assistant"
 		}
 		f.messages[c.ID] = append(f.messages[c.ID], db.Message{ID: f.nextID, ChatID: c.ID, Role: role,
-			Content: "Message " + string(rune('A'+i%26)), CreatedAt: start.Add(time.Duration(i) * time.Second)})
+			Content: "Message " + string(rune('A'+i%26)), Status: "complete", CreatedAt: start.Add(time.Duration(i) * time.Second)})
 		ids = append(ids, f.nextID)
 	}
 	return c.ID, ids

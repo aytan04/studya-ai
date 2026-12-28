@@ -65,6 +65,17 @@ WHERE messages.chat_id = sqlc.arg(chat_id) AND messages.id < sqlc.arg(before)
 ORDER BY messages.id DESC
 LIMIT sqlc.arg('limit');
 
+-- name: MarkInterruptedMessages :execrows
+-- MarkInterruptedMessages marks the AI answers that a stopped server left
+-- half written: 'failed', with error_code 'interrupted'. Only those older
+-- than older_than_seconds: a younger one may still be written, by the old
+-- server of a deploy, which runs for a moment beside the new one. The
+-- partial index messages_streaming_idx finds them.
+UPDATE messages
+SET status = 'failed', error_code = 'interrupted'
+WHERE messages.status = 'streaming'
+  AND messages.created_at < now() - sqlc.arg(older_than_seconds)::int * interval '1 second';
+
 -- name: DeleteChat :execrows
 -- DeleteChat deletes the chat, and with it (ON DELETE CASCADE) its
 -- messages, only when it is the user's own and the user is still in its

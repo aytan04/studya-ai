@@ -27,13 +27,41 @@ type Generator struct {
 	// Delay is how long each answer takes. A real model takes many seconds,
 	// and the frontend must show that it waits; tests set Delay to 0.
 	Delay time.Duration
+	// WordDelay is the wait before each word of a streamed answer, so the
+	// frontend sees it come word by word; tests set it to 0.
+	WordDelay time.Duration
 }
 
 var _ ai.Generator = (*Generator)(nil)
 
-// NewGenerator returns a Generator that answers after a second.
+// NewGenerator returns a Generator that answers after a second, and streams
+// a word every 50 ms.
 func NewGenerator() *Generator {
-	return &Generator{Delay: time.Second}
+	return &Generator{Delay: time.Second, WordDelay: 50 * time.Millisecond}
+}
+
+// TutorAnswer is the answer that StreamText streams.
+const TutorAnswer = "This is a fake tutor answer about your materials."
+
+// StreamText streams TutorAnswer to onChunk a word at a time, each word but
+// the first with its space in front, WordDelay apart, as a real model
+// streams its answer. It stops at an error of onChunk, or when ctx ends.
+func (g *Generator) StreamText(ctx context.Context, _ ai.Request, onChunk func(chunk string) error) (ai.StreamResult, error) {
+	var res ai.StreamResult
+	for i, word := range strings.Fields(TutorAnswer) {
+		if i > 0 {
+			word = " " + word
+		}
+		if err := pause(ctx, g.WordDelay); err != nil {
+			return res, err
+		}
+		res.Text += word
+		if err := onChunk(word); err != nil {
+			return res, err
+		}
+	}
+	res.FinishReason = "STOP"
+	return res, nil
 }
 
 // GenerateText returns a made-up text answer.
@@ -80,10 +108,15 @@ func (g *Generator) GenerateJSON(ctx context.Context, req ai.Request, schema *ai
 
 // wait waits for Delay, or until ctx ends.
 func (g *Generator) wait(ctx context.Context) error {
-	if g.Delay <= 0 {
+	return pause(ctx, g.Delay)
+}
+
+// pause waits d, or until ctx ends: then it returns ctx's error.
+func pause(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
 		return ctx.Err()
 	}
-	timer := time.NewTimer(g.Delay)
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:

@@ -106,12 +106,24 @@ func (f *FakeFileStore) Deleted() []string {
 }
 
 // FakeGenerator is an ai.Generator that answers what the test set up. Each
-// call takes the next of Answers; once they are used up, every call answers
-// Text and Err. Set its fields before the code under test runs.
+// call of GenerateText or GenerateJSON takes the next of Answers; once they
+// are used up, every call answers Text and Err. StreamText streams Chunks.
+// Set its fields before the code under test runs.
 type FakeGenerator struct {
 	Answers []Answer
 	Text    string
 	Err     error
+
+	// StreamText sends Chunks one by one, each after ChunkDelay. With
+	// StreamErr set, it fails with it after FailAfter chunks (0: before the
+	// first). Otherwise the stream ends with FinishReason ("STOP" when
+	// empty), and StreamUsage is its tokens.
+	Chunks       []string
+	ChunkDelay   time.Duration
+	StreamErr    error
+	FailAfter    int
+	FinishReason string
+	StreamUsage  ai.Usage
 
 	mu    sync.Mutex
 	calls []Call
@@ -129,7 +141,8 @@ type Answer struct {
 
 // Call is one call of a FakeGenerator.
 type Call struct {
-	JSON    bool       // GenerateJSON; false for GenerateText
+	JSON    bool       // GenerateJSON
+	Stream  bool       // StreamText; both false for GenerateText
 	Request ai.Request // what was asked
 	Schema  *ai.Schema // GenerateJSON's schema
 }
@@ -164,6 +177,63 @@ func (g *FakeGenerator) GenerateJSON(ctx context.Context, req ai.Request, schema
 		return fmt.Errorf("%w: %w", ai.ErrInvalidOutput, err)
 	}
 	return nil
+}
+
+// StreamText records the call, and sends the Chunks to onChunk, each after
+// ChunkDelay, until StreamErr after FailAfter of them, an error of onChunk,
+// or the end of ctx. The result holds the text sent so far, also next to
+// its error, as with Gemini.
+func (g *FakeGenerator) StreamText(ctx context.Context, req ai.Request, onChunk func(chunk string) error) (ai.StreamResult, error) {
+	g.mu.Lock()
+	g.calls = append(g.calls, Call{Stream: true, Request: req})
+	chunks, delay, failErr, failAfter := append([]string(nil), g.Chunks...), g.ChunkDelay, g.StreamErr, g.FailAfter
+	reason, usage := g.FinishReason, g.StreamUsage
+	g.mu.Unlock()
+	if reason == "" {
+		reason = "STOP"
+	}
+	var res ai.StreamResult
+	for i, chunk := range chunks {
+		if failErr != nil && i == failAfter {
+			return res, failErr
+		}
+		if err := wait(ctx, delay); err != nil {
+			return res, err
+		}
+		res.Text += chunk
+		if err := onChunk(chunk); err != nil {
+			return res, err
+		}
+	}
+	if failErr != nil {
+		return res, failErr
+	}
+	res.FinishReason = reason
+	res.InputTokens, res.OutputTokens = int32(usage.InputTokens), int32(usage.OutputTokens) //nolint:gosec // G115: a test's small numbers
+	if u := req.Usage; u != nil {
+		u.InputTokens += usage.InputTokens
+		u.OutputTokens += usage.OutputTokens
+		u.ThinkingTokens += usage.ThinkingTokens
+	}
+	return res, nil
+}
+
+// wait waits d, or returns ctx's error when it ends first.
+func wait(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // next records the call and takes its answer, whose Usage it adds to the

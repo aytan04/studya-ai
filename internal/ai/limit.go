@@ -49,6 +49,16 @@ func (l *limitedGenerator) GenerateJSON(ctx context.Context, req Request, schema
 	return l.gen.GenerateJSON(ctx, req, schema, out)
 }
 
+// StreamText holds its place for the whole stream: until the answer has
+// ended, failed or been stopped.
+func (l *limitedGenerator) StreamText(ctx context.Context, req Request, onChunk func(chunk string) error) (StreamResult, error) {
+	if err := l.take(ctx); err != nil {
+		return StreamResult{}, err
+	}
+	defer l.give()
+	return l.gen.StreamText(ctx, req, onChunk)
+}
+
 // take waits for a free place, until ctx ends. A ctx that has ended already
 // gets none, even while a place is free: select picks at random among the
 // cases that are ready.

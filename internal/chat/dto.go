@@ -57,11 +57,18 @@ type ChatDetail struct {
 }
 
 // MessageResponse is a message as the API sends it. Role is "user" for what
-// the user wrote, "assistant" for the AI's answer.
+// the user wrote, "assistant" for the AI's answer. Status is "complete" for
+// every message of the user, and for an answer that was fully written; an
+// answer may also be "streaming" (being written: Content is empty until
+// it ends), "failed" or "stopped". ErrorCode says why it failed
+// ("rate_limited", "unavailable", "interrupted", …), and is left out when
+// nothing went wrong.
 type MessageResponse struct {
 	ID        int64     `json:"id"`
 	Role      string    `json:"role"`
 	Content   string    `json:"content"`
+	Status    string    `json:"status"`
+	ErrorCode string    `json:"errorCode,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -99,7 +106,14 @@ func chatsOf(rows []db.ListChatsRow) []ChatResponse {
 func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetail {
 	messages := make([]MessageResponse, 0, len(page))
 	for _, m := range page {
-		messages = append(messages, MessageResponse{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt.UTC()})
+		messages = append(messages, MessageResponse{
+			ID:        m.ID,
+			Role:      m.Role,
+			Content:   m.Content,
+			Status:    m.Status,
+			ErrorCode: deref(m.ErrorCode),
+			CreatedAt: m.CreatedAt.UTC(),
+		})
 	}
 	return ChatDetail{
 		ChatResponse: ChatResponse{
@@ -114,6 +128,14 @@ func detailOf(c db.GetChatForUserRow, page []db.Message, hasMore bool) ChatDetai
 		Messages: messages,
 		HasMore:  hasMore,
 	}
+}
+
+// deref is the string s points to, and "" for nil.
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // utc is at in UTC, and nil for nil.

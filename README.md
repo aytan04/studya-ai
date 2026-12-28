@@ -155,9 +155,19 @@ What works now:
   user's own chat once they have left the workspace. `GET /chat/:id` gives
   the chat with a page of its messages, oldest first: the newest 50
   (`limit`, up to 100) of those older than `before`, a message id, and
-  `hasMore` when older ones are left. The workspace overview counts only
-  the user's own chats. The messages, and the AI's answers, go over the
-  chat's WebSocket: see [The WebSocket](#the-websocket).
+  `hasMore` when older ones are left. Each message has a `status`:
+  "complete" for every message of the user, and for an AI answer that was
+  fully written; an answer may also be "streaming" (being written, its
+  `content` still empty), "failed" or "stopped". A failed one has an
+  `errorCode` too: "rate_limited", "unavailable", "timeout",
+  "invalid_output", "truncated", "not_configured", "interrupted" or
+  "internal" (migration 00011). At startup the server marks the answers
+  that the last server left "streaming" (it crashed, or was killed) as
+  "failed", "interrupted": those older than two minutes at once, since the
+  old server of a deploy may still be writing a younger one, and the rest
+  two minutes later. The workspace overview counts only the user's own
+  chats. The messages, and the AI's answers, go over the chat's WebSocket:
+  see [The WebSocket](#the-websocket).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -258,6 +268,8 @@ AI_PROVIDER=fake go run ./cmd/api
   works the same way.
 - `POST /flashcards/sets` answers after about a second too, with as many
   made-up cards about cells as asked, and the title "Cell biology basics".
+- A streamed answer (the chat) is "This is a fake tutor answer about your
+  materials.", a word every 50 ms.
 - The questions and the cards are not about your files: they come from
   small banks in `internal/ai/fakeai`.
 - With `APP_ENV=production` the server refuses to start: `load config:
@@ -679,8 +691,8 @@ AI's answer) and `chat:message`.
 | 1001 | server restarting | the server is stopping: reconnect after a moment |
 | 1006 | (no close frame) | the connection was lost, or a ping got no answer: reconnect |
 | 1008 | slow consumer, too many messages | the client broke a limit |
-| 1009 | | a message over 16 KB |
-| 1011 | try again later | Redis is down: reconnect after a pause |
+| 1009 | read limited at 16385 bytes | a message over 16 KB (the reason is coder/websocket's own) |
+| 1011 | try again later, server error | Redis is down, or a bug stopped the server's work for this socket: reconnect after a pause |
 | 4401 | unauthorized, token expired, logged out | refresh the access token if it expired, get a new ticket, reconnect; after "logged out", sign out |
 | 4429 | too many connections | too many sockets are open: close one, or wait |
 

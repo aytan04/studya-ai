@@ -18,6 +18,7 @@ import (
 	"github.com/aytan04/studya/internal/ai/fakeai"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/background"
+	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/database"
 	"github.com/aytan04/studya/internal/db"
@@ -102,6 +103,11 @@ func run() error {
 			logger.Warn("the processor's jobs did not end in time; their files are taken again at the next start")
 		}
 	}()
+
+	// The AI answers that the last server left half written, when it
+	// crashed or was killed: failed, "interrupted". Now, and once more in
+	// two minutes for the ones too young to tell (chat.Service.SweepInterrupted).
+	chat.NewService(chat.NewRepository(pool)).SweepInterrupted(ctx, logger)
 
 	// The emails that requests start (invites, reset links) run on jobs, so
 	// the server can wait for them when it stops.

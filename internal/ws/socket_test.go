@@ -338,12 +338,18 @@ func TestTheMessageSizeLimit(t *testing.T) {
 	if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
 		t.Errorf("a message of 16 KB + 1: %v, want a close with 1009", err)
 	}
-	// The spec's 20 KB, on a socket of its own: 1009 too.
+	// The spec's 20 KB, on a socket of its own: 1009 too, also for a client
+	// that reads it only later. The server reads the rest of the message
+	// before it closes the connection: closed with unread data, it would be
+	// reset, and the client's system would drop the 1009 it had not read.
 	second, _ := st.open(8)
 	send(t, second, head+strings.Repeat("x", 20<<10)+tail)
+	time.Sleep(300 * time.Millisecond)
 	if _, _, err := second.Read(ctx); websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
-		t.Errorf("a message of 20 KB: %v, want a close with 1009", err)
+		t.Errorf("a message of 20 KB, read later: %v, want a close with 1009", err)
 	}
+	want := `msg="websocket closed" user_id=8 code=1009 reason="message too big" duration=`
+	eventually(t, "the close in the log", func() bool { return strings.Contains(st.logs.String(), want) })
 }
 
 // fakeClock is a clock that moves only when the test moves it.
@@ -1016,5 +1022,91 @@ func TestHubRegister(t *testing.T) {
 	gone.Unregister(c)
 	if len(gone.users) != 0 || gone.Count() != 0 {
 		t.Errorf("after the last socket: %d users, %d sockets", len(gone.users), gone.Count())
+	}
+}
+
+// Work that a handler starts with Go keeps its socket in the hub until it
+// ends: its ctx ends with the socket, and the hub's Wait, the server's
+// shutdown, waits until the work has saved what it did.
+func TestTheSocketWaitsForItsWork(t *testing.T) {
+	check := testutil.GoroutineCheck(t, "github.com/aytan04/studya/internal/ws")
+	saved := make(chan time.Time, 2)
+	st := newSocketTest(t, func(d *Deps) {
+		d.Handlers["test:work"] = func(_ context.Context, c *Client, m Message) {
+			c.Go(func(ctx context.Context) {
+				c.Reply(m, "test:started", nil)
+				<-ctx.Done()                       // the socket ended
+				time.Sleep(200 * time.Millisecond) // saving what it did
+				saved <- time.Now()
+			})
+		}
+	})
+	conn, _ := st.open(7)
+	send(t, conn, `{"event":"test:work"}`)
+	if e := read(t, conn); e.Event != "test:started" {
+		t.Fatalf("got %s, want test:started", e.raw)
+	}
+	if err := conn.Close(websocket.StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := st.hub.Count(); n != 1 {
+		t.Errorf("%d sockets in the hub while the work saves, want 1", n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := st.hub.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-saved:
+	default:
+		t.Error("Wait returned before the work had saved")
+	}
+
+	// The server's shutdown: CloseAll ends the work's ctx, Wait waits for it.
+	other, _ := st.open(8)
+	send(t, other, `{"event":"test:work"}`)
+	read(t, other)
+	answered := make(chan struct{})
+	go func() { // the client reads, so it answers the close
+		defer close(answered)
+		_, _, _ = other.Read(context.Background())
+	}()
+	start := time.Now()
+	st.hub.CloseAll(websocket.StatusGoingAway, ReasonRestarting)
+	if err := st.hub.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < 200*time.Millisecond {
+		t.Errorf("Wait took %v, want the 200 ms of the work at least", d)
+	}
+	select {
+	case <-saved:
+	default:
+		t.Error("Wait returned before the work had saved")
+	}
+	<-answered
+	check()
+}
+
+// A panic in a handler's work is logged with its stack, and closes that
+// socket with 1011 "server error"; the server goes on serving.
+func TestAPanicInTheWorkClosesOnlyItsSocket(t *testing.T) {
+	st := newSocketTest(t, func(d *Deps) {
+		d.Handlers["test:boom"] = func(_ context.Context, c *Client, _ Message) {
+			c.Go(func(context.Context) { panic("a bug in the work") })
+		}
+	})
+	conn, _ := st.open(7)
+	send(t, conn, `{"event":"test:boom"}`)
+	wantClose(t, conn, websocket.StatusInternalError, "server error")
+	if logs := st.logs.String(); !strings.Contains(logs, `msg="websocket work panicked" user_id=7 panic="a bug in the work" stack="goroutine `) {
+		t.Errorf("the log has no panic with its stack:\n%s", logs)
+	}
+	other, _ := st.open(8)
+	send(t, other, `{"event":"system:ping","id":"x"}`)
+	if e := read(t, other); e.Event != EventPong {
+		t.Errorf("after the panic: %s, want the server to go on", e.raw)
 	}
 }

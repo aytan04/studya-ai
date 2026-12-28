@@ -196,7 +196,7 @@ func (q *Queries) ListChats(ctx context.Context, arg ListChatsParams) ([]ListCha
 }
 
 const listMessages = `-- name: ListMessages :many
-SELECT id, chat_id, role, content, created_at FROM messages
+SELECT id, chat_id, role, content, created_at, status, error_code FROM messages
 WHERE messages.chat_id = $1 AND messages.id < $2
 ORDER BY messages.id DESC
 LIMIT $3
@@ -227,6 +227,8 @@ func (q *Queries) ListMessages(ctx context.Context, arg ListMessagesParams) ([]M
 			&i.Role,
 			&i.Content,
 			&i.CreatedAt,
+			&i.Status,
+			&i.ErrorCode,
 		); err != nil {
 			return nil, err
 		}
@@ -264,4 +266,24 @@ func (q *Queries) LockMemberForChat(ctx context.Context, arg LockMemberForChatPa
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const markInterruptedMessages = `-- name: MarkInterruptedMessages :execrows
+UPDATE messages
+SET status = 'failed', error_code = 'interrupted'
+WHERE messages.status = 'streaming'
+  AND messages.created_at < now() - $1::int * interval '1 second'
+`
+
+// MarkInterruptedMessages marks the AI answers that a stopped server left
+// half written: 'failed', with error_code 'interrupted'. Only those older
+// than older_than_seconds: a younger one may still be written, by the old
+// server of a deploy, which runs for a moment beside the new one. The
+// partial index messages_streaming_idx finds them.
+func (q *Queries) MarkInterruptedMessages(ctx context.Context, olderThanSeconds int32) (int64, error) {
+	result, err := q.db.Exec(ctx, markInterruptedMessages, olderThanSeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

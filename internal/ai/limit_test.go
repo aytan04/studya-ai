@@ -3,16 +3,18 @@ package ai
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// funcGenerator is a Generator that runs its two functions.
+// funcGenerator is a Generator that runs its three functions.
 type funcGenerator struct {
-	text func(ctx context.Context, req Request) (string, error)
-	json func(ctx context.Context, req Request, schema *Schema, out any) error
+	text   func(ctx context.Context, req Request) (string, error)
+	json   func(ctx context.Context, req Request, schema *Schema, out any) error
+	stream func(ctx context.Context, req Request, onChunk func(string) error) (StreamResult, error)
 }
 
 func (g funcGenerator) GenerateText(ctx context.Context, req Request) (string, error) {
@@ -21,6 +23,10 @@ func (g funcGenerator) GenerateText(ctx context.Context, req Request) (string, e
 
 func (g funcGenerator) GenerateJSON(ctx context.Context, req Request, schema *Schema, out any) error {
 	return g.json(ctx, req, schema, out)
+}
+
+func (g funcGenerator) StreamText(ctx context.Context, req Request, onChunk func(string) error) (StreamResult, error) {
+	return g.stream(ctx, req, onChunk)
 }
 
 // gate is a Generator whose calls wait until open is closed. Each call sends
@@ -48,6 +54,10 @@ func (g *gate) generator() Generator {
 	return funcGenerator{
 		text: func(context.Context, Request) (string, error) { wait(); return "text", nil },
 		json: func(context.Context, Request, *Schema, any) error { wait(); return nil },
+		stream: func(context.Context, Request, func(string) error) (StreamResult, error) {
+			wait()
+			return StreamResult{Text: "text", FinishReason: "STOP"}, nil
+		},
 	}
 }
 
@@ -203,5 +213,83 @@ func TestConcurrencyLimitOfZero(t *testing.T) {
 		if !ok || cap(l.places) != 1 {
 			t.Errorf("n = %d: %d places, want 1", n, cap(l.places))
 		}
+	}
+}
+
+// A stream holds its place until it ends: through a limit of 1, a call that
+// comes while a stream is still being written waits for its end, and runs
+// then. The stream's chunks, result and error pass through as they are.
+func TestConcurrencyLimitHoldsThePlaceForTheWholeStream(t *testing.T) {
+	release, firstOut := make(chan struct{}), make(chan struct{})
+	errCut := errors.New("cut off")
+	inner := funcGenerator{
+		text: func(context.Context, Request) (string, error) { return "text", nil },
+		stream: func(_ context.Context, _ Request, onChunk func(string) error) (StreamResult, error) {
+			_ = onChunk("first")
+			close(firstOut)
+			<-release // the answer is still being written
+			_ = onChunk(" second")
+			return StreamResult{Text: "first second", FinishReason: "MAX_TOKENS"}, errCut
+		},
+	}
+	limited := WithConcurrencyLimit(inner, 1)
+	type outcome struct {
+		res    StreamResult
+		err    error
+		chunks []string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var chunks []string
+		res, err := limited.StreamText(context.Background(), Request{Prompt: "p"}, collect(&chunks))
+		done <- outcome{res, err, chunks}
+	}()
+	<-firstOut
+	waited := make(chan string, 1)
+	go func() {
+		s, _ := limited.GenerateText(context.Background(), Request{Prompt: "p"})
+		waited <- s
+	}()
+	select {
+	case <-waited:
+		t.Fatal("a call ran while a stream held the only place")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	got := <-done
+	if !errors.Is(got.err, errCut) || got.res.Text != "first second" || got.res.FinishReason != "MAX_TOKENS" ||
+		!slices.Equal(got.chunks, []string{"first", " second"}) {
+		t.Errorf("the stream: %+v, %v, %q; want it passed through", got.res, got.err, got.chunks)
+	}
+	select {
+	case s := <-waited:
+		if s != "text" {
+			t.Errorf("the waiting call: %q", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting call never ran: the stream kept its place")
+	}
+}
+
+// A stream that waits for a place stops waiting when its ctx ends, as the
+// other calls do, and never reaches the model.
+func TestConcurrencyLimitStreamStopsWaiting(t *testing.T) {
+	g := newGate()
+	limited := WithConcurrencyLimit(g.generator(), 1)
+	go func() { _, _ = limited.GenerateText(context.Background(), Request{Prompt: "p"}) }()
+	<-g.started
+	defer close(g.open)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := limited.StreamText(ctx, Request{Prompt: "p"}, func(string) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled while waiting: %v, want context.Canceled", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := limited.StreamText(ctx, Request{Prompt: "p"}, func(string) error { return nil }); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("past the deadline while waiting: %v, want ErrUnavailable", err)
+	}
+	if n := g.most.Load(); n != 1 {
+		t.Errorf("%d calls ran at once, want 1: the waiting streams never ran", n)
 	}
 }

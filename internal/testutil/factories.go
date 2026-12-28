@@ -384,20 +384,21 @@ func NewChat(t testing.TB, conn db.DBTX, workbenchID, userID int64, change ...fu
 }
 
 // NewMessage inserts a message of the chat: the user's question "What is a
-// cell?", unless a change gives it another Role ("assistant", for the AI's
-// answer) or Content.
+// cell?", "complete", unless a change gives it another Role ("assistant",
+// for the AI's answer), Content, Status ("streaming", "failed", …),
+// ErrorCode or CreatedAt.
 func NewMessage(t testing.TB, conn db.DBTX, chatID int64, change ...func(*db.Message)) db.Message {
 	t.Helper()
-	m := db.Message{ChatID: chatID, Role: "user", Content: "What is a cell?"}
+	m := db.Message{ChatID: chatID, Role: "user", Content: "What is a cell?", Status: "complete"}
 	for _, ch := range change {
 		ch(&m)
 	}
 	err := conn.QueryRow(context.Background(), `
-		INSERT INTO messages (chat_id, role, content, created_at)
-		VALUES ($1, $2, $3, COALESCE($4, now()))
-		RETURNING id, chat_id, role, content, created_at`,
-		m.ChatID, m.Role, m.Content, nullIfZero(m.CreatedAt),
-	).Scan(&m.ID, &m.ChatID, &m.Role, &m.Content, &m.CreatedAt)
+		INSERT INTO messages (chat_id, role, content, status, error_code, created_at)
+		VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()))
+		RETURNING id, chat_id, role, content, created_at, status, error_code`,
+		m.ChatID, m.Role, m.Content, m.Status, m.ErrorCode, nullIfZero(m.CreatedAt),
+	).Scan(&m.ID, &m.ChatID, &m.Role, &m.Content, &m.CreatedAt, &m.Status, &m.ErrorCode)
 	if err != nil {
 		t.Fatalf("testutil.NewMessage: %v", err)
 	}

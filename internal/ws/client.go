@@ -2,7 +2,9 @@ package ws
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -56,6 +58,10 @@ type Client struct {
 	code   websocket.StatusCode
 	reason string
 
+	// work counts the goroutines that handlers started with Go: the socket
+	// leaves the hub only after they end.
+	work sync.WaitGroup
+
 	// The reader's own, so they need no lock.
 	limit   bucket
 	strikes int
@@ -64,6 +70,31 @@ type Client struct {
 // Context ends when the socket ends: Day 18's work for a message runs on it.
 func (c *Client) Context() context.Context {
 	return c.ctx
+}
+
+// Go runs f in a goroutine of its own, for a handler's work that takes
+// time, such as an AI answer: a handler runs in the reader, which reads
+// nothing else meanwhile. f gets the socket's context, which ends when the
+// socket ends. The socket leaves the hub only once f has returned, so the
+// server's shutdown (CloseAll, then Wait) waits for f too, while the
+// database is still open: f can still save what it was doing, on a context
+// of its own (context.WithoutCancel(ctx), with a timeout), since its ctx
+// has ended. A panic in f is logged with its stack, and closes the socket
+// with 1011: it does not stop the server. Call Go from a handler, or from
+// work that Go started.
+func (c *Client) Go(f func(ctx context.Context)) {
+	c.work.Add(1)
+	go func() {
+		defer c.work.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.ErrorContext(c.ctx, "websocket work panicked",
+					"user_id", c.UserID, "panic", r, "stack", string(debug.Stack()))
+				c.stop(websocket.StatusInternalError, reasonServerError)
+			}
+		}()
+		f(c.ctx)
+	}()
 }
 
 // Send queues the event for the writer, and never waits. It returns false
@@ -132,13 +163,22 @@ func (c *Client) run() (websocket.StatusCode, string) {
 		c.watch()
 	}()
 	err := c.read()
-	// The other end closed the socket, or the connection broke: then
-	// nobody has called stop yet. (After a stop, these calls do nothing.)
-	if websocket.CloseStatus(err) != -1 {
+	// The other end closed the socket, sent too much, or the connection
+	// broke: then nobody has called stop yet. (After a stop, these calls do
+	// nothing.)
+	switch {
+	case errors.Is(err, websocket.ErrMessageTooBig):
+		// coder/websocket has sent the close frame 1009 already. The writer's
+		// Close sends no second one: it reads the rest of the message, and
+		// waits for the other end's answer. Closed with that rest unread, the
+		// connection would be reset, and the client could lose the 1009.
+		c.stop(websocket.StatusMessageTooBig, reasonMessageTooBig)
+	case websocket.CloseStatus(err) != -1:
 		c.stop(websocket.CloseStatus(err), "closed by the client")
-	} else {
+	default:
 		c.stop(0, "connection lost")
 	}
+	c.work.Wait() // the handlers' work, which sees ctx end and saves what it did
 	wg.Wait()
 	c.hub.Unregister(c)
 	_ = c.conn.CloseNow()

@@ -20,9 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/response"
@@ -53,6 +55,9 @@ type Repository interface {
 	Messages(ctx context.Context, chatID, before int64, limit int) ([]db.Message, error)
 	// Delete deletes the user's own chat, with its messages.
 	Delete(ctx context.Context, id, userID int64) error
+	// MarkInterrupted marks the AI answers that are still 'streaming' and
+	// older than olderThan as failed, "interrupted", and returns how many.
+	MarkInterrupted(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
 const (
@@ -64,6 +69,12 @@ const (
 	// defaultPageSize is how many messages GET /chat/:id sends when the
 	// request names no limit.
 	defaultPageSize = 50
+	// interruptedAfter is how old an AI answer that is still 'streaming'
+	// must be before the sweep takes it for interrupted. An answer is
+	// written in at most 90 seconds (package ai's timeout, which the whole
+	// answer must keep to, the wait for a free AI place too): an older one
+	// is no longer being written by any server.
+	interruptedAfter = 2 * time.Minute
 )
 
 // Service serves chats. Every method checks access first.
@@ -152,6 +163,43 @@ func (s *Service) Delete(ctx context.Context, userID, id int64) error {
 		return notFound(fmt.Errorf("delete chat %d: %w", id, err))
 	}
 	return nil
+}
+
+// SweepInterrupted marks the AI answers that the last server left half
+// written, when it crashed or was killed: 'failed', with error_code
+// "interrupted". main calls it at startup. It runs at once, and once more
+// after interruptedAfter in a goroutine of its own, unless ctx ends first:
+// the first run leaves younger answers alone, because the old server of a
+// deploy may still be writing them, and the second run catches those of
+// them that never ended. A failure is only logged: the server works
+// without it.
+func (s *Service) SweepInterrupted(ctx context.Context, logger *slog.Logger) {
+	s.sweepInterrupted(ctx, logger, interruptedAfter)
+}
+
+// sweepInterrupted is SweepInterrupted with its age; tests make it short.
+func (s *Service) sweepInterrupted(ctx context.Context, logger *slog.Logger, olderThan time.Duration) {
+	s.markInterrupted(ctx, logger, olderThan)
+	go func() {
+		t := time.NewTimer(olderThan)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			s.markInterrupted(ctx, logger, olderThan)
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// markInterrupted runs the sweep's query once, and logs what it did.
+func (s *Service) markInterrupted(ctx context.Context, logger *slog.Logger, olderThan time.Duration) {
+	n, err := s.repo.MarkInterrupted(ctx, olderThan)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		logger.ErrorContext(ctx, "could not mark the interrupted AI answers", "error", err)
+	case n > 0:
+		logger.InfoContext(ctx, "marked the interrupted AI answers as failed", "count", n)
+	}
 }
 
 // findWorkbench is the child-row check on a workbench (see

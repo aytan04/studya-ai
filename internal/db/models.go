@@ -59,6 +59,8 @@ type Message struct {
 	Role      string    `json:"role"`
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"createdAt"`
+	Status    string    `json:"status"`
+	ErrorCode *string   `json:"errorCode"`
 }
 
 type Question struct {

@@ -121,7 +121,7 @@ func keys(m map[string]json.RawMessage) []string {
 var (
 	chatKeys    = []string{"createdAt", "id", "lastMessageAt", "messageCount", "title", "updatedAt", "workbenchId"}
 	detailKeys  = []string{"createdAt", "hasMore", "id", "lastMessageAt", "messageCount", "messages", "title", "updatedAt", "workbenchId"}
-	messageKeys = []string{"content", "createdAt", "id", "role"}
+	messageKeys = []string{"content", "createdAt", "id", "role", "status"}
 )
 
 // The binding refuses a bad body before the service runs: 400, with the
@@ -262,5 +262,31 @@ func TestGetTakesAPage(t *testing.T) {
 		if f := failure(t, a.expect(t, member, http.MethodDelete, p, "", http.StatusBadRequest)); f.Message != "Invalid id" {
 			t.Errorf("DELETE %s: %+v", p, f)
 		}
+	}
+}
+
+// Each message carries its status; a failed answer its errorCode too, which
+// the others leave out.
+func TestMessagesCarryTheirStatus(t *testing.T) {
+	a := newTestAPI(t)
+	chat, _ := a.repo.add(member, bench, 4)
+	rateLimited := "rate_limited"
+	a.repo.mu.Lock()
+	a.repo.messages[chat][1].Status, a.repo.messages[chat][1].ErrorCode = "failed", &rateLimited
+	a.repo.messages[chat][3].Status = "streaming"
+	a.repo.mu.Unlock()
+	rec := a.expect(t, member, http.MethodGet, fmt.Sprintf("/chat/%d", chat), "", http.StatusOK)
+	var detail ChatDetail
+	data(t, rec, &detail)
+	got := make([]string, 0, len(detail.Messages))
+	for _, m := range detail.Messages {
+		got = append(got, m.Status+"/"+m.ErrorCode)
+	}
+	if want := []string{"complete/", "failed/rate_limited", "complete/", "streaming/"}; !slices.Equal(got, want) {
+		t.Errorf("statuses %v, want %v", got, want)
+	}
+	if body := rec.Body.String(); strings.Count(body, `"errorCode"`) != 1 ||
+		!strings.Contains(body, `"status":"failed","errorCode":"rate_limited"`) {
+		t.Errorf("the JSON: %s; want errorCode on the failed answer only", body)
 	}
 }
