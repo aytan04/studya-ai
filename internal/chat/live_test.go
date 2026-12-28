@@ -23,7 +23,8 @@ import (
 //	RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/chat/
 //
 // It makes one call of the model. It logs only how many chunks and
-// characters came, never the answer.
+// characters came, never the answer; on a failure also the tutor's log,
+// which says why (a key that Gemini refuses: error_class=bad_api_key).
 func TestLiveTutor(t *testing.T) {
 	key := os.Getenv("GEMINI_API_KEY")
 	if key == "" || os.Getenv("RUN_GEMINI_TESTS") != "1" {
@@ -45,6 +46,9 @@ func TestLiveTutor(t *testing.T) {
 	if len(chunks) == 0 || strings.TrimSpace(a.Content) == "" || a.Content != strings.Join(chunks, "") || a.Status != "complete" {
 		t.Errorf("%d chunks, a saved answer of %d characters, %q (%s); want at least one chunk, all of them saved, complete",
 			len(chunks), utf8.RuneCountInString(a.Content), a.Status, a.ErrorCode)
+		// The tutor's log says why: the error's class and the API's own
+		// message, and never a text.
+		t.Logf("the tutor's log:\n%s", tt.logs)
 	}
 	t.Logf("%d chunks, %d characters", len(chunks), utf8.RuneCountInString(a.Content))
 }
