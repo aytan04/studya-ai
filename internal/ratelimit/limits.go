@@ -50,6 +50,13 @@ var (
 	// quiz service, once it has found the quiz: a 404 uses none up. Each
 	// attempt saves a row for every question of the quiz.
 	QuizAttempt = Rule{"quiz-attempt", redis_rate.PerHour(60), ByUser}
+	// POST /chat/ws-ticket, after User. Each ticket is a key in Redis for
+	// 30 seconds.
+	WSTicket = Rule{"ws-ticket", redis_rate.PerMinute(30), ByUser}
+	// GET /chat, the WebSocket's handshake, after Global. The upgrade comes
+	// before the ticket is checked, so this limit, by IP, is what stops a
+	// client from opening sockets without one.
+	WSConnect = Rule{"ws-connect", redis_rate.PerMinute(30), ByIP}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come

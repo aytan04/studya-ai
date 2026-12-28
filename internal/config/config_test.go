@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caarlos0/env/v11"
 )
@@ -68,7 +69,8 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load = %v", err)
 	}
-	if cfg.AppEnv != "development" || cfg.Port != "3000" || cfg.AIProvider != AIProviderGemini || cfg.MaxUploadMB != 20 {
+	if cfg.AppEnv != "development" || cfg.Port != "3000" || cfg.AIProvider != AIProviderGemini || cfg.MaxUploadMB != 20 ||
+		cfg.WSMaxConnsPerUser != 5 || cfg.WSMaxConns != 1000 || cfg.WSSessionCheck != time.Minute {
 		t.Errorf("Load = %+v, want the defaults", cfg)
 	}
 
@@ -147,18 +149,21 @@ func validConfig(production bool) *Config {
 		appEnv = "production"
 	}
 	return &Config{
-		AppEnv:           appEnv,
-		JWTAccessSecret:  strings.Repeat("a", minSecretLength),
-		JWTRefreshSecret: strings.Repeat("b", minSecretLength),
-		BrevoAPIKey:      "key",
-		MailFromEmail:    "noreply@example.com",
-		GoogleClientID:   "client-id",
-		GeminiAPIKey:     "gemini-key",
-		GeminiModel:      "gemini-3.1-flash-lite",
-		AIWorkers:        2,
-		AIProvider:       AIProviderGemini,
-		UploadDir:        "./uploads",
-		MaxUploadMB:      20,
+		AppEnv:            appEnv,
+		JWTAccessSecret:   strings.Repeat("a", minSecretLength),
+		JWTRefreshSecret:  strings.Repeat("b", minSecretLength),
+		BrevoAPIKey:       "key",
+		MailFromEmail:     "noreply@example.com",
+		GoogleClientID:    "client-id",
+		GeminiAPIKey:      "gemini-key",
+		GeminiModel:       "gemini-3.1-flash-lite",
+		AIWorkers:         2,
+		AIProvider:        AIProviderGemini,
+		UploadDir:         "./uploads",
+		MaxUploadMB:       20,
+		WSMaxConnsPerUser: 5,
+		WSMaxConns:        1000,
+		WSSessionCheck:    time.Minute,
 	}
 }
 
@@ -422,6 +427,78 @@ func TestUploadSettingsDefaults(t *testing.T) {
 			}
 			if c.UploadDir != "./uploads" || c.MaxUploadMB != 20 {
 				t.Errorf("UploadDir, MaxUploadMB = %q, %d; want %q, 20", c.UploadDir, c.MaxUploadMB, "./uploads")
+			}
+		})
+	}
+}
+
+// The WebSocket limits: each between 1 and its top, and the session check
+// between a second and an hour.
+func TestValidateWS(t *testing.T) {
+	tests := []struct {
+		name         string
+		perUser      int
+		total        int
+		sessionCheck time.Duration
+		wantErr      string // "" for no error
+	}{
+		{"the defaults", 5, 1000, time.Minute, ""},
+		{"the smallest", 1, 1, time.Second, ""},
+		{"the largest", 100, 100000, time.Hour, ""},
+		{"no socket per user", 0, 1000, time.Minute, "WS_MAX_CONNS_PER_USER must be between 1 and 100, got 0"},
+		{"too many per user", 101, 1000, time.Minute, "WS_MAX_CONNS_PER_USER must be between 1 and 100, got 101"},
+		{"no socket in all", 5, 0, time.Minute, "WS_MAX_CONNS must be between 1 and 100000, got 0"},
+		{"too many in all", 5, 100001, time.Minute, "WS_MAX_CONNS must be between 1 and 100000, got 100001"},
+		{"a check too often", 5, 1000, 999 * time.Millisecond, "WS_SESSION_CHECK must be between 1s and 1h, got 999ms"},
+		{"a check too rare", 5, 1000, time.Hour + time.Second, "WS_SESSION_CHECK must be between 1s and 1h, got 1h0m1s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(false)
+			c.WSMaxConnsPerUser, c.WSMaxConns, c.WSSessionCheck = tt.perUser, tt.total, tt.sessionCheck
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The WebSocket settings take their defaults when .env leaves them out or
+// sets them to nothing, and read what it sets.
+func TestWSSettingsDefaults(t *testing.T) {
+	required := map[string]string{
+		"DATABASE_URL":       "postgres://localhost:5432/study",
+		"REDIS_URL":          "redis://localhost:6379/0",
+		"JWT_ACCESS_SECRET":  strings.Repeat("a", minSecretLength),
+		"JWT_REFRESH_SECRET": strings.Repeat("b", minSecretLength),
+	}
+	tests := []struct {
+		name           string
+		vars           map[string]string
+		perUser, total int
+		sessionCheck   time.Duration
+	}{
+		{"left out", nil, 5, 1000, time.Minute},
+		{"set to nothing", map[string]string{"WS_MAX_CONNS_PER_USER": "", "WS_MAX_CONNS": "", "WS_SESSION_CHECK": ""}, 5, 1000, time.Minute},
+		{"set", map[string]string{"WS_MAX_CONNS_PER_USER": "3", "WS_MAX_CONNS": "50", "WS_SESSION_CHECK": "30s"}, 3, 50, 30 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vars := maps.Clone(required)
+			maps.Copy(vars, tt.vars)
+			var c Config
+			if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if c.WSMaxConnsPerUser != tt.perUser || c.WSMaxConns != tt.total || c.WSSessionCheck != tt.sessionCheck {
+				t.Errorf("got %d, %d, %v; want %d, %d, %v", c.WSMaxConnsPerUser, c.WSMaxConns, c.WSSessionCheck, tt.perUser, tt.total, tt.sessionCheck)
+			}
+			if err := c.validate(); err != nil {
+				t.Errorf("validate() = %v, want nil", err)
 			}
 		})
 	}

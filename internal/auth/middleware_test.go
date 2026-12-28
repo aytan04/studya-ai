@@ -135,6 +135,7 @@ func TestRequireAuth(t *testing.T) {
 		{"no header", "", http.StatusUnauthorized, badHeader},
 		{"other scheme", "Basic " + pair.AccessToken, http.StatusUnauthorized, badHeader},
 		{"scheme only", "Bearer", http.StatusUnauthorized, badHeader},
+		{"scheme and a space, no token", "Bearer ", http.StatusUnauthorized, badHeader},
 		{"two spaces", "Bearer  " + pair.AccessToken, http.StatusUnauthorized, badHeader},
 		{"not a JWT", "Bearer not-a-jwt", http.StatusUnauthorized, "Invalid or expired token"},
 		{"refresh token", "Bearer " + pair.RefreshToken, http.StatusUnauthorized, "Invalid or expired token"},
@@ -167,6 +168,28 @@ func TestRequireAuth(t *testing.T) {
 
 // On a route without RequireAuth there is no caller: CurrentUser says so, and
 // MustCurrentUser panics, which Recovery turns into 500.
+// BearerToken takes "Bearer <token>" with the scheme in any case, and
+// nothing else: no other scheme, no empty token, no space in the token.
+// RequireAuth and the WebSocket's handshake both rely on it.
+func TestBearerToken(t *testing.T) {
+	for header, want := range map[string]string{
+		"Bearer abc":  "abc",
+		"bearer abc":  "abc",
+		"BEARER abc":  "abc",
+		"Bearer":      "",
+		"Bearer ":     "",
+		"Bearer  abc": "",
+		"Bearer a b":  "",
+		"Basic abc":   "",
+		"":            "",
+	} {
+		got, ok := BearerToken(header)
+		if got != want || ok != (want != "") {
+			t.Errorf("BearerToken(%q) = %q, %v; want %q, %v", header, got, ok, want, want != "")
+		}
+	}
+}
+
 func TestCurrentUserWithoutRequireAuth(t *testing.T) {
 	r := gin.New()
 	r.Use(middleware.ErrorHandler(), middleware.Recovery(testLogger))

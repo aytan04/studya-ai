@@ -21,7 +21,9 @@ type Repository interface {
 	CreateWithOwner(ctx context.Context, name string, ownerID int64) (db.Workspace, error)
 	ListForUser(ctx context.Context, userID int64) ([]db.ListWorkspacesForUserRow, error)
 	GetForUser(ctx context.Context, workspaceID, userID int64) (db.GetWorkspaceForUserRow, error)
-	GetCounts(ctx context.Context, workspaceID int64) (db.GetWorkspaceCountsRow, error)
+	// GetCounts counts what the workspace holds, its chats only the user's
+	// own: a chat is private.
+	GetCounts(ctx context.Context, workspaceID, userID int64) (db.GetWorkspaceCountsRow, error)
 	ListRecentActivity(ctx context.Context, workspaceID int64, limit int32) ([]db.ListRecentActivityRow, error)
 	UpdateName(ctx context.Context, workspaceID, userID int64, name string) (db.Workspace, error)
 	// Delete returns the storage key and the Gemini copy of each of the
@@ -95,7 +97,8 @@ func (s *Service) List(ctx context.Context, userID int64) ([]WorkspaceResponse, 
 }
 
 // Overview returns what a workspace's page shows: the workspace, how much it
-// holds, and the newest recentActivityLimit things in it.
+// holds (of the chats, only the user's own), and the newest
+// recentActivityLimit things in it.
 func (s *Service) Overview(ctx context.Context, userID, id int64) (OverviewResponse, error) {
 	if _, err := s.access.Require(ctx, userID, id, PermView); err != nil {
 		return OverviewResponse{}, err
@@ -104,7 +107,7 @@ func (s *Service) Overview(ctx context.Context, userID, id int64) (OverviewRespo
 	if err != nil {
 		return OverviewResponse{}, err
 	}
-	counts, err := s.repo.GetCounts(ctx, id)
+	counts, err := s.repo.GetCounts(ctx, id, userID)
 	if err != nil {
 		return OverviewResponse{}, notFound(fmt.Errorf("count what workspace %d holds: %w", id, err))
 	}

@@ -117,6 +117,7 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 		question := NewQuestion(t, pool, wb.ID, "short_answer")
 		quiz := NewQuiz(t, pool, ws.ID, []int64{question.ID})
 		set := NewFlashcardSet(t, pool, ws.ID)
+		chat := NewChat(t, pool, wb.ID, member.UserID)
 		made = []row{
 			{"users", u.ID},
 			{"users", member.UserID},
@@ -129,6 +130,8 @@ func TestNewUserIsDeletedWhenTheTestEnds(t *testing.T) {
 			{"quiz_attempts", NewAttempt(t, pool, quiz.ID, member.UserID).ID},
 			{"flashcard_sets", set.ID},
 			{"flashcards", NewFlashcard(t, pool, set.ID).ID},
+			{"chats", chat.ID},
+			{"messages", NewMessage(t, pool, chat.ID).ID},
 		}
 		for _, r := range made {
 			if n := count(t, pool, "SELECT count(*) FROM "+r.table+" WHERE id = $1", r.id); n != 1 {
@@ -371,6 +374,13 @@ func TestFactoriesFailOnARowTheDatabaseRefuses(t *testing.T) {
 		{"testutil.NewAttempt", func(tb testing.TB, tx pgx.Tx) { NewAttempt(tb, tx, -1, NewUser(tb, tx).ID) }},
 		{"testutil.NewFlashcardSet", func(tb testing.TB, tx pgx.Tx) { NewFlashcardSet(tb, tx, -1) }},
 		{"testutil.NewFlashcard", func(tb testing.TB, tx pgx.Tx) { NewFlashcard(tb, tx, -1) }},
+		{"testutil.NewChat", func(tb testing.TB, tx pgx.Tx) { NewChat(tb, tx, -1, NewUser(tb, tx).ID) }},
+		{"testutil.NewMessage", func(tb testing.TB, tx pgx.Tx) { NewMessage(tb, tx, -1) }},
+		{"testutil.NewMessage", func(tb testing.TB, tx pgx.Tx) { // a role the table does not take
+			u := NewUser(tb, tx)
+			chat := NewChat(tb, tx, NewWorkbench(tb, tx, NewWorkspace(tb, tx, u.ID).ID).ID, u.ID)
+			NewMessage(tb, tx, chat.ID, func(m *db.Message) { m.Role = "system" })
+		}},
 		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { NewAttemptAnswer(tb, tx, -1, -1) }}, // no such question
 		{"testutil.NewAttemptAnswer", func(tb testing.TB, tx pgx.Tx) { // no such attempt
 			u := NewUser(tb, tx)
@@ -407,5 +417,35 @@ func TestFlashcardFactories(t *testing.T) {
 	cards, err := q.ListFlashcards(context.Background(), set.ID)
 	if err != nil || len(cards) != 3 || cards[0].ID != first.ID || cards[1].ID != moved.ID || cards[2].ID != second.ID {
 		t.Errorf("ListFlashcards: %+v, %v; want the first, the moved one (both at 0), then the second", cards, err)
+	}
+}
+
+// A chat and its messages, as the app reads them: "New chat" with the
+// user's question by default; a change function sets any column.
+func TestChatFactories(t *testing.T) {
+	tx := Tx(t)
+	ctx := context.Background()
+	u := NewUser(t, tx)
+	wb := NewWorkbench(t, tx, NewWorkspace(t, tx, u.ID).ID)
+	chat := NewChat(t, tx, wb.ID, u.ID)
+	if chat.Title != "New chat" || chat.WorkbenchID != wb.ID || chat.UserID != u.ID || chat.CreatedAt.IsZero() || !chat.UpdatedAt.Equal(chat.CreatedAt) {
+		t.Errorf("the chat: %+v", chat)
+	}
+	hourAgo := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	named := NewChat(t, tx, wb.ID, u.ID, func(c *db.Chat) { c.Title, c.UpdatedAt = "Hüceyrə", hourAgo })
+	if named.Title != "Hüceyrə" || !named.UpdatedAt.Equal(hourAgo) {
+		t.Errorf("the changed chat: %+v", named)
+	}
+	question := NewMessage(t, tx, chat.ID)
+	answer := NewMessage(t, tx, chat.ID, func(m *db.Message) { m.Role, m.Content, m.CreatedAt = "assistant", "The unit of life.", hourAgo })
+	if question.Role != "user" || question.Content != "What is a cell?" || question.ChatID != chat.ID || question.CreatedAt.IsZero() {
+		t.Errorf("the question: %+v", question)
+	}
+	if answer.Role != "assistant" || answer.Content != "The unit of life." || !answer.CreatedAt.Equal(hourAgo) || answer.ID <= question.ID {
+		t.Errorf("the answer: %+v", answer)
+	}
+	rows, err := db.New(tx).ListChats(ctx, db.ListChatsParams{WorkbenchID: wb.ID, UserID: u.ID})
+	if err != nil || len(rows) != 2 || rows[0].ID != chat.ID || rows[0].MessageCount != 2 || rows[1].ID != named.ID {
+		t.Errorf("ListChats: %+v, %v; want the chat with 2 messages, then the one updated an hour ago", rows, err)
 	}
 }

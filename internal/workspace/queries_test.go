@@ -292,13 +292,14 @@ func TestDeleteWorkspaceByOwnerWithPostgres(t *testing.T) {
 }
 
 // GetWorkspaceCounts counts each kind of row in the workspace (questions and
-// chats through its workbenches) and none of another workspace's. Each count
-// differs from the others, so two columns mixed up would show.
+// chats through its workbenches) and none of another workspace's; of the
+// chats, only the user's own. Each count differs from the others, so two
+// columns mixed up would show.
 func TestGetWorkspaceCountsWithPostgres(t *testing.T) {
 	tx := testTx(t)
 	q := db.New(tx)
 	ctx := context.Background()
-	owner, member := newUser(t, q), newUser(t, q)
+	owner, member, quiet := newUser(t, q), newUser(t, q), newUser(t, q)
 
 	insertN := func(n int, sql string, args ...any) {
 		t.Helper()
@@ -331,16 +332,27 @@ func TestGetWorkspaceCountsWithPostgres(t *testing.T) {
 
 	ws := newWorkspace(t, q, owner)
 	addMember(t, q, ws, member, RoleMember)
+	addMember(t, q, ws, quiet, RoleMember) // a member without chats
 	fill(ws)
-	fill(newWorkspace(t, q, owner)) // just as full, and none of it may count
+	other := newWorkspace(t, q, owner)
+	addMember(t, q, other, member, RoleMember)
+	fill(other) // just as full, and none of it may count
 	empty := newWorkspace(t, q, owner)
 
-	got, err := q.GetWorkspaceCounts(ctx, ws)
-	want := db.GetWorkspaceCountsRow{Members: 2, Workbenches: 3, Resources: 1, Questions: 4, Quizzes: 5, FlashcardSets: 6, Chats: 7}
-	if err != nil || got != want {
-		t.Errorf("got %+v, %v; want %+v", got, err, want)
+	// The owner's 4 chats, the member's 3, the quiet member's none: each
+	// sees only their own.
+	for _, tt := range []struct {
+		name   string
+		userID int64
+		chats  int64
+	}{{"owner", owner, 4}, {"member", member, 3}, {"member without chats", quiet, 0}} {
+		got, err := q.GetWorkspaceCounts(ctx, db.GetWorkspaceCountsParams{WorkspaceID: ws, UserID: tt.userID})
+		want := db.GetWorkspaceCountsRow{Members: 3, Workbenches: 3, Resources: 1, Questions: 4, Quizzes: 5, FlashcardSets: 6, Chats: tt.chats}
+		if err != nil || got != want {
+			t.Errorf("as the %s: got %+v, %v; want %+v", tt.name, got, err, want)
+		}
 	}
-	got, err = q.GetWorkspaceCounts(ctx, empty)
+	got, err := q.GetWorkspaceCounts(ctx, db.GetWorkspaceCountsParams{WorkspaceID: empty, UserID: owner})
 	if want := (db.GetWorkspaceCountsRow{Members: 1}); err != nil || got != want {
 		t.Errorf("empty workspace: got %+v, %v; want %+v", got, err, want)
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/auth"
 	"github.com/aytan04/studya/internal/background"
+	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/flashcard"
@@ -29,6 +30,7 @@ import (
 	"github.com/aytan04/studya/internal/storage"
 	"github.com/aytan04/studya/internal/workbench"
 	"github.com/aytan04/studya/internal/workspace"
+	"github.com/aytan04/studya/internal/ws"
 )
 
 // Deps is everything the HTTP layer needs. main builds it once at startup.
@@ -51,6 +53,12 @@ type Deps struct {
 	// Background runs the emails that requests start; main waits for it
 	// before the server stops. nil: NewRouter makes one that nobody waits for.
 	Background *background.Jobs
+	// Hub holds the open WebSockets; main closes them before the server
+	// stops. nil: NewRouter makes one, with the limits of Config.
+	Hub *ws.Hub
+	// WS are the timings of the sockets. A zero field takes package ws's
+	// default, SessionCheck Config's WS_SESSION_CHECK; tests make them short.
+	WS ws.Options
 }
 
 // NewRouter registers the middleware and every route. Without d.Queries it
@@ -162,6 +170,29 @@ func NewRouter(d Deps) *gin.Engine {
 		// check, as the question service does.
 		quizService := quiz.NewService(quiz.NewRepository(d.DB), quiz.Limits{Attempt: limits.ForUser(ratelimit.QuizAttempt)})
 		quiz.RegisterRoutes(api, quiz.NewHandler(quizService), protected)
+		chat.RegisterRoutes(api, chat.NewHandler(chat.NewService(chat.NewRepository(d.DB))), protected)
+		// The chat's WebSocket: POST /api/v1/chat/ws-ticket gives a ticket,
+		// with which GET /chat (outside /api/v1) opens a socket. The tickets
+		// live in Redis.
+		hub := d.Hub
+		if hub == nil {
+			hub = ws.NewHub(d.Config.WSMaxConnsPerUser, d.Config.WSMaxConns)
+		}
+		wsOptions := d.WS
+		if wsOptions.SessionCheck == 0 {
+			wsOptions.SessionCheck = d.Config.WSSessionCheck
+		}
+		socket := ws.NewHandler(ws.Deps{
+			Tickets:   ws.NewRedisTickets(d.Redis),
+			Auth:      authn,
+			Blocklist: d.Blocklist,
+			Hub:       hub,
+			Handlers:  chat.SocketHandlers(),
+			Origins:   d.Config.AllowedOrigins,
+			Options:   wsOptions,
+			Logger:    d.Logger,
+		})
+		ws.RegisterRoutes(r, api, socket, protected, limit(ratelimit.WSTicket), limit(ratelimit.WSConnect))
 	}
 
 	return r

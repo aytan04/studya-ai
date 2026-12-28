@@ -74,7 +74,7 @@ func (h *Handler) List(c *gin.Context) {
 // Overview handles GET /workspaces/:id/overview.
 //
 //	@Summary		Get a workspace's overview
-//	@Description	The workspace, how much it holds, and its 10 newest workbenches, resources, quizzes and flashcard sets, newest first. Any member may see it.
+//	@Description	The workspace, how much it holds, and its 10 newest workbenches, resources, quizzes and flashcard sets, newest first. counts.chats is the signed-in user's own chats only: a chat is private. Any member may see it.
 //	@Tags			workspaces
 //	@Produce		json
 //	@Security		BearerAuth

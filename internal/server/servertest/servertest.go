@@ -24,10 +24,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis_rate/v10"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,6 +46,7 @@ import (
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/storage"
 	"github.com/aytan04/studya/internal/testutil"
+	"github.com/aytan04/studya/internal/ws"
 )
 
 // Origin is the frontend that the server lets in (CORS), and the start of
@@ -106,6 +109,12 @@ type Server struct {
 	// Background runs the emails that requests start, as in main. New waits
 	// for it when the test ends, so no email is still on its way then.
 	Background *background.Jobs
+	// Hub holds the WebSockets that the test opens. New closes them all
+	// when the test ends, and waits for them, as main does when it stops.
+	Hub *ws.Hub
+
+	listenOnce sync.Once
+	listener   *httptest.Server // the real server of URL; nil until then
 }
 
 // New builds the server. What it starts stops, and what it makes is
@@ -155,25 +164,39 @@ func New(t testing.TB, opts Options) *Server {
 			t.Errorf("servertest: the background jobs did not end in 10 seconds: %v", err)
 		}
 	})
+	// After Redis in this list too, so the sockets end before Redis stops:
+	// their session checks ask it.
+	s.Hub = ws.NewHub(ws.DefaultMaxConnsPerUser, ws.DefaultMaxConns)
+	t.Cleanup(func() {
+		s.Hub.CloseAll(websocket.StatusGoingAway, ws.ReasonRestarting)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.Hub.Wait(ctx); err != nil {
+			t.Errorf("servertest: the WebSockets did not end in 10 seconds: %v", err)
+		}
+	})
 
 	// The settings of config.Load's defaults, but for the ones a test needs
 	// otherwise. The two secrets are made, not written out, so that gosec
 	// does not take them for real ones (G101).
 	s.Config = &config.Config{
-		AppEnv:           "test",
-		JWTAccessSecret:  strings.Repeat("a", 40),
-		JWTRefreshSecret: strings.Repeat("b", 40),
-		JWTAccessTTL:     15 * time.Minute,
-		JWTRefreshTTL:    7 * 24 * time.Hour,
-		PasswordResetTTL: 30 * time.Minute,
-		FrontendURL:      Origin,
-		AllowedOrigins:   []string{Origin},
-		RateLimitEnabled: opts.RateLimit,
-		GeminiModel:      "gemini-3.1-flash-lite",
-		AIWorkers:        2,
-		MailFromName:     "Studya",
-		UploadDir:        dir,
-		MaxUploadMB:      maxUploadMB,
+		AppEnv:            "test",
+		JWTAccessSecret:   strings.Repeat("a", 40),
+		JWTRefreshSecret:  strings.Repeat("b", 40),
+		JWTAccessTTL:      15 * time.Minute,
+		JWTRefreshTTL:     7 * 24 * time.Hour,
+		PasswordResetTTL:  30 * time.Minute,
+		FrontendURL:       Origin,
+		AllowedOrigins:    []string{Origin},
+		RateLimitEnabled:  opts.RateLimit,
+		GeminiModel:       "gemini-3.1-flash-lite",
+		AIWorkers:         2,
+		MailFromName:      "Studya",
+		UploadDir:         dir,
+		MaxUploadMB:       maxUploadMB,
+		WSMaxConnsPerUser: ws.DefaultMaxConnsPerUser,
+		WSMaxConns:        ws.DefaultMaxConns,
+		WSSessionCheck:    60 * time.Second,
 	}
 	s.Tokens = auth.NewTokenManager(s.Config)
 
@@ -196,6 +219,7 @@ func New(t testing.TB, opts Options) *Server {
 			"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
 		Background: s.Background,
+		Hub:        s.Hub,
 	}
 	if s.Pool != nil {
 		d.DB, d.Queries = s.Pool, db.New(s.Pool)
@@ -207,8 +231,42 @@ func New(t testing.TB, opts Options) *Server {
 	if opts.Change != nil {
 		opts.Change(&d)
 	}
+	if d.Hub != nil {
+		s.Hub = d.Hub // Change may give the router a hub of its own
+	}
 	s.Router = server.NewRouter(d)
 	return s
+}
+
+// URL starts a real HTTP server on the router, once, and returns its base
+// URL, such as http://127.0.0.1:52000: a WebSocket needs a real connection,
+// which testutil.Do cannot give. The server stops when the test ends.
+func (s *Server) URL(t testing.TB) string {
+	t.Helper()
+	s.listenOnce.Do(func() {
+		s.listener = httptest.NewServer(s.Router)
+		t.Cleanup(s.listener.Close)
+	})
+	return s.listener.URL
+}
+
+// Socket opens a WebSocket to GET /chat with the query (such as
+// "?ticket=…"), as a page of Origin does; header may add to the handshake's
+// headers (an Authorization header, another Origin). The socket is dropped
+// when the test ends, if it is still open.
+func (s *Server) Socket(t testing.TB, query string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+	h := http.Header{"Origin": {Origin}}
+	for k, v := range header {
+		h[k] = v
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel() // it bounds the handshake only
+	conn, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(s.URL(t), "http")+"/chat"+query, &websocket.DialOptions{HTTPHeader: h})
+	if conn != nil {
+		t.Cleanup(func() { _ = conn.CloseNow() })
+	}
+	return conn, resp, err
 }
 
 // ServeHTTP sends the request to the router.

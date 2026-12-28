@@ -72,9 +72,8 @@ type principalKey struct{}
 // CurrentUser or MustCurrentUser.
 func (a *Authenticator) RequireAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// The scheme may be in any case, and one space separates it from the token.
-		scheme, token, ok := strings.Cut(c.GetHeader("Authorization"), " ")
-		if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || strings.Contains(token, " ") {
+		token, ok := BearerToken(c.GetHeader("Authorization"))
+		if !ok {
 			response.Abort(c, response.Unauthorized("Missing or invalid Authorization header"))
 			return
 		}
@@ -87,6 +86,17 @@ func (a *Authenticator) RequireAuth() gin.HandlerFunc {
 		c.Set(principalKey{}, p)
 		c.Next()
 	}
+}
+
+// BearerToken returns the token of an Authorization header that reads
+// "Bearer <token>": the scheme in any case, one space, and a token without
+// spaces. RequireAuth and the WebSocket's handshake both read it so.
+func BearerToken(header string) (string, bool) {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || strings.Contains(token, " ") {
+		return "", false
+	}
+	return token, true
 }
 
 // CurrentUser returns the caller RequireAuth let in. ok is false on a route

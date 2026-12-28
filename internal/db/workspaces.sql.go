@@ -118,8 +118,13 @@ SELECT
     (SELECT count(*) FROM flashcard_sets fs WHERE fs.workspace_id = $1) AS flashcard_sets,
     (SELECT count(*) FROM chats c
         JOIN workbenches wb ON wb.id = c.workbench_id
-        WHERE wb.workspace_id = $1) AS chats
+        WHERE wb.workspace_id = $1 AND c.user_id = $2) AS chats
 `
+
+type GetWorkspaceCountsParams struct {
+	WorkspaceID int64 `json:"workspaceId"`
+	UserID      int64 `json:"userId"`
+}
 
 type GetWorkspaceCountsRow struct {
 	Members       int64 `json:"members"`
@@ -132,11 +137,12 @@ type GetWorkspaceCountsRow struct {
 }
 
 // GetWorkspaceCounts counts what the workspace holds, in one query. Questions
-// and chats belong to a workbench, so they are counted through workbenches;
-// chats counts the chats of every member. It checks no membership: call
+// and chats belong to a workbench, so they are counted through workbenches.
+// chats counts only the user's own chats: a chat is private, so even the
+// number of the others' is theirs. It checks no membership: call
 // workspace.Access.Require first.
-func (q *Queries) GetWorkspaceCounts(ctx context.Context, workspaceID int64) (GetWorkspaceCountsRow, error) {
-	row := q.db.QueryRow(ctx, getWorkspaceCounts, workspaceID)
+func (q *Queries) GetWorkspaceCounts(ctx context.Context, arg GetWorkspaceCountsParams) (GetWorkspaceCountsRow, error) {
+	row := q.db.QueryRow(ctx, getWorkspaceCounts, arg.WorkspaceID, arg.UserID)
 	var i GetWorkspaceCountsRow
 	err := row.Scan(
 		&i.Members,

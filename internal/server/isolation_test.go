@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/flashcard"
@@ -47,7 +48,9 @@ import (
 //
 // Two routes have rules of their own: the owner cannot leave their
 // workspace (400), and only the person an invite was sent to can accept it
-// (403 for anyone else).
+// (403 for anyone else). And a chat is private (rule own): only the user
+// who made it reaches it. Everyone else gets 404, even the owner of its
+// workspace, as for a chat that does not exist.
 //
 // A request that is refused, or that only reads, runs in one shared world,
 // which must be exactly as it was when the matrix ends. A request that
@@ -61,6 +64,9 @@ const (
 	view
 	edit
 	manage
+	// own: only the user who made the row, whatever their role. Anyone else
+	// gets 404: the owner of its workspace too, never 403.
+	own
 )
 
 // may is what each role may do. It is written out here, not taken from
@@ -88,6 +94,7 @@ type things struct {
 	attempt      int64 // the member's attempt at quiz: question right, choice skipped
 	set          int64 // a flashcard set with two cards
 	card         int64 // the first card of set
+	chat         int64 // the member's chat in workbench, with a question and its answer
 	member       int64 // the member id (not the user id) of a member who is not the owner
 }
 
@@ -127,11 +134,13 @@ func newWorld(t *testing.T, srv *servertest.Server) world {
 	w.w1 = w.fill(t, pool, w1.ID, w.users["owner"].ID)
 	w.w1.member = testutil.AddMember(t, pool, w1.ID, w.users["member"].ID, "member").ID
 	w.w1.attempt = attempt(t, pool, w.w1, w.users["member"].ID)
+	w.w1.chat = makeChat(t, pool, w.w1, w.users["member"].ID)
 	w2 := testutil.NewWorkspace(t, pool, w.users["owner2"].ID)
 	w.w2 = w.fill(t, pool, w2.ID, w.users["owner2"].ID)
 	member2 := user()
 	w.w2.member = testutil.AddMember(t, pool, w2.ID, member2.ID, "member").ID
 	w.w2.attempt = attempt(t, pool, w.w2, member2.ID)
+	w.w2.chat = makeChat(t, pool, w.w2, member2.ID)
 
 	// The outsider is invited to W1 before they have an account, so the
 	// invite waits for them, with a token in its email.
@@ -198,6 +207,16 @@ func attempt(t *testing.T, pool *pgxpool.Pool, th things, userID int64) int64 {
 		aa.Position, aa.Answer, aa.Answered, aa.IsCorrect = 2, "", false, false
 	})
 	return a.ID
+}
+
+// makeChat makes the user's chat in the workbench of th, with the user's
+// question and the AI's answer. It returns the chat's id.
+func makeChat(t *testing.T, pool *pgxpool.Pool, th things, userID int64) int64 {
+	t.Helper()
+	c := testutil.NewChat(t, pool, th.workbench, userID, func(c *db.Chat) { c.Title = "Cells" })
+	testutil.NewMessage(t, pool, c.ID)
+	testutil.NewMessage(t, pool, c.ID, func(m *db.Message) { m.Role, m.Content = "assistant", "The unit of life." })
+	return c.ID
 }
 
 // inviteToken is the token in the link of an invite email.
@@ -426,6 +445,24 @@ var matrix = []matrixRoute{
 	{"DELETE /api/v1/flashcards/cards/:id", edit, "Flashcard", http.StatusOK, func(c call) testutil.Result {
 		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/flashcards/cards/%d", c.of.card), nil)
 	}},
+	{"POST /api/v1/chat", view, "Workbench", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/chat", map[string]any{"workbenchId": c.of.workbench, "title": "Mitosis"})
+	}},
+	{"GET /api/v1/chat", view, "Workbench", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/chat?workbenchId=%d", c.of.workbench), nil)
+	}},
+	// The world's chats are its members': W1's is its member's, W2's is
+	// W2's member's, who is none of roles. So the owners and the editor get
+	// 404 for a chat of their own workspace.
+	{"GET /api/v1/chat/:id", own, "Chat", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodGet, fmt.Sprintf("/api/v1/chat/%d", c.of.chat), nil)
+	}},
+	{"DELETE /api/v1/chat/:id", own, "Chat", http.StatusOK, func(c call) testutil.Result {
+		return c.do(http.MethodDelete, fmt.Sprintf("/api/v1/chat/%d", c.of.chat), nil)
+	}},
+	{"POST /api/v1/chat/ws-ticket", signedIn, "", http.StatusCreated, func(c call) testutil.Result {
+		return c.do(http.MethodPost, "/api/v1/chat/ws-ticket", nil)
+	}},
 }
 
 // roleIn is the role that the user named who has in W1 (inW1) or in W2;
@@ -458,6 +495,14 @@ func want(r matrixRoute, who string, inW1 bool) outcome {
 	}
 	if r.perm == signedIn {
 		return outcome{status: r.status}
+	}
+	if r.perm == own {
+		// Of the rows the routes with own name, only W1's are one of
+		// roles' own: the member's (see makeChat in newWorld).
+		if who == "member" && inW1 {
+			return outcome{status: r.status}
+		}
+		return outcome{http.StatusNotFound, r.thing + " not found"}
 	}
 	role := roleIn(who, inW1)
 	switch {
@@ -517,6 +562,10 @@ var snapshotQueries = []string{
 	"SELECT id, workspace_id, title, description, created_by_id, updated_at FROM flashcard_sets WHERE workspace_id = ANY($1) ORDER BY id",
 	`SELECT f.id, f.set_id, f.front, f.back, f.position, f.updated_at FROM flashcards f
 		JOIN flashcard_sets fs ON fs.id = f.set_id WHERE fs.workspace_id = ANY($1) ORDER BY f.id`,
+	`SELECT c.id, c.workbench_id, c.user_id, c.title, c.updated_at FROM chats c
+		JOIN workbenches wb ON wb.id = c.workbench_id WHERE wb.workspace_id = ANY($1) ORDER BY c.id`,
+	`SELECT m.id, m.chat_id, m.role, m.content FROM messages m JOIN chats c ON c.id = m.chat_id
+		JOIN workbenches wb ON wb.id = c.workbench_id WHERE wb.workspace_id = ANY($1) ORDER BY m.id`,
 }
 
 // snapshot is what the world's two workspaces hold, as text: their rows,
@@ -581,6 +630,11 @@ func TestIsolationMatrix(t *testing.T) {
 			"POST /api/v1/auth/forgot-password": true,
 			"POST /api/v1/auth/reset-password":  true,
 		}
+		// The WebSocket: its sign-in is a ticket or an Authorization header,
+		// which it checks after the upgrade, closing with 4401, never a 401.
+		// So the matrix cannot send it: internal/ws and socket_test.go test
+		// it, as five users too.
+		socket := map[string]bool{"GET /chat": true}
 		inMatrix := map[string]bool{}
 		for _, r := range matrix {
 			if inMatrix[r.name] {
@@ -592,10 +646,10 @@ func TestIsolationMatrix(t *testing.T) {
 		for _, r := range srv.Router.Routes() {
 			name := r.Method + " " + r.Path
 			routes[name] = true
-			if public[name] && inMatrix[name] {
-				t.Errorf("%s is public, and in the matrix too", name)
+			if (public[name] || socket[name]) && inMatrix[name] {
+				t.Errorf("%s is public or the WebSocket, and in the matrix too", name)
 			}
-			if !public[name] && !inMatrix[name] {
+			if !public[name] && !socket[name] && !inMatrix[name] {
 				t.Errorf("%s is a protected route that the isolation matrix does not test: add it to the matrix", name)
 			}
 		}
@@ -607,6 +661,11 @@ func TestIsolationMatrix(t *testing.T) {
 		for name := range public {
 			if !routes[name] {
 				t.Errorf("%s is listed as public, but is not a route", name)
+			}
+		}
+		for name := range socket {
+			if !routes[name] {
+				t.Errorf("%s is listed as the WebSocket, but is not a route", name)
 			}
 		}
 	})
@@ -781,6 +840,22 @@ func TestIsolationMatrix(t *testing.T) {
 			}
 			if !slices.Equal(attempts, []int64{th.attempt}) {
 				t.Errorf("%s lists the attempts %v at quiz %d, want only %d", who, attempts, th.quiz, th.attempt)
+			}
+			// A chat is its user's alone: the member lists their own, and
+			// an owner lists none, though each workbench has a chat.
+			var chats, wantChats []int64
+			for _, ch := range testutil.Data[[]chat.ChatResponse](t, get(who, fmt.Sprintf("/api/v1/chat?workbenchId=%d", th.workbench))) {
+				chats = append(chats, ch.ID)
+				if ch.WorkbenchID != th.workbench || ch.MessageCount != 2 {
+					t.Errorf("%s lists chat %d of workbench %d with %d messages, want workbench %d's, with 2",
+						who, ch.ID, ch.WorkbenchID, ch.MessageCount, th.workbench)
+				}
+			}
+			if who == "member" {
+				wantChats = []int64{th.chat}
+			}
+			if !slices.Equal(chats, wantChats) {
+				t.Errorf("%s lists the chats %v of workbench %d, want %v", who, chats, th.workbench, wantChats)
 			}
 			// The counts of the world, so that an empty list cannot pass.
 			slices.Sort(resources)

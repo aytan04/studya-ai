@@ -142,6 +142,12 @@ func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
 		"POST /api/v1/auth/forgot-password": true,
 		"POST /api/v1/auth/reset-password":  true,
 	}
+	// The WebSocket needs a signed-in user too, but not RequireAuth: it
+	// checks the ticket or the Authorization header itself, after the
+	// upgrade, and refuses with the close code 4401, never a 401. A request
+	// that is not an upgrade gets 426 before any of that: internal/ws and
+	// socket_test.go test the rest.
+	socket := map[string]bool{"GET /chat": true}
 	r := newTestRouter()
 	param := regexp.MustCompile(`:[^/]+`) // a path parameter such as :id
 	seen := map[string]bool{}
@@ -149,6 +155,14 @@ func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
 		name := route.Method + " " + route.Path
 		seen[name] = true
 		if public[name] {
+			continue
+		}
+		if socket[name] {
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(route.Method, route.Path, nil))
+			if rec.Code != http.StatusUpgradeRequired {
+				t.Errorf("%s without an upgrade: got status %d, want 426", name, rec.Code)
+			}
 			continue
 		}
 		rec := httptest.NewRecorder()
@@ -160,6 +174,11 @@ func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
 	for name := range public {
 		if !seen[name] {
 			t.Errorf("%s is listed as public, but there is no such route", name)
+		}
+	}
+	for name := range socket {
+		if !seen[name] {
+			t.Errorf("%s is listed as the WebSocket, but there is no such route", name)
 		}
 	}
 }
@@ -327,6 +346,13 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodPost, "/api/v1/flashcards/sets/1/cards", true, ratelimit.User, "42"},
 		{http.MethodPatch, "/api/v1/flashcards/cards/1", true, ratelimit.User, "42"},
 		{http.MethodDelete, "/api/v1/flashcards/cards/1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/chat", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/chat?workbenchId=1", true, ratelimit.User, "42"},
+		{http.MethodGet, "/api/v1/chat/1", true, ratelimit.User, "42"},
+		{http.MethodDelete, "/api/v1/chat/1", true, ratelimit.User, "42"},
+		{http.MethodPost, "/api/v1/chat/ws-ticket", true, ratelimit.WSTicket, "42"},
+		// The WebSocket's handshake, by IP: its sign-in comes after.
+		{http.MethodGet, "/chat", false, ratelimit.WSConnect, ip},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
