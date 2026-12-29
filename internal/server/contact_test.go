@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/server/servertest"
 	"github.com/aytan04/studya/internal/testutil"
@@ -128,6 +129,81 @@ func TestContactForm(t *testing.T) {
 	}
 }
 
+// The visitor's markup is only text. In the email's HTML it is escaped, so
+// no <script> of theirs runs in the team's mail program; the text version of
+// the email has it as typed, since plain text runs nothing.
+func TestContactEscapesTheVisitor(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{})
+	email := contactSender(t, srv)
+	body := `{"name": "Ana <b>Bold</b>", "email": "` + email + `", "subject": "Hi <i>there</i>",
+		"message": "Look: <script>alert(\"hi\")</script>", "website": ""}`
+
+	testutil.MustStatus(t, testutil.Do(t, srv, http.MethodPost, "/api/v1/contact", "", body), http.StatusOK)
+
+	if rows := contactRows(t, srv, email); len(rows) != 1 || rows[0].status != "sent" {
+		t.Fatalf("rows %+v, want one, sent", rows)
+	}
+	sent := srv.Mail.Sent()
+	if len(sent) != 1 {
+		t.Fatalf("%d emails, want 1", len(sent))
+	}
+	m := sent[0]
+	for _, markup := range []string{"<script", "<b>", "<i>"} {
+		if strings.Contains(m.HTML, markup) {
+			t.Errorf("the visitor's %s is markup in the HTML:\n%s", markup, m.HTML)
+		}
+	}
+	for _, escaped := range []string{
+		"Look: &lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt;",
+		"Ana &lt;b&gt;Bold&lt;/b&gt;",
+		"Hi &lt;i&gt;there&lt;/i&gt;",
+	} {
+		if !strings.Contains(m.HTML, escaped) {
+			t.Errorf("the HTML lacks %q:\n%s", escaped, m.HTML)
+		}
+	}
+	if !strings.Contains(m.Text, `Look: <script>alert("hi")</script>`) {
+		t.Errorf("the text version lacks the message as typed:\n%s", m.Text)
+	}
+}
+
+// A line break in the subject could start a new header line of the email
+// ("Bcc: …"). CR and LF are taken out: the row and the email's subject are
+// one line.
+func TestContactSubjectStaysOnOneLine(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{})
+	email := contactSender(t, srv)
+	body := `{"name": "Ana", "email": "` + email + `", "subject": "Hi\r\nBcc: x@y.z",
+		"message": "Hello team, a question.", "website": ""}`
+
+	testutil.MustStatus(t, testutil.Do(t, srv, http.MethodPost, "/api/v1/contact", "", body), http.StatusOK)
+
+	if rows := contactRows(t, srv, email); len(rows) != 1 || rows[0].subject != "Hi Bcc: x@y.z" {
+		t.Errorf("rows %+v, want one, with the subject on one line", rows)
+	}
+	sent := srv.Mail.Sent()
+	if len(sent) != 1 || sent[0].Subject != "[studya contact] Hi Bcc: x@y.z" || strings.ContainsAny(sent[0].Subject, "\r\n") {
+		t.Errorf("emails %+v, want one, its subject on one line", sent)
+	}
+}
+
+// A message of 9 characters, once trimmed, is too short: 400, with the
+// field that is wrong, and nothing is saved or sent.
+func TestContactMessageTooShort(t *testing.T) {
+	srv := servertest.New(t, servertest.Options{})
+	email := contactSender(t, srv)
+	body := `{"name": "Ana", "email": "` + email + `", "subject": "Hi", "message": " 012345678 ", "website": ""}`
+
+	res := testutil.MustFail(t, testutil.Do(t, srv, http.MethodPost, "/api/v1/contact", "", body),
+		http.StatusBadRequest, "Validation failed")
+	if !strings.Contains(string(res.Body), `"errors":[{"field":"message","message":"must be at least 10"}]`) {
+		t.Errorf("body %s, want the message's field error only", res.Body)
+	}
+	if rows := contactRows(t, srv, email); len(rows) != 0 || len(srv.Mail.Sent()) != 0 {
+		t.Errorf("%d rows and %d emails, want none", len(rows), len(srv.Mail.Sent()))
+	}
+}
+
 // A bot that fills the honeypot gets the same status and body as a person,
 // and nothing is saved or sent for it.
 func TestContactHoneypot(t *testing.T) {
@@ -153,8 +229,10 @@ func TestContactHoneypot(t *testing.T) {
 }
 
 // 3 messages an hour per IP; the 4th gets 429. A message that the honeypot
-// drops counts too: so a bot sees the same 429 as a person.
+// drops counts too: so a bot sees the same 429 as a person. A 429 is the
+// client's: nothing goes to Sentry.
 func TestContactRateLimit(t *testing.T) {
+	events := sentrytest.Start(t)
 	srv := servertest.New(t, servertest.Options{RateLimit: true})
 	email := contactSender(t, srv)
 
@@ -172,6 +250,7 @@ func TestContactRateLimit(t *testing.T) {
 	if rows := contactRows(t, srv, email); len(rows) != 2 {
 		t.Errorf("%d rows, want the 2 messages that were not the bot's", len(rows))
 	}
+	events.None(t)
 }
 
 // failingMailer refuses every email, as Brevo does when it is down.

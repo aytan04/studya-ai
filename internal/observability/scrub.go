@@ -8,8 +8,10 @@ import (
 )
 
 // droppedHeaders are the request headers that never reach Sentry: the ones
-// that carry a token or a cookie, and the ones that carry the client's IP.
-// The names are in lower case.
+// that carry a token or a cookie, the ones that carry the client's IP, and
+// Referer, the page that sent the request, whose URL can hold a token (the
+// reset link's ?token=, when the frontend and the API share a domain). The
+// names are in lower case.
 var droppedHeaders = map[string]bool{
 	"authorization":   true,
 	"cookie":          true,
@@ -17,6 +19,7 @@ var droppedHeaders = map[string]bool{
 	"x-forwarded-for": true,
 	"x-real-ip":       true,
 	"forwarded":       true,
+	"referer":         true,
 }
 
 var (

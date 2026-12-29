@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -56,6 +58,56 @@ func openAPIPath(ginPath string) string {
 var notDocumented = map[string]bool{
 	"GET /swagger/*any": true,
 	"GET /chat":         true,
+}
+
+// internal/docs/swagger.json, which make swagger writes beside docs.go, is
+// valid JSON, and the same docs as those that the server serves (docs.go):
+// the same paths, models and security definitions. So what the tests below
+// check of the served docs holds for the file too: every route is in it,
+// and every protected one asks for BearerAuth. BearerAuth is the header
+// Authorization, which takes "Bearer <access token>".
+func TestSwaggerJSONFile(t *testing.T) {
+	b, err := os.ReadFile("../docs/swagger.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(b) {
+		t.Fatal("internal/docs/swagger.json is not valid JSON")
+	}
+	type parts struct {
+		Paths               map[string]any `json:"paths"`
+		Definitions         map[string]any `json:"definitions"`
+		SecurityDefinitions map[string]struct {
+			Type        string `json:"type"`
+			In          string `json:"in"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"securityDefinitions"`
+	}
+	var file, served parts
+	if err := json.Unmarshal(b, &file); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &served); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(file.Paths, served.Paths) || !reflect.DeepEqual(file.Definitions, served.Definitions) ||
+		!reflect.DeepEqual(file.SecurityDefinitions, served.SecurityDefinitions) {
+		t.Error("swagger.json and docs.go differ: run make swagger, and commit both")
+	}
+	bearer, ok := file.SecurityDefinitions["BearerAuth"]
+	if !ok || bearer.Type != "apiKey" || bearer.In != "header" || bearer.Name != "Authorization" ||
+		bearer.Description != "Type: Bearer <access token>" {
+		t.Errorf("BearerAuth = %+v (defined: %v), want the apiKey Authorization in the header", bearer, ok)
+	}
+	operations := 0
+	for _, item := range file.Paths {
+		ops, _ := item.(map[string]any)
+		operations += len(ops)
+	}
+	if operations < 60 || len(file.Definitions) < 30 {
+		t.Errorf("%d operations, %d models: is the file complete?", operations, len(file.Definitions))
+	}
 }
 
 // The safety net, as the isolation matrix is for workspaces: every route of

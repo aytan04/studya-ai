@@ -1,6 +1,6 @@
-// Package sentrytest turns Sentry on for a test, with a Transport that keeps
-// the events instead of sending them, so the test can read what Sentry would
-// get. Only tests import it.
+// Package sentrytest turns Sentry on for a test, with the SDK's own test
+// transport, which keeps the events instead of sending them, so the test can
+// read what Sentry would get. Only tests import it.
 //
 //	events := sentrytest.Start(t) // before the router: see Start
 //	... a request that panics ...
@@ -8,10 +8,7 @@
 package sentrytest
 
 import (
-	"context"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/getsentry/sentry-go"
 
@@ -19,33 +16,14 @@ import (
 	"github.com/aytan04/studya/internal/observability"
 )
 
-// Transport is a sentry.Transport that keeps each event as Sentry would get
-// it: after observability.Scrub.
+// Transport is sentry.MockTransport, the test transport of sentry-go: it
+// keeps each event as Sentry would get it, after observability.Scrub, and
+// its Events returns them, the oldest first. One and None check them.
 type Transport struct {
-	mu     sync.Mutex
-	events []*sentry.Event
+	sentry.MockTransport
 }
 
 var _ sentry.Transport = (*Transport)(nil)
-
-func (t *Transport) Configure(sentry.ClientOptions)        {}
-func (t *Transport) Flush(time.Duration) bool              { return true }
-func (t *Transport) FlushWithContext(context.Context) bool { return true }
-func (t *Transport) Close()                                {}
-
-// SendEvent keeps e.
-func (t *Transport) SendEvent(e *sentry.Event) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.events = append(t.events, e)
-}
-
-// Events returns the events sent so far, the oldest first.
-func (t *Transport) Events() []*sentry.Event {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return append([]*sentry.Event(nil), t.events...)
-}
 
 // One returns the only event sent so far, and stops the test when there is
 // none, or more than one.

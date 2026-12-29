@@ -56,6 +56,10 @@ func TestOffWithoutDSN(t *testing.T) {
 	if !observability.Flush(0) {
 		t.Error("Flush = false with Sentry off")
 	}
+	// The hub has only the SDK's no-op client, which drops everything.
+	if sentry.CurrentHub().Client().IsEnabled() {
+		t.Error("a Sentry client is on without a DSN: it could send")
+	}
 }
 
 // A DSN that Sentry cannot read stops the server at startup.

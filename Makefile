@@ -31,10 +31,13 @@ VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
 build:         ## build bin/study, with the version from git
 	go build -ldflags "-X main.version=$(VERSION)" -o bin/study ./cmd/api
 
-# The tests run with GEMINI_API_KEY and RUN_GEMINI_TESTS empty, whatever .env
-# and the shell say: then no test calls the real Gemini API.
+# The tests run with GEMINI_API_KEY, RUN_GEMINI_TESTS and SENTRY_DSN empty,
+# whatever .env and the shell say: then no test calls the real Gemini API,
+# and none can send to your Sentry project (sentry.Init reads SENTRY_DSN
+# when it is given no DSN).
 test test-db cover: export GEMINI_API_KEY =
 test test-db cover: export RUN_GEMINI_TESTS =
+test test-db cover: export SENTRY_DSN =
 
 test:          ## all tests; those against the database skip without it
 	go test ./...

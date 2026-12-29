@@ -84,13 +84,13 @@ func Start(opts sentry.ClientOptions) error {
 
 // Stop turns Sentry off again: nothing is reported after it. It is for the
 // tests that called Start; the server never stops Sentry, it only flushes it.
+// The hub then holds the SDK's no-op client, which drops everything (a hub
+// always has a client), and whose Close does nothing.
 func Stop() {
 	enabled.Store(false)
 	tracing.Store(false)
 	hub := sentry.CurrentHub()
-	if client := hub.Client(); client != nil {
-		client.Close()
-	}
+	hub.Client().Close()
 	hub.BindClient(nil)
 }
 

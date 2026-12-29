@@ -109,6 +109,7 @@ func TestHandlerChecksTheCleanText(t *testing.T) {
 		{"a name of spaces", func(m map[string]any) { m["name"] = " \r\n\t " }, []response.FieldError{{Field: "name", Message: "is required"}}},
 		{"a subject of spaces", func(m map[string]any) { m["subject"] = "   " }, []response.FieldError{{Field: "subject", Message: "is required"}}},
 		{"a message short once trimmed", func(m map[string]any) { m["message"] = "     short     " }, []response.FieldError{{Field: "message", Message: "must be at least 10"}}},
+		{"a message of 9 characters once trimmed", func(m map[string]any) { m["message"] = " 012345678 " }, []response.FieldError{{Field: "message", Message: "must be at least 10"}}},
 		{"a message of 10 characters", func(m map[string]any) { m["message"] = " 0123456789 " }, nil},
 		{"a name of 101 characters", func(m map[string]any) { m["name"] = strings.Repeat("ə", 101) }, []response.FieldError{{Field: "name", Message: "must be at most 100"}}},
 		// The limit counts the trimmed text, and letters, not bytes.

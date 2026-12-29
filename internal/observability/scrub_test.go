@@ -26,8 +26,10 @@ func TestScrub(t *testing.T) {
 				"X-Forwarded-For": "203.0.113.7",
 				"X-Real-Ip":       "203.0.113.7",
 				"Forwarded":       "for=203.0.113.7",
-				"Content-Type":    "application/json",
-				"User-Agent":      "Mozilla/5.0",
+				// The page the request came from: a reset link holds its token.
+				"Referer":      "https://studya.app/reset-password?token=12.secret",
+				"Content-Type": "application/json",
+				"User-Agent":   "Mozilla/5.0",
 			},
 			Env: map[string]string{"REMOTE_ADDR": "203.0.113.7", "REMOTE_PORT": "5000"},
 		},

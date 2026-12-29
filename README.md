@@ -292,7 +292,7 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    ```bash
    make test
    # without make:
-   GEMINI_API_KEY= go test ./...
+   GEMINI_API_KEY= SENTRY_DSN= go test ./...
    ```
 
 ## API docs (Swagger)
@@ -368,16 +368,17 @@ of `.env`. Write the variable after the target instead:
 ### Tests
 
 `make test` runs every test; the ones that need the database skip. `make
-test-db` runs them all, on the database. Both empty `GEMINI_API_KEY`, so no
-test calls the real Gemini API. The tests roll back or delete the rows they
-make, so they leave your data alone.
+test-db` runs them all, on the database. Both empty `GEMINI_API_KEY` and
+`SENTRY_DSN`, so no test calls the real Gemini API or can send to your Sentry
+project. The tests roll back or delete the rows they make, so they leave your
+data alone.
 
 ```bash
 make test
 make test-db
 # without make:
-GEMINI_API_KEY= go test ./...
-TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 ./...
+GEMINI_API_KEY= SENTRY_DSN= go test ./...
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 ./...
 ```
 
 Four tests do call the real Gemini API, when you start them on purpose
@@ -447,7 +448,7 @@ test runs (`-coverpkg`): code that only the router tests reach counts too.
 ```bash
 make cover
 # without make:
-TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out -o coverage.html
 ```
 
