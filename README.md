@@ -168,6 +168,20 @@ What works now:
   two minutes later. The workspace overview counts only the user's own
   chats. The messages, and the AI's answers, go over the chat's WebSocket:
   see [The WebSocket](#the-websocket).
+- Contact form: `POST /contact`, public, with `{name, email, subject,
+  message, website}`. Each field is trimmed; the name, the email and the
+  subject go on one line, and the limits count the trimmed text: the name
+  1 to 100 characters, the email a valid address of at most 254, the subject
+  1 to 200, the message 10 to 5000. The message is saved (`contact_messages`,
+  migration 00012), the answer is 200 `{message: "Thanks! We will reply to
+  your email soon."}`, and the email to `CONTACT_TO_EMAIL` goes out in the
+  background, with the visitor's address as its Reply-To; the row then says
+  `sent` or `failed`. `website` is a honeypot: the frontend must hide it
+  from people (off the screen, not `type="hidden"`, with
+  `autocomplete="off"`, `tabindex="-1"` and `aria-hidden="true"`), so that
+  only bots fill it in. A message with it filled gets the same 200 and is
+  dropped: nothing is saved or sent. The visitor gets no email: anyone can
+  type any address into the form. 3 messages an hour per IP.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -360,6 +374,7 @@ go test -run='^$' -fuzz='^FuzzResetToken$' -fuzztime=10s ./internal/auth
 go test -run='^$' -fuzz='^FuzzAcceptToken$' -fuzztime=10s ./internal/invite
 go test -run='^$' -fuzz='^FuzzFromPDF$' -fuzztime=10s ./internal/extract
 go test -run='^$' -fuzz='^FuzzGrade$' -fuzztime=10s ./internal/quiz
+go test -run='^$' -fuzz='^FuzzClean$' -fuzztime=10s ./internal/contact
 ```
 
 ### Coverage
@@ -588,6 +603,7 @@ Besides the tests that "Tests" lists (under `internal/`),
 | DELETE | `/api/v1/chat/:id` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | POST | `/api/v1/chat/ws-ticket` | signed in | 300 per minute, and 30 tickets per minute, per user | `ws/ticket_test`, `ws/socket_test`, `server/socket_test` |
 | GET | `/chat` (the WebSocket) | a ticket or a token | 30 per minute per IP; its AI messages 30 per hour per user ("ai-chat") | `ws/socket_test`, `ws/message_test`, `ws/work_test`, `chat/tutor_test`, `server/socket_test`, `server/chat_ai_test` |
+| POST | `/api/v1/contact` | public | 3 per hour per IP | `contact/handler_test`, `contact/service_test`, `contact/dto_test`, `contact/repository_test`, `server/contact_test`, `server/shutdown_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

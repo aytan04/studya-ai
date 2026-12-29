@@ -53,6 +53,10 @@ import (
 // the links in its emails.
 const Origin = "http://localhost:5173"
 
+// ContactInbox is CONTACT_TO_EMAIL: the inbox that gets the messages of the
+// contact form, in the Mailbox.
+const ContactInbox = "contact-inbox@example.com"
+
 // maxAICalls is how many AI calls the app makes at the same time, as main's
 // constant of the same name sets it.
 const maxAICalls = 3
@@ -197,6 +201,7 @@ func New(t testing.TB, opts Options) *Server {
 		GeminiModel:       "gemini-3.1-flash-lite",
 		AIWorkers:         2,
 		MailFromName:      "Studya",
+		ContactToEmail:    ContactInbox,
 		UploadDir:         dir,
 		MaxUploadMB:       maxUploadMB,
 		WSMaxConnsPerUser: ws.DefaultMaxConnsPerUser,

@@ -229,3 +229,75 @@ func TestInDays(t *testing.T) {
 		}
 	}
 }
+
+func TestContactEmail(t *testing.T) {
+	m, err := ContactEmail("team@example.com", ContactMessage{
+		ID:      42,
+		Name:    "Ana Visitor",
+		Email:   "ana@example.com",
+		Subject: "Question about quizzes",
+		// Each kind of line break once: \r\n, \n and \r.
+		Message: "Hello,\r\nhow do I share a quiz?\n\rThanks",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// To the team's inbox, with no name; a reply goes to the visitor.
+	if m.ToEmail != "team@example.com" || m.ToName != "" || m.ReplyToEmail != "ana@example.com" || m.ReplyToName != "Ana Visitor" {
+		t.Errorf("to %q <%s>, reply-to %q <%s>, want the inbox, and the visitor as the reply-to",
+			m.ToName, m.ToEmail, m.ReplyToName, m.ReplyToEmail)
+	}
+	if m.Subject != "[studya contact] Question about quizzes" {
+		t.Errorf("subject = %q, want [studya contact] in front of the visitor's", m.Subject)
+	}
+	for _, part := range []string{
+		"A new message came through the contact form of Studya.",
+		"Reply to this email to answer Ana Visitor. This is contact message 42.",
+	} {
+		wantIn(t, "HTML", m.HTML, part)
+		wantIn(t, "text", m.Text, part)
+	}
+	wantIn(t, "HTML", m.HTML, "<strong>From:</strong> Ana Visitor &lt;ana@example.com&gt;<br><strong>Subject:</strong> Question about quizzes</p>")
+	wantIn(t, "text", m.Text, "\nFrom: Ana Visitor <ana@example.com>\nSubject: Question about quizzes\n")
+	// The line breaks stay, however they were typed: <br> between the lines
+	// in HTML (none before the first), one line each in the text version.
+	wantIn(t, "HTML", m.HTML, `word-break:break-word;">Hello,<br>how do I share a quiz?<br><br>Thanks</p>`)
+	wantIn(t, "text", m.Text, "\nHello,\nhow do I share a quiz?\n\nThanks\n")
+	if strings.Contains(m.HTML, "\r") || strings.Contains(m.Text, "\r") {
+		t.Error("a CR is left in the email")
+	}
+}
+
+// All of the contact email but its frame comes from a stranger, so the HTML
+// version escapes it: no markup, no script, no link of theirs. The name and
+// the subject go on one line each, so they cannot start lines (or headers)
+// of their own.
+func TestContactEmailEscapesTheVisitor(t *testing.T) {
+	const script = `<script>alert("hi")</script>`
+	m, err := ContactEmail("team@example.com", ContactMessage{
+		ID:      7,
+		Name:    script + "\r\nBcc: x@evil.example",
+		Email:   "ana@example.com",
+		Subject: "Hi\nthere " + script,
+		Message: `<a href="https://evil.example">Click</a>` + "\n" + script,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(m.HTML, "<script") || strings.Contains(m.HTML, `<a href="https://evil.example"`) {
+		t.Errorf("the visitor's markup is in the HTML version:\n%s", m.HTML)
+	}
+	const escaped = "&lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt;"
+	wantIn(t, "HTML", m.HTML, "<title>[studya contact] Hi there "+escaped+"</title>")
+	wantIn(t, "HTML", m.HTML, "<strong>From:</strong> "+escaped+" Bcc: x@evil.example &lt;ana@example.com&gt;<br>")
+	wantIn(t, "HTML", m.HTML, "<strong>Subject:</strong> Hi there "+escaped+"</p>")
+	wantIn(t, "HTML", m.HTML, `word-break:break-word;">&lt;a href=&#34;https://evil.example&#34;&gt;Click&lt;/a&gt;<br>`+escaped+"</p>")
+	if m.Subject != "[studya contact] Hi there "+script || m.ReplyToName != script+" Bcc: x@evil.example" {
+		t.Errorf("subject %q, reply-to name %q, want each on one line", m.Subject, m.ReplyToName)
+	}
+	// The text version has it all as typed: plain text runs no markup.
+	wantIn(t, "text", m.Text, "\nFrom: "+script+" Bcc: x@evil.example <ana@example.com>\nSubject: Hi there "+script+"\n")
+	wantIn(t, "text", m.Text, "\n"+`<a href="https://evil.example">Click</a>`+"\n"+script+"\n")
+}

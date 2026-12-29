@@ -629,6 +629,8 @@ func TestIsolationMatrix(t *testing.T) {
 			"POST /api/v1/auth/google":          true,
 			"POST /api/v1/auth/forgot-password": true,
 			"POST /api/v1/auth/reset-password":  true,
+			// The contact form: anyone may write, and it reads no workspace.
+			"POST /api/v1/contact": true,
 		}
 		// The WebSocket: its sign-in is a ticket or an Authorization header,
 		// which it checks after the upgrade, closing with 4401, never a 401.

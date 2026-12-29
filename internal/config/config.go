@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -63,6 +64,12 @@ type Config struct {
 	MailFromEmail string `env:"MAIL_FROM_EMAIL"` // must be a sender verified in Brevo
 	MailFromName  string `env:"MAIL_FROM_NAME" envDefault:"Studya"`
 
+	// Contact form (Day 19). ContactToEmail is the inbox that gets the
+	// messages of POST /contact: one email address, which Load checks, and
+	// requires in production. In development it may be empty: then the
+	// messages are saved, and not sent.
+	ContactToEmail string `env:"CONTACT_TO_EMAIL"`
+
 	// Uploads (Day 10). UploadDir is the folder where uploaded files are saved:
 	// storage.NewLocalStorage creates it at startup. Never serve this folder as
 	// static files: a file must only reach a user through a route that checks
@@ -113,14 +120,15 @@ func (c *Config) validate() error {
 	if c.JWTAccessSecret == c.JWTRefreshSecret {
 		return errors.New("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different")
 	}
-	// Mail, Google sign-in and Gemini may be unset in development. In
-	// production, fail here at startup rather than at the first email, Google
-	// sign-in or upload.
+	// Mail, the contact inbox, Google sign-in and Gemini may be unset in
+	// development. In production, fail here at startup rather than at the
+	// first email, contact message, Google sign-in or upload.
 	if c.IsProduction() {
 		var missing []string
 		for _, v := range []struct{ name, value string }{
 			{"BREVO_API_KEY", c.BrevoAPIKey},
 			{"MAIL_FROM_EMAIL", c.MailFromEmail},
+			{"CONTACT_TO_EMAIL", c.ContactToEmail},
 			{"GOOGLE_CLIENT_ID", c.GoogleClientID},
 			{"GEMINI_API_KEY", c.GeminiAPIKey},
 		} {
@@ -131,6 +139,9 @@ func (c *Config) validate() error {
 		if len(missing) > 0 {
 			return fmt.Errorf("%s must be set when APP_ENV=production", strings.Join(missing, ", "))
 		}
+	}
+	if err := validateContactInbox(c.ContactToEmail); err != nil {
+		return err
 	}
 	if err := validateAllowedOrigins(c.AllowedOrigins, c.IsProduction()); err != nil {
 		return err
@@ -145,6 +156,20 @@ func (c *Config) validate() error {
 		return err
 	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
+}
+
+// validateContactInbox checks CONTACT_TO_EMAIL: empty, or one email address
+// written as it is, such as team@example.com, with no name and no spaces
+// around it. A typo would make every message of the contact form fail, one
+// by one, so it stops the server at startup instead.
+func validateContactInbox(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	if parsed, err := mail.ParseAddress(addr); err != nil || parsed.Address != addr {
+		return fmt.Errorf("CONTACT_TO_EMAIL: %q must be one email address, such as team@example.com", addr)
+	}
+	return nil
 }
 
 // The values of AI_PROVIDER.

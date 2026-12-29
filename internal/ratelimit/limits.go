@@ -63,6 +63,11 @@ var (
 	// before the ticket is checked, so this limit, by IP, is what stops a
 	// client from opening sockets without one.
 	WSConnect = Rule{"ws-connect", redis_rate.PerMinute(30), ByIP}
+	// POST /contact, the public contact form, after Global. Each message
+	// is saved and emailed to the team's inbox, so a low limit stops anyone
+	// filling both. A message that the honeypot drops counts too, so a bot
+	// sees no difference.
+	Contact = Rule{"contact", redis_rate.PerHour(3), ByIP}
 )
 
 // per15Minutes allows rate requests per 15 minutes, all at once if they come

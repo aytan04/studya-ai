@@ -14,6 +14,7 @@ import (
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
+	"github.com/aytan04/studya/internal/contact"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/flashcard"
 	"github.com/aytan04/studya/internal/health"
@@ -199,6 +200,12 @@ func NewRouter(d Deps) *gin.Engine {
 			Logger:    d.Logger,
 		})
 		ws.RegisterRoutes(r, api, socket, protected, limit(ratelimit.WSTicket), limit(ratelimit.WSConnect))
+		// The public contact form: no sign-in, a limit of its own by IP. The
+		// service saves each message, then emails it to CONTACT_TO_EMAIL on
+		// jobs, as auth and invite send their emails.
+		contactService := contact.NewService(contact.NewRepository(d.DB), d.Mailer, d.Config.ContactToEmail, d.Logger)
+		contactService.SetBackground(jobs)
+		contact.RegisterRoutes(api, contact.NewHandler(contactService), limit(ratelimit.Contact))
 	}
 
 	return r

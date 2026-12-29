@@ -13,11 +13,14 @@ import (
 )
 
 // Message is one email to one person. HTML and Text say the same thing: mail
-// clients show the HTML, or the text where HTML is off.
+// clients show the HTML, or the text where HTML is off. When ReplyToEmail is
+// set, a reply goes there instead of to the sender: the contact form's email
+// is answered to the visitor who wrote it (see ContactEmail).
 type Message struct {
-	ToEmail, ToName string
-	Subject         string
-	HTML, Text      string
+	ToEmail, ToName           string
+	ReplyToEmail, ReplyToName string
+	Subject                   string
+	HTML, Text                string
 }
 
 // Sender sends emails. It is an interface so tests can pass a fake.

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aytan04/studya/internal/config"
 )
@@ -227,5 +228,87 @@ func TestBrevoSendDoesNotFollowRedirects(t *testing.T) {
 	}
 	if reached.Load() {
 		t.Error("the redirect was followed")
+	}
+}
+
+// Brevo takes at most 70 characters in a display name (the sender, each
+// recipient, the reply-to), while a user's name may have 100. A longer name
+// is cut to its first 70 characters, not bytes, so a letter like ə stays
+// whole, and a space that the cut leaves at the end is dropped.
+func TestBrevoCutsLongNames(t *testing.T) {
+	seventy := strings.Repeat("ə", 70)
+	tests := []struct {
+		label, name, want string
+	}{
+		{"a short name stays", "Ayten", "Ayten"},
+		{"70 characters stay", seventy, seventy},
+		{"a longer name keeps its first 70", seventy + "Ayten", seventy},
+		{"no space at the end of the cut", strings.Repeat("ə", 69) + " Ayten", strings.Repeat("ə", 69)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.label, func(t *testing.T) {
+			fake, got := newFakeBrevo(t, http.StatusCreated, `{}`)
+			cfg := *testBrevoConfig
+			cfg.MailFromName = tt.name
+			s := NewBrevoSender(&cfg)
+			s.baseURL = fake.baseURL
+			m := testMessage
+			m.ToName = tt.name
+			m.ReplyToEmail, m.ReplyToName = "visitor@example.com", tt.name
+
+			if err := s.Send(context.Background(), m); err != nil {
+				t.Fatalf("Send = %v, want nil", err)
+			}
+			var body brevoEmail
+			if err := json.Unmarshal((<-got).body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Sender.Name != tt.want || len(body.To) != 1 || body.To[0].Name != tt.want {
+				t.Errorf("sender name %q (%d characters), to %+v, want the name %q (%d characters)",
+					body.Sender.Name, utf8.RuneCountInString(body.Sender.Name), body.To, tt.want, utf8.RuneCountInString(tt.want))
+			}
+			if body.ReplyTo == nil || body.ReplyTo.Name != tt.want {
+				t.Errorf("replyTo %+v, want the name %q", body.ReplyTo, tt.want)
+			}
+		})
+	}
+}
+
+// A Message with a reply-to address sends Brevo's replyTo: one object, with
+// a name only when the Message has one. Without the address there is no
+// replyTo at all (TestBrevoSend's body has none), so a reply goes to the
+// sender.
+func TestBrevoSendReplyTo(t *testing.T) {
+	tests := []struct {
+		name, email, replyName, want string
+	}{
+		{"email and name", "visitor@example.com", "Ana Visitor", `{"email": "visitor@example.com", "name": "Ana Visitor"}`},
+		{"email only", "visitor@example.com", "", `{"email": "visitor@example.com"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, got := newFakeBrevo(t, http.StatusCreated, `{}`)
+			m := testMessage
+			m.ReplyToEmail, m.ReplyToName = tt.email, tt.replyName
+			if err := s.Send(context.Background(), m); err != nil {
+				t.Fatalf("Send = %v, want nil", err)
+			}
+
+			var body map[string]any
+			if err := json.Unmarshal((<-got).body, &body); err != nil {
+				t.Fatal(err)
+			}
+			var want any
+			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(body["replyTo"], want) {
+				t.Errorf("replyTo = %v, want %v", body["replyTo"], want)
+			}
+			// The email still goes to the recipient, not to the reply-to.
+			if to, _ := json.Marshal(body["to"]); string(to) != `[{"email":"ayten@example.com","name":"Ayten"}]` {
+				t.Errorf("to = %s, want Ayten only", to)
+			}
+		})
 	}
 }

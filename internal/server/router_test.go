@@ -141,6 +141,8 @@ func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
 		"POST /api/v1/auth/refresh":         true,
 		"POST /api/v1/auth/forgot-password": true,
 		"POST /api/v1/auth/reset-password":  true,
+		// The contact form: anyone may write. Its limit is by IP.
+		"POST /api/v1/contact": true,
 	}
 	// The WebSocket needs a signed-in user too, but not RequireAuth: it
 	// checks the ticket or the Authorization header itself, after the
@@ -353,6 +355,8 @@ func TestRoutesAreRateLimited(t *testing.T) {
 		{http.MethodPost, "/api/v1/chat/ws-ticket", true, ratelimit.WSTicket, "42"},
 		// The WebSocket's handshake, by IP: its sign-in comes after.
 		{http.MethodGet, "/chat", false, ratelimit.WSConnect, ip},
+		// The public contact form, by IP.
+		{http.MethodPost, "/api/v1/contact", false, ratelimit.Contact, ip},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {

@@ -141,6 +141,41 @@ func TestValidateProductionSettings(t *testing.T) {
 	}
 }
 
+// CONTACT_TO_EMAIL may be empty in development only, and must be one email
+// address as it is: with a name, a space or a second address, every message
+// of the contact form would fail.
+func TestValidateContactInbox(t *testing.T) {
+	const want = ` must be one email address, such as team@example.com`
+	tests := []struct {
+		name       string
+		production bool
+		inbox      string
+		wantErr    string // "" for no error
+	}{
+		{"set", true, "team@example.com", ""},
+		{"unset in development: the messages are saved, not sent", false, "", ""},
+		{"unset in production", true, "", "CONTACT_TO_EMAIL must be set when APP_ENV=production"},
+		{"with a name", false, "Team <team@example.com>", `CONTACT_TO_EMAIL: "Team <team@example.com>"` + want},
+		{"in angle brackets", false, "<team@example.com>", `CONTACT_TO_EMAIL: "<team@example.com>"` + want},
+		{"two addresses", false, "a@example.com,b@example.com", `CONTACT_TO_EMAIL: "a@example.com,b@example.com"` + want},
+		{"a space in front", false, " team@example.com", `CONTACT_TO_EMAIL: " team@example.com"` + want},
+		{"not an address", false, "team", `CONTACT_TO_EMAIL: "team"` + want},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig(tt.production)
+			c.ContactToEmail = tt.inbox
+			var got string
+			if err := c.validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tt.wantErr {
+				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
+
 // validConfig passes validate, in production too; each test changes the
 // settings it checks.
 func validConfig(production bool) *Config {
@@ -154,6 +189,7 @@ func validConfig(production bool) *Config {
 		JWTRefreshSecret:  strings.Repeat("b", minSecretLength),
 		BrevoAPIKey:       "key",
 		MailFromEmail:     "noreply@example.com",
+		ContactToEmail:    "team@example.com",
 		GoogleClientID:    "client-id",
 		GeminiAPIKey:      "gemini-key",
 		GeminiModel:       "gemini-3.1-flash-lite",
