@@ -31,11 +31,11 @@ func NewHandler(svc *Service, cfg *config.Config) *Handler {
 //	@Produce		json
 //	@Param			body	body		RegisterRequest	true	"The new account"
 //	@Success		201		{object}	response.Envelope{data=AuthResponse}
-//	@Header			201		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Header			201		{string}	Set-Cookie			"refresh_token (HttpOnly)"
 //	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
 //	@Failure		409		{object}	response.Failure	"Email is already registered"
 //	@Failure		500		{object}	response.Failure
-//	@Router			/auth/register [post]
+//	@Router			/api/v1/auth/register [post]
 func (h *Handler) Register(c *gin.Context) {
 	var req RegisterRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -60,11 +60,11 @@ func (h *Handler) Register(c *gin.Context) {
 //	@Produce		json
 //	@Param			body	body		LoginRequest	true	"Email and password"
 //	@Success		200		{object}	response.Envelope{data=AuthResponse}
-//	@Header			200		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Header			200		{string}	Set-Cookie			"refresh_token (HttpOnly)"
 //	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
 //	@Failure		401		{object}	response.Failure	"Invalid email or password"
 //	@Failure		500		{object}	response.Failure
-//	@Router			/auth/login [post]
+//	@Router			/api/v1/auth/login [post]
 func (h *Handler) Login(c *gin.Context) {
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -89,13 +89,13 @@ func (h *Handler) Login(c *gin.Context) {
 //	@Produce		json
 //	@Param			body	body		GoogleLoginRequest	true	"The Google access token"
 //	@Success		200		{object}	response.Envelope{data=AuthResponse}
-//	@Header			200		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Header			200		{string}	Set-Cookie			"refresh_token (HttpOnly)"
 //	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
 //	@Failure		401		{object}	response.Failure	"Invalid Google token, or the Google email is not verified"
 //	@Failure		409		{object}	response.Failure	"This email is linked to another Google account"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		502		{object}	response.Failure	"Google cannot be reached, or GOOGLE_CLIENT_ID is not set"
-//	@Router			/auth/google [post]
+//	@Router			/api/v1/auth/google [post]
 func (h *Handler) LoginWithGoogle(c *gin.Context) {
 	var req GoogleLoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -121,12 +121,12 @@ func (h *Handler) LoginWithGoogle(c *gin.Context) {
 //	@Produce		json
 //	@Param			body	body		RefreshRequest	false	"Only read when there is no refresh_token cookie"
 //	@Success		200		{object}	response.Envelope{data=AuthResponse}
-//	@Header			200		{string}	Set-Cookie	"refresh_token (HttpOnly)"
+//	@Header			200		{string}	Set-Cookie			"refresh_token (HttpOnly)"
 //	@Failure		400		{object}	response.Failure	"No cookie, and the body is not valid JSON"
 //	@Failure		401		{object}	response.Failure	"The token is missing, invalid, expired or already used"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/auth/refresh [post]
+//	@Router			/api/v1/auth/refresh [post]
 func (h *Handler) Refresh(c *gin.Context) {
 	token, err := refreshTokenFrom(c)
 	if err != nil {
@@ -155,11 +155,11 @@ func (h *Handler) Refresh(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			body	body		RefreshRequest	false	"Only read when there is no refresh_token cookie"
-//	@Success		200		{object}	response.Envelope{data=object}
+//	@Success		200		{object}	response.Envelope{data=response.Message}
 //	@Failure		401		{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down: the session ended, but the tokens could not be revoked"
-//	@Router			/auth/logout [post]
+//	@Router			/api/v1/auth/logout [post]
 func (h *Handler) Logout(c *gin.Context) {
 	p := MustCurrentUser(c)
 	// A body that is not JSON only means there is no refresh token to revoke:
@@ -171,7 +171,7 @@ func (h *Handler) Logout(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Logged out"})
+	response.OK(c, response.Message{Message: "Logged out"})
 }
 
 // refreshTokenFrom returns the refresh token a request carries: the cookie's or,
@@ -203,15 +203,16 @@ func refreshCookieIsDead(err error) bool {
 
 // Me handles GET /auth/me. It must run behind RequireAuth.
 //
-//	@Summary	Get the signed-in user
-//	@Tags		auth
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Success	200	{object}	response.Envelope{data=user.Response}
-//	@Failure	401	{object}	response.Failure	"Missing, invalid, expired or revoked access token, or the user no longer exists"
-//	@Failure	500	{object}	response.Failure
-//	@Failure	503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router		/auth/me [get]
+//	@Summary		Get the signed-in user
+//	@Description	The account of the access token's user, as the database has it now.
+//	@Tags			auth
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Success		200	{object}	response.Envelope{data=user.Response}
+//	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token, or the user no longer exists"
+//	@Failure		500	{object}	response.Failure
+//	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
+//	@Router			/api/v1/auth/me [get]
 func (h *Handler) Me(c *gin.Context) {
 	u, err := h.svc.CurrentUser(c.Request.Context(), MustCurrentUser(c).UserID)
 	if err != nil {
@@ -233,9 +234,12 @@ const forgotPasswordMessage = "If an account with that email exists, we sent a r
 //	@Accept			json
 //	@Produce		json
 //	@Param			body	body		ForgotPasswordRequest	true	"The account's email"
-//	@Success		200		{object}	response.Envelope{data=object}
+//	@Success		200		{object}	response.Envelope{data=response.Message}
 //	@Failure		400		{object}	response.Failure	"Validation failed, or the body is not valid JSON"
-//	@Router			/auth/forgot-password [post]
+//	@Failure		413		{object}	response.Failure	"Request body is too large"
+//	@Failure		429		{object}	response.Failure	"Too many requests, or more than 3 in 15 minutes: see Retry-After"
+//	@Failure		500		{object}	response.Failure
+//	@Router			/api/v1/auth/forgot-password [post]
 func (h *Handler) ForgotPassword(c *gin.Context) {
 	var req ForgotPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -246,7 +250,7 @@ func (h *Handler) ForgotPassword(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": forgotPasswordMessage})
+	response.OK(c, response.Message{Message: forgotPasswordMessage})
 }
 
 // ResetPassword handles POST /auth/reset-password. The new password ends every
@@ -258,11 +262,11 @@ func (h *Handler) ForgotPassword(c *gin.Context) {
 //	@Accept			json
 //	@Produce		json
 //	@Param			body	body		ResetPasswordRequest	true	"The token from the link, and the new password"
-//	@Success		200		{object}	response.Envelope{data=object}
+//	@Success		200		{object}	response.Envelope{data=response.Message}
 //	@Failure		400		{object}	response.Failure	"Validation failed, the body is not valid JSON, or the token is invalid, expired or used"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked"
-//	@Router			/auth/reset-password [post]
+//	@Router			/api/v1/auth/reset-password [post]
 func (h *Handler) ResetPassword(c *gin.Context) {
 	var req ResetPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -274,5 +278,5 @@ func (h *Handler) ResetPassword(c *gin.Context) {
 		return
 	}
 	clearRefreshCookie(c.Writer, h.cfg, h.cookiePath)
-	response.OK(c, gin.H{"message": "Password updated. Please log in again."})
+	response.OK(c, response.Message{Message: "Password updated. Please log in again."})
 }

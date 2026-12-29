@@ -20,8 +20,13 @@ func NewLogSender(logger *slog.Logger) *LogSender {
 }
 
 // Send logs m and never fails. The HTML version stays out of the log: the text
-// says the same and reads better there.
+// says the same and reads better there. The reply-to address is logged when
+// m has one.
 func (s *LogSender) Send(ctx context.Context, m Message) error {
-	s.logger.InfoContext(ctx, "email not sent (dev mode)", "to", m.ToEmail, "subject", m.Subject, "text", m.Text)
+	args := []any{"to", m.ToEmail, "subject", m.Subject}
+	if m.ReplyToEmail != "" {
+		args = append(args, "reply_to", m.ReplyToEmail)
+	}
+	s.logger.InfoContext(ctx, "email not sent (dev mode)", append(args, "text", m.Text)...)
 	return nil
 }

@@ -7,6 +7,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
 
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/aigen"
@@ -14,12 +16,15 @@ import (
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/chat"
 	"github.com/aytan04/studya/internal/config"
+	"github.com/aytan04/studya/internal/contact"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/docs"
 	"github.com/aytan04/studya/internal/flashcard"
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/invite"
 	"github.com/aytan04/studya/internal/mail"
 	"github.com/aytan04/studya/internal/middleware"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/question"
 	"github.com/aytan04/studya/internal/quiz"
 	"github.com/aytan04/studya/internal/ratelimit"
@@ -50,6 +55,9 @@ type Deps struct {
 	AI           ai.Generator        // the AI model, which every AI feature shares (main limits its calls at once); nil: none
 	Redis        *redis.Client       // the locks of the AI generations (aigen.RedisLocker)
 	HealthChecks map[string]health.Checker
+	// Version is the build's version (cmd/api's version, which `make build`
+	// sets from git): GET /health shows it, and so does Swagger's info.
+	Version string
 	// Background runs the emails that requests start; main waits for it
 	// before the server stops. nil: NewRouter makes one that nobody waits for.
 	Background *background.Jobs
@@ -83,17 +91,24 @@ func NewRouter(d Deps) *gin.Engine {
 	limits := ratelimit.Builder{Limiter: d.Limiter, Logger: d.Logger, Enabled: d.Config.RateLimitEnabled}
 	limit := limits.For
 
-	// Order matters. CORS comes right after RequestID, so every answer carries
-	// its headers, even a 401, 429 or 500: without them the browser hides the
-	// real error from the frontend. It answers preflights itself, so no rate
-	// limit counts them. Recovery turns a panic into an error, ErrorHandler turns
-	// that (or a handler's response.Error) into a Failure body, Logger logs the
-	// result. So ErrorHandler must come before Recovery: Recovery only records
-	// the panic, and ErrorHandler writes the 500 once Recovery returns to it. The
-	// other way round, a panic would go out as an empty 200. BodyLimit and the
-	// global rate limit come last, right before the routes.
+	// Order matters. observability.Middleware comes right after RequestID: it
+	// gives each request a Sentry hub of its own, tagged with the request's id
+	// (and does nothing with Sentry off). GET /health gets none, so its 503s
+	// never reach Sentry: an uptime checker asks it every minute, and one
+	// outage would use up the quota. CORS comes next, so every answer
+	// carries its headers, even a 401, 429 or 500: without them the browser
+	// hides the real error from the frontend. It answers preflights itself, so
+	// no rate limit counts them. Recovery turns a panic into an error (and
+	// reports it to Sentry, with its stack), ErrorHandler turns that (or a
+	// handler's response.Error) into a Failure body (and reports a 5xx's
+	// cause), Logger logs the result. So ErrorHandler must come before
+	// Recovery: Recovery only records the panic, and ErrorHandler writes the
+	// 500 once Recovery returns to it. The other way round, a panic would go
+	// out as an empty 200. BodyLimit and the global rate limit come last,
+	// right before the routes.
 	r.Use(
 		middleware.RequestID(),
+		exceptHealth(observability.Middleware()),
 		middleware.CORS(d.Config.AllowedOrigins),
 		middleware.SecurityHeaders(d.Config.IsProduction()),
 		middleware.Logger(d.Logger),
@@ -106,7 +121,17 @@ func NewRouter(d Deps) *gin.Engine {
 		response.Abort(c, response.NotFound("Route not found"))
 	})
 
-	r.GET("/health", health.Handler(d.HealthChecks))
+	r.GET("/health", health.Handler(d.HealthChecks, d.Version, d.Config.AppEnv))
+
+	// Swagger UI at /swagger/index.html, and the docs it shows at
+	// /swagger/doc.json (internal/docs: make swagger), only with
+	// SWAGGER_ENABLED. The docs are one value of package docs, made at
+	// startup: their version becomes the build's. PersistAuthorization
+	// keeps the token that Authorize was given when the page reloads.
+	if d.Config.SwaggerEnabled {
+		docs.SwaggerInfo.Version = d.Version
+		r.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler, ginSwagger.PersistAuthorization(true)))
+	}
 
 	api := r.Group("/api/v1")
 
@@ -199,6 +224,12 @@ func NewRouter(d Deps) *gin.Engine {
 			Logger:    d.Logger,
 		})
 		ws.RegisterRoutes(r, api, socket, protected, limit(ratelimit.WSTicket), limit(ratelimit.WSConnect))
+		// The public contact form: no sign-in, a limit of its own by IP. The
+		// service saves each message, then emails it to CONTACT_TO_EMAIL on
+		// jobs, as auth and invite send their emails.
+		contactService := contact.NewService(contact.NewRepository(d.DB), d.Mailer, d.Config.ContactToEmail, d.Logger)
+		contactService.SetBackground(jobs)
+		contact.RegisterRoutes(api, contact.NewHandler(contactService), limit(ratelimit.Contact))
 	}
 
 	return r

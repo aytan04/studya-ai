@@ -19,6 +19,7 @@ import (
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/response"
 )
 
@@ -204,12 +205,17 @@ func TestForgotPasswordGoogleOnlyAccount(t *testing.T) {
 // A link that cannot be sent is logged with the user id, and ForgotPassword
 // still answers nil. The log holds neither the link nor the token.
 func TestForgotPasswordMailFails(t *testing.T) {
+	events := sentrytest.Start(t)
 	rt := newResetTest(t)
 	s := mustRegister(t, rt.svc, "ann@example.com", "password123")
 	rt.mailer.err = errors.New("brevo answered 500 Internal Server Error")
 
 	token := rt.forgot(t, "ann@example.com") // from the email it tried to send
 	rt.wantLogsWith(t, "password reset: cannot send the link", fmt.Sprintf("user_id=%d", s.User.ID), "brevo answered 500")
+	// Sentry gets it too, as a warning.
+	if e := events.One(t); e.Level != "warning" || e.Tags["component"] != "email" || e.Tags["email"] != "send password reset link" {
+		t.Errorf("the event: level %q, tags %v", e.Level, e.Tags)
+	}
 	_, secret, _ := strings.Cut(token, ".")
 	rt.wantLogsWithout(t, secret, "reset-password", "ann@example.com")
 }
@@ -305,9 +311,10 @@ func TestForgotPasswordOutlivesTheRequest(t *testing.T) {
 	rt.wantLogsWith(t, "request_id=req-42")
 }
 
-// A panic in background work is logged and goes no further: no Recovery
-// middleware is around it, and it would crash the server.
+// A panic in background work is logged, goes to Sentry, and goes no further:
+// no Recovery middleware is around it, and it would crash the server.
 func TestBackgroundPanicIsLogged(t *testing.T) {
+	events := sentrytest.Start(t)
 	rt := newResetTest(t)
 	mustRegister(t, rt.svc, "ann@example.com", "password123")
 	rt.mailer.onSend = func(context.Context) { panic("mailer exploded") }
@@ -316,6 +323,9 @@ func TestBackgroundPanicIsLogged(t *testing.T) {
 		t.Fatalf("ForgotPassword = %v, want nil", err)
 	}
 	rt.wantLogsWith(t, "panic recovered in background job", `job="send password reset link"`, "mailer exploded")
+	if e := events.One(t); e.Level != "fatal" || e.Tags["component"] != "email" || e.Message != "mailer exploded" {
+		t.Errorf("the event: level %q, tags %v, message %q", e.Level, e.Tags, e.Message)
+	}
 }
 
 func TestResetPassword(t *testing.T) {
@@ -437,6 +447,7 @@ func TestResetPasswordAccountGone(t *testing.T) {
 // A "password changed" email that cannot go out is only logged: the password
 // is changed all the same.
 func TestResetPasswordMailFails(t *testing.T) {
+	events := sentrytest.Start(t)
 	rt := newResetTest(t)
 	s := mustRegister(t, rt.svc, "ann@example.com", "password123")
 	token := rt.forgot(t, "ann@example.com")
@@ -449,4 +460,7 @@ func TestResetPasswordMailFails(t *testing.T) {
 		t.Errorf("signing in with the new password: %v", err)
 	}
 	rt.wantLogsWith(t, "cannot send the password changed email", fmt.Sprintf("user_id=%d", s.User.ID))
+	if e := events.One(t); e.Level != "warning" || e.Tags["email"] != "send password changed email" {
+		t.Errorf("the event: level %q, tags %v", e.Level, e.Tags)
+	}
 }

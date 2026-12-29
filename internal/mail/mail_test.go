@@ -81,4 +81,26 @@ func TestLogSender(t *testing.T) {
 	if strings.Contains(logs.String(), "the HTML version") {
 		t.Errorf("the HTML version is in the log: %s", logs.String())
 	}
+	if _, ok := entry["reply_to"]; ok {
+		t.Errorf("a message without a reply-to logs one: %s", logs.String())
+	}
+}
+
+// The log names the reply-to address of an email that has one, such as the
+// contact form's.
+func TestLogSenderReplyTo(t *testing.T) {
+	var logs bytes.Buffer
+	s := NewLogSender(slog.New(slog.NewJSONHandler(&logs, nil)))
+	m := Message{ToEmail: "team@example.com", ReplyToEmail: "visitor@example.com", ReplyToName: "Ana", Subject: "[studya contact] Hi", Text: "Hello"}
+
+	if err := s.Send(context.Background(), m); err != nil {
+		t.Fatalf("Send = %v, want nil", err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+		t.Fatalf("want one JSON log entry: %v\n%s", err, logs.String())
+	}
+	if entry["to"] != m.ToEmail || entry["reply_to"] != m.ReplyToEmail || entry["text"] != m.Text {
+		t.Errorf("log = %v, want to, reply_to and text of the message", entry)
+	}
 }

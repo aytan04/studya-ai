@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/aytan04/studya/internal/observability"
 )
 
 // The defaults of NewHub, as config's WS_MAX_CONNS_PER_USER and WS_MAX_CONNS.
@@ -196,6 +198,7 @@ func (h *Hub) Go(ctx context.Context, f func(ctx context.Context)) bool {
 		defer func() {
 			if r := recover(); r != nil {
 				h.logger.ErrorContext(workCtx, "websocket work panicked", "panic", r, "stack", string(debug.Stack()))
+				observability.Panic(workCtx, observability.ComponentWebSocket, r)
 			}
 		}()
 		f(workCtx)

@@ -49,6 +49,56 @@ func InviteEmail(toEmail, workspaceName, acceptURL string, expiresIn time.Durati
 	})
 }
 
+// contactSubject starts the subject of every contact email, so that the
+// inbox can sort them.
+const contactSubject = "[studya contact] "
+
+// ContactMessage is one message of the contact form, as ContactEmail needs
+// it. ID is its row in contact_messages.
+type ContactMessage struct {
+	ID                            int64
+	Name, Email, Subject, Message string
+}
+
+// ContactEmail is the email that takes msg to the team's inbox, toEmail
+// (CONTACT_TO_EMAIL). It comes from the app's own sender, never from the
+// visitor's address, which mail servers would refuse as forged. Its
+// Reply-To is the visitor instead, so a reply from the inbox reaches them.
+// The message keeps its line breaks; the name and the subject go on one
+// line each.
+func ContactEmail(toEmail string, msg ContactMessage) (Message, error) {
+	data := contactData{
+		Subject: contactSubject + oneLine(msg.Subject),
+		ID:      msg.ID,
+		Name:    oneLine(msg.Name),
+		Email:   msg.Email,
+		Topic:   oneLine(msg.Subject),
+		Lines:   lines(msg.Message),
+	}
+	html, text, err := render("contact", data)
+	if err != nil {
+		return Message{}, err
+	}
+	return Message{
+		ToEmail:      toEmail,
+		ReplyToEmail: msg.Email,
+		ReplyToName:  data.Name,
+		Subject:      data.Subject,
+		HTML:         html,
+		Text:         text,
+	}, nil
+}
+
+// contactData is what the contact email's templates get.
+type contactData struct {
+	Subject string   // the email's subject, also the <title> of the HTML version
+	ID      int64    // the message's row in contact_messages
+	Name    string   // the visitor's name
+	Email   string   // the visitor's email address
+	Topic   string   // the subject that the visitor wrote
+	Lines   []string // the message, one item per line
+}
+
 // emailData is what the templates get. Each email uses the fields it needs.
 type emailData struct {
 	Subject   string // also the <title> of the HTML version
@@ -65,20 +115,35 @@ func build(name, toEmail string, data emailData) (Message, error) {
 	data.Name = oneLine(data.Name)
 	data.Workspace = oneLine(data.Workspace)
 
-	var html, text strings.Builder
-	if err := htmlTemplates.ExecuteTemplate(&html, name, data); err != nil {
-		return Message{}, fmt.Errorf("render the %s email as HTML: %w", name, err)
+	html, text, err := render(name, data)
+	if err != nil {
+		return Message{}, err
 	}
-	if err := textTemplates.ExecuteTemplate(&text, name, data); err != nil {
-		return Message{}, fmt.Errorf("render the %s email as text: %w", name, err)
+	return Message{ToEmail: toEmail, ToName: data.Name, Subject: data.Subject, HTML: html, Text: text}, nil
+}
+
+// render renders the email called name with data, as HTML and as text.
+func render(name string, data any) (html, text string, err error) {
+	var h, t strings.Builder
+	if err := htmlTemplates.ExecuteTemplate(&h, name, data); err != nil {
+		return "", "", fmt.Errorf("render the %s email as HTML: %w", name, err)
 	}
-	return Message{ToEmail: toEmail, ToName: data.Name, Subject: data.Subject, HTML: html.String(), Text: text.String()}, nil
+	if err := textTemplates.ExecuteTemplate(&t, name, data); err != nil {
+		return "", "", fmt.Errorf("render the %s email as text: %w", name, err)
+	}
+	return h.String(), t.String(), nil
 }
 
 // oneLine puts the words of s on one line, one space apart: no line breaks,
 // no tabs, no spaces at the ends. A subject must be one line too.
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// lines splits s into its lines, whether they end in \n, \r\n or \r.
+func lines(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Split(strings.ReplaceAll(s, "\r", "\n"), "\n")
 }
 
 // inMinutes gives d in whole minutes, like "30 minutes" or "1 minute". It
@@ -106,7 +171,8 @@ func inDays(d time.Duration) string {
 // ("top" and "bottom"; inline styles, since many mail clients drop <style>).
 // html/template escapes each value for where it goes, so a name like
 // "<b>Ayten</b>" shows as typed instead of turning into markup. So does a
-// workspace's name, which any owner can choose.
+// workspace's name, which any owner can choose, and all that a visitor
+// writes in the contact form.
 var htmlTemplates = htmltemplate.Must(htmltemplate.New("html").Parse(`
 {{define "top"}}<!DOCTYPE html>
 <html lang="en">
@@ -168,6 +234,13 @@ var htmlTemplates = htmltemplate.Must(htmltemplate.New("html").Parse(`
 <p style="margin:0 0 24px;">If you did not expect this invite, ignore this email.</p>
 <p style="margin:0;font-size:13px;line-height:20px;color:#71717a;">If the button does not work, open this link:<br><a href="{{.URL}}" style="color:#4f46e5;word-break:break-all;">{{.URL}}</a></p>
 {{template "bottom"}}{{end}}
+
+{{define "contact"}}{{template "top" .}}
+<p style="margin:0 0 16px;">A new message came through the contact form of Studya.</p>
+<p style="margin:0 0 16px;"><strong>From:</strong> {{.Name}} &lt;{{.Email}}&gt;<br><strong>Subject:</strong> {{.Topic}}</p>
+<p style="margin:0 0 24px;padding:16px;background-color:#f4f4f5;border-radius:6px;word-break:break-word;">{{range $i, $line := .Lines}}{{if $i}}<br>{{end}}{{$line}}{{end}}</p>
+<p style="margin:0;font-size:13px;line-height:20px;color:#71717a;">Reply to this email to answer {{.Name}}. This is contact message {{.ID}}.</p>
+{{template "bottom"}}{{end}}
 `))
 
 // textTemplates holds the plain-text version of each email. text/template
@@ -209,5 +282,15 @@ Create an account with this email address, then open the link:
 This link expires in {{.ExpiresIn}}.
 
 If you did not expect this invite, ignore this email.
+{{end}}
+
+{{define "contact"}}A new message came through the contact form of Studya.
+
+From: {{.Name}} <{{.Email}}>
+Subject: {{.Topic}}
+
+{{range .Lines}}{{.}}
+{{end}}
+Reply to this email to answer {{.Name}}. This is contact message {{.ID}}.
 {{end}}
 `))

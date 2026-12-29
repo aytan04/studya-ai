@@ -12,7 +12,7 @@ GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check
+.PHONY: up down run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -23,13 +23,21 @@ down:          ## stop Postgres + Redis
 run:           ## start the API
 	go run ./cmd/api
 
-build:
-	go build -o bin/study ./cmd/api
+# The build's version: the newest git tag, or the commit when there is none
+# ("dev" without git). GET /health shows it, and Sentry and Swagger name the
+# build with it. Give one by hand with: make build VERSION=v1.2.0
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
 
-# The tests run with GEMINI_API_KEY and RUN_GEMINI_TESTS empty, whatever .env
-# and the shell say: then no test calls the real Gemini API.
+build:         ## build bin/study, with the version from git
+	go build -ldflags "-X main.version=$(VERSION)" -o bin/study ./cmd/api
+
+# The tests run with GEMINI_API_KEY, RUN_GEMINI_TESTS and SENTRY_DSN empty,
+# whatever .env and the shell say: then no test calls the real Gemini API,
+# and none can send to your Sentry project (sentry.Init reads SENTRY_DSN
+# when it is given no DSN).
 test test-db cover: export GEMINI_API_KEY =
 test test-db cover: export RUN_GEMINI_TESTS =
+test test-db cover: export SENTRY_DSN =
 
 test:          ## all tests; those against the database skip without it
 	go test ./...
@@ -69,6 +77,7 @@ fuzz:          ## each fuzz test for FUZZTIME (default 10s)
 	$(FUZZ) -fuzz='^FuzzAcceptToken$$' ./internal/invite
 	$(FUZZ) -fuzz='^FuzzFromPDF$$' ./internal/extract
 	$(FUZZ) -fuzz='^FuzzGrade$$' ./internal/quiz
+	$(FUZZ) -fuzz='^FuzzClean$$' ./internal/contact
 
 # All tests with the database. -coverpkg counts, in every package, what every
 # test runs: code that only the router tests reach counts too. Open
@@ -122,3 +131,19 @@ sqlc:          ## regenerate internal/db from migrations/ and queries/ (never ed
 
 sqlc-check:    ## fail if internal/db is not what sqlc makes from migrations/ and queries/
 	$(SQLC) diff
+
+# Swagger: swag reads the general info in cmd/api/main.go and the comment of
+# every handler, and writes internal/docs: docs.go, which the server serves
+# at /swagger/index.html when SWAGGER_ENABLED is on, and swagger.json. Commit
+# what it writes. The swag CLI must be the version of github.com/swaggo/swag
+# in go.mod, the library that docs.go uses.
+SWAG = go run github.com/swaggo/swag/cmd/swag@v1.16.6
+
+swagger:       ## regenerate internal/docs from the handlers' comments
+	$(SWAG) init -g cmd/api/main.go -d ./ -o internal/docs --outputTypes go,json
+
+# git diff sees only the files git knows: a new file of swag is caught by
+# the second line.
+swagger-check: swagger ## fail if internal/docs is not what the comments make
+	git diff --exit-code -- internal/docs
+	@test -z "$$(git ls-files --others --exclude-standard -- internal/docs)" || (echo "internal/docs has new files: commit them"; exit 1)

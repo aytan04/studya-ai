@@ -20,6 +20,7 @@ import (
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 )
 
@@ -250,6 +251,7 @@ func (s *Service) sendResetLink(ctx context.Context, email string) {
 	if err := s.emailResetLink(ctx, u); err != nil {
 		s.logger.ErrorContext(ctx, "password reset: cannot send the link",
 			"user_id", u.ID, "request_id", response.RequestIDFrom(ctx), "error", err)
+		observability.MailFailure(ctx, "send password reset link", err)
 		return
 	}
 	s.logger.InfoContext(ctx, "password reset link sent", "user_id", u.ID, "request_id", response.RequestIDFrom(ctx))
@@ -314,5 +316,6 @@ func (s *Service) sendPasswordChanged(ctx context.Context, u db.User) {
 	if err != nil {
 		s.logger.ErrorContext(ctx, "cannot send the password changed email",
 			"user_id", u.ID, "request_id", response.RequestIDFrom(ctx), "error", err)
+		observability.MailFailure(ctx, "send password changed email", err)
 	}
 }

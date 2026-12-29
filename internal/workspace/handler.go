@@ -34,7 +34,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces [post]
+//	@Router			/api/v1/workspaces [post]
 func (h *Handler) Create(c *gin.Context) {
 	var req CreateWorkspaceRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -61,7 +61,7 @@ func (h *Handler) Create(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces [get]
+//	@Router			/api/v1/workspaces [get]
 func (h *Handler) List(c *gin.Context) {
 	list, err := h.svc.List(c.Request.Context(), auth.MustCurrentUser(c).UserID)
 	if err != nil {
@@ -86,7 +86,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/overview [get]
+//	@Router			/api/v1/workspaces/{id}/overview [get]
 func (h *Handler) Overview(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -120,7 +120,7 @@ func (h *Handler) Overview(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id} [patch]
+//	@Router			/api/v1/workspaces/{id} [patch]
 func (h *Handler) Update(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -148,7 +148,7 @@ func (h *Handler) Update(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Workspace id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is an editor or a member, who may not delete it"
@@ -156,7 +156,7 @@ func (h *Handler) Update(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id} [delete]
+//	@Router			/api/v1/workspaces/{id} [delete]
 func (h *Handler) Delete(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -167,5 +167,5 @@ func (h *Handler) Delete(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Workspace deleted"})
+	response.OK(c, response.Message{Message: "Workspace deleted"})
 }

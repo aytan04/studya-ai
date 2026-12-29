@@ -39,7 +39,7 @@ const uploadTimeout = 10 * time.Minute
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			workspaceId	query		int		true	"Workspace id"
-//	@Param			file		formData	file	true	"The file"
+//	@Param			file		formData	file	true	"PDF, PNG, JPG, WEBP, TXT or MD (max 20 MB)"
 //	@Success		201			{object}	response.Envelope{data=ResourceResponse}
 //	@Failure		400			{object}	response.Failure	"The workspaceId is not a positive integer, there is no file in the form field \"file\", the body is not valid multipart, or the upload did not finish"
 //	@Failure		401			{object}	response.Failure	"Missing, invalid, expired or revoked access token"
@@ -51,7 +51,7 @@ const uploadTimeout = 10 * time.Minute
 //	@Failure		429			{object}	response.Failure	"Too many requests: 30 uploads an hour per user"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resources/upload [post]
+//	@Router			/api/v1/resources/upload [post]
 func (h *Handler) Upload(c *gin.Context) {
 	var q WorkspaceQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -87,7 +87,7 @@ func (h *Handler) Upload(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resources [get]
+//	@Router			/api/v1/resources [get]
 func (h *Handler) List(c *gin.Context) {
 	var q WorkspaceQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -117,7 +117,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resources/{id}/content [get]
+//	@Router			/api/v1/resources/{id}/content [get]
 func (h *Handler) Content(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -140,7 +140,7 @@ func (h *Handler) Content(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Resource id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete it"
@@ -148,7 +148,7 @@ func (h *Handler) Content(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resources/{id} [delete]
+//	@Router			/api/v1/resources/{id} [delete]
 func (h *Handler) Delete(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -159,7 +159,7 @@ func (h *Handler) Delete(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Resource deleted"})
+	response.OK(c, response.Message{Message: "Resource deleted"})
 }
 
 // allowTime gives the request d, from now, to be read and answered, past the

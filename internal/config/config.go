@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -63,6 +65,12 @@ type Config struct {
 	MailFromEmail string `env:"MAIL_FROM_EMAIL"` // must be a sender verified in Brevo
 	MailFromName  string `env:"MAIL_FROM_NAME" envDefault:"Studya"`
 
+	// Contact form (Day 19). ContactToEmail is the inbox that gets the
+	// messages of POST /contact: one email address, which Load checks, and
+	// requires in production. In development it may be empty: then the
+	// messages are saved, and not sent.
+	ContactToEmail string `env:"CONTACT_TO_EMAIL"`
+
 	// Uploads (Day 10). UploadDir is the folder where uploaded files are saved:
 	// storage.NewLocalStorage creates it at startup. Never serve this folder as
 	// static files: a file must only reach a user through a route that checks
@@ -80,8 +88,18 @@ type Config struct {
 	WSMaxConns        int           `env:"WS_MAX_CONNS" envDefault:"1000"`
 	WSSessionCheck    time.Duration `env:"WS_SESSION_CHECK" envDefault:"60s"`
 
-	// Monitoring (Day 19).
-	SentryDSN string `env:"SENTRY_DSN"`
+	// Monitoring (Day 19), with Sentry (package observability). Without a
+	// SentryDSN, Sentry is off and nothing is sent. SentryTracesSampleRate
+	// is the share of requests measured as transactions, from 0 (none, the
+	// default: a free plan has few) to 1 (all); Load checks it.
+	SentryDSN              string  `env:"SENTRY_DSN"`
+	SentryTracesSampleRate float64 `env:"SENTRY_TRACES_SAMPLE_RATE" envDefault:"0"`
+
+	// Swagger UI (Day 19) at GET /swagger/index.html: the API's docs, which
+	// swag makes from the handlers' comments (internal/docs). SWAGGER_ENABLED
+	// left out or empty: on when APP_ENV=development, off otherwise (Load
+	// decides, see swaggerByDefault).
+	SwaggerEnabled bool `env:"SWAGGER_ENABLED"`
 }
 
 // Load reads the environment. It fails if a required variable is missing.
@@ -90,10 +108,20 @@ func Load() (*Config, error) {
 	if err := env.Parse(cfg); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
+	if v, ok := os.LookupEnv("SWAGGER_ENABLED"); !ok || v == "" {
+		cfg.SwaggerEnabled = swaggerByDefault(cfg.AppEnv)
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
+}
+
+// swaggerByDefault is SWAGGER_ENABLED when it is left out or empty: Swagger
+// UI only in development. Anywhere else it would show every route to anyone,
+// so it must be asked for.
+func swaggerByDefault(appEnv string) bool {
+	return appEnv == "development"
 }
 
 // minSecretLength keeps the HS256 secrets out of brute-force reach.
@@ -113,14 +141,15 @@ func (c *Config) validate() error {
 	if c.JWTAccessSecret == c.JWTRefreshSecret {
 		return errors.New("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different")
 	}
-	// Mail, Google sign-in and Gemini may be unset in development. In
-	// production, fail here at startup rather than at the first email, Google
-	// sign-in or upload.
+	// Mail, the contact inbox, Google sign-in and Gemini may be unset in
+	// development. In production, fail here at startup rather than at the
+	// first email, contact message, Google sign-in or upload.
 	if c.IsProduction() {
 		var missing []string
 		for _, v := range []struct{ name, value string }{
 			{"BREVO_API_KEY", c.BrevoAPIKey},
 			{"MAIL_FROM_EMAIL", c.MailFromEmail},
+			{"CONTACT_TO_EMAIL", c.ContactToEmail},
 			{"GOOGLE_CLIENT_ID", c.GoogleClientID},
 			{"GEMINI_API_KEY", c.GeminiAPIKey},
 		} {
@@ -131,6 +160,9 @@ func (c *Config) validate() error {
 		if len(missing) > 0 {
 			return fmt.Errorf("%s must be set when APP_ENV=production", strings.Join(missing, ", "))
 		}
+	}
+	if err := validateContactInbox(c.ContactToEmail); err != nil {
+		return err
 	}
 	if err := validateAllowedOrigins(c.AllowedOrigins, c.IsProduction()); err != nil {
 		return err
@@ -144,7 +176,33 @@ func (c *Config) validate() error {
 	if err := validateWS(c.WSMaxConnsPerUser, c.WSMaxConns, c.WSSessionCheck); err != nil {
 		return err
 	}
+	if err := validateSentry(c.SentryTracesSampleRate); err != nil {
+		return err
+	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
+}
+
+// validateSentry checks SENTRY_TRACES_SAMPLE_RATE: a share, from 0 to 1.
+// Written this way round, NaN fails too.
+func validateSentry(tracesSampleRate float64) error {
+	if !(tracesSampleRate >= 0 && tracesSampleRate <= 1) {
+		return fmt.Errorf("SENTRY_TRACES_SAMPLE_RATE must be between 0 and 1, got %v", tracesSampleRate)
+	}
+	return nil
+}
+
+// validateContactInbox checks CONTACT_TO_EMAIL: empty, or one email address
+// written as it is, such as team@example.com, with no name and no spaces
+// around it. A typo would make every message of the contact form fail, one
+// by one, so it stops the server at startup instead.
+func validateContactInbox(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	if parsed, err := mail.ParseAddress(addr); err != nil || parsed.Address != addr {
+		return fmt.Errorf("CONTACT_TO_EMAIL: %q must be one email address, such as team@example.com", addr)
+	}
+	return nil
 }
 
 // The values of AI_PROVIDER.

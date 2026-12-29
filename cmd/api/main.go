@@ -24,6 +24,7 @@ import (
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/health"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/storage"
@@ -35,10 +36,28 @@ import (
 // minute, and one answer may take many seconds.
 const maxAICalls = 3
 
-// Day 19 adds Swagger, whose general API info goes in this comment. It must
-// declare the BearerAuth security definition that the handlers' @Security
-// BearerAuth refers to: an API key named Authorization, sent in the header as
-// "Bearer <access token>".
+// version is the version of this build. `make build` sets it from git:
+//
+//	go build -ldflags "-X main.version=$(git describe --tags --always)" -o bin/study ./cmd/api
+//
+// A build without it (go run, a plain go build) is "dev". GET /health shows
+// it, and Sentry and Swagger name the build with it.
+var version = "dev"
+
+// main starts the API. The comment below is the API's general info for
+// Swagger: swag reads it (make swagger), with the comment of each handler.
+// The router puts the build's version in place of "dev" when it serves the
+// docs.
+//
+//	@title						Studya API
+//	@version					dev
+//	@description				The API of Studya, an AI study app. Every answer is JSON in an envelope: {"success": true, "data": …} on success, and on failure {"success": false, "statusCode", "message", "errors", "path", "requestId", "timestamp"}. The chat's WebSocket (GET /chat) is described in the README.
+//	@BasePath					/
+//
+//	@securityDefinitions.apikey	BearerAuth
+//	@in							header
+//	@name						Authorization
+//	@description				Type: Bearer <access token>
 func main() {
 	if err := run(); err != nil {
 		slog.Error("server stopped with error", "error", err)
@@ -57,6 +76,24 @@ func run() error {
 
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
+
+	// Sentry, when SENTRY_DSN is set (package observability). Its Flush is
+	// the first defer, so it runs last, after the server, the jobs and the
+	// processor have stopped: what they report on their way out gets there.
+	if err := observability.Init(cfg, observability.Release(version)); err != nil {
+		return err
+	}
+	defer func() {
+		if !observability.Flush(2 * time.Second) {
+			logger.Warn("some errors were not sent to Sentry in 2s")
+		}
+	}()
+	if observability.Enabled() {
+		logger.Info("sentry is on", "environment", cfg.AppEnv, "release", observability.Release(version),
+			"traces_sample_rate", cfg.SentryTracesSampleRate)
+	} else {
+		logger.Info("SENTRY_DSN is not set: errors are not sent to Sentry")
+	}
 
 	// The folder for uploaded files. NewLocalStorage creates it, and fails when
 	// the server cannot write there: better to stop now than at the first upload.
@@ -137,6 +174,7 @@ func run() error {
 			"database": pool.Ping,
 			"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
+		Version:    version,
 		Background: jobs,
 		Hub:        hub,
 	})

@@ -14,6 +14,7 @@ import (
 	"github.com/aytan04/studya/internal/ai/aierr"
 	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/ws"
@@ -325,6 +326,7 @@ func (t *Tutor) answer(ctx context.Context, j job) {
 		if r := recover(); r != nil {
 			t.logger.ErrorContext(ctx, "chat answer panicked", "chat_id", j.chat.ID, "message_id", a.ID,
 				"panic", r, "stack", string(debug.Stack()))
+			observability.Panic(ctx, observability.ComponentChat, r)
 			t.fail(ctx, j, a, "", l, errPanic)
 		}
 	}()
@@ -521,7 +523,9 @@ func (t *Tutor) send(userID int64, event, requestID string, data any) {
 
 // logAnswer logs how an answer went: its chat, its files, its history, how
 // long it took, its tokens, why the model stopped, and how it ended. Never
-// a text. answerID is 0 when no answer could begin.
+// a text. answerID is 0 when no answer could begin. An answer that failed
+// because Gemini refuses the AI settings also goes to Sentry: someone must
+// fix the server.
 func (t *Tutor) logAnswer(ctx context.Context, j job, answerID int64, l answerLog, status, code string, err error) {
 	args := []any{"chat_id", j.chat.ID, "message_id", answerID, "user_id", j.userID,
 		"request_id", response.RequestIDFrom(ctx),
@@ -534,6 +538,7 @@ func (t *Tutor) logAnswer(ctx context.Context, j job, answerID int64, l answerLo
 		return
 	}
 	args = append(args, "error_code", code, "error_class", ai.ErrorClass(err), "error", err)
+	observability.Misconfigured(ctx, observability.ComponentChat, err)
 	level := slog.LevelWarn
 	switch code {
 	case codeStopped:

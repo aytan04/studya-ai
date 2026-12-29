@@ -36,7 +36,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches [post]
+//	@Router			/api/v1/workbenches [post]
 func (h *Handler) Create(c *gin.Context) {
 	var req CreateWorkbenchRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -66,7 +66,7 @@ func (h *Handler) Create(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches [get]
+//	@Router			/api/v1/workbenches [get]
 func (h *Handler) List(c *gin.Context) {
 	var q ListWorkbenchesQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -100,7 +100,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches/{id} [patch]
+//	@Router			/api/v1/workbenches/{id} [patch]
 func (h *Handler) Rename(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -128,7 +128,7 @@ func (h *Handler) Rename(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Workbench id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete it"
@@ -136,7 +136,7 @@ func (h *Handler) Rename(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches/{id} [delete]
+//	@Router			/api/v1/workbenches/{id} [delete]
 func (h *Handler) Delete(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -147,7 +147,7 @@ func (h *Handler) Delete(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Workbench deleted"})
+	response.OK(c, response.Message{Message: "Workbench deleted"})
 }
 
 // ListResources handles GET /workbenches/:id/resources.
@@ -165,7 +165,7 @@ func (h *Handler) Delete(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches/{id}/resources [get]
+//	@Router			/api/v1/workbenches/{id}/resources [get]
 func (h *Handler) ListResources(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -199,7 +199,7 @@ func (h *Handler) ListResources(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workbenches/{id}/resources [put]
+//	@Router			/api/v1/workbenches/{id}/resources [put]
 func (h *Handler) SetResources(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {

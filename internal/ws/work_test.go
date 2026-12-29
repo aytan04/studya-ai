@@ -9,6 +9,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/testutil"
 )
 
@@ -118,12 +119,16 @@ func TestStopWorkEnds(t *testing.T) {
 // A panic in the work is logged with its stack; the hub counts that work as
 // ended, and takes more.
 func TestAPanicInTheHubsWork(t *testing.T) {
+	events := sentrytest.Start(t)
 	logs := &syncBuffer{}
 	h := NewHub(0, 0, slog.New(slog.NewTextHandler(logs, nil)))
 	h.Go(context.Background(), func(context.Context) { panic("a bug in the work") })
 	eventually(t, "the panic's end", func() bool { return h.Working() == 0 })
 	if line := logs.String(); !strings.Contains(line, `msg="websocket work panicked" panic="a bug in the work" stack="goroutine `) {
 		t.Errorf("the log has no panic with its stack:\n%s", line)
+	}
+	if e := events.One(t); e.Tags["component"] != "websocket" || e.Message != "a bug in the work" {
+		t.Errorf("the event: tags %v, message %q", e.Tags, e.Message)
 	}
 	done := make(chan struct{})
 	if !h.Go(context.Background(), func(context.Context) { close(done) }) {

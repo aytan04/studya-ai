@@ -38,7 +38,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		429		{object}	response.Failure	"Too many requests, or more than 20 invites in an hour"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/invites [post]
+//	@Router			/api/v1/workspaces/{id}/invites [post]
 func (h *Handler) Invite(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -76,7 +76,7 @@ func (h *Handler) Invite(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/invites/accept [post]
+//	@Router			/api/v1/invites/accept [post]
 func (h *Handler) Accept(c *gin.Context) {
 	var req AcceptRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

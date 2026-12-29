@@ -13,6 +13,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/aigen"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/resource"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/ws"
@@ -401,6 +402,7 @@ func TestAnswerFailures(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			events := sentrytest.Start(t)
 			tt := newTutorTest(t)
 			tt.gen.StreamErr, tt.gen.FailAfter = tc.err, 2
 			if err := tt.send("What is a cell?"); err != nil {
@@ -426,6 +428,15 @@ func TestAnswerFailures(t *testing.T) {
 			}
 			if tt.locks.unlocks != 1 {
 				t.Errorf("%d unlocks, want 1", tt.locks.unlocks)
+			}
+			// Only AI settings that Gemini refuses go to Sentry: someone
+			// must fix the server. The rest is the AI's, or the user's.
+			if errors.Is(tc.err, ai.ErrBadAPIKey) || errors.Is(tc.err, ai.ErrBadModel) {
+				if e := events.One(t); e.Tags["component"] != "chat" {
+					t.Errorf("the event's tags %v, want component chat", e.Tags)
+				}
+			} else {
+				events.None(t)
 			}
 		})
 	}
@@ -616,6 +627,7 @@ func TestAnswerWithoutARow(t *testing.T) {
 // A panic in the answer's work is logged with its stack, saves the answer
 // 'failed', "internal", tells the sockets, and gives the lock back.
 func TestAnswerPanics(t *testing.T) {
+	events := sentrytest.Start(t)
 	tt := newTutorTest(t)
 	tt.tutor.gen = panicky{}
 	if err := tt.send("What is a cell?"); err != nil {
@@ -632,6 +644,9 @@ func TestAnswerPanics(t *testing.T) {
 	}
 	if tt.locks.unlocks != 1 || tt.locks.isHeld(answerLockKey(tt.chatID)) {
 		t.Errorf("%d unlocks, want the lock given back", tt.locks.unlocks)
+	}
+	if e := events.One(t); e.Level != "fatal" || e.Tags["component"] != "chat" || e.Message != "a bug in the stream" {
+		t.Errorf("the event: level %q, tags %v, message %q", e.Level, e.Tags, e.Message)
 	}
 }
 

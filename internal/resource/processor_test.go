@@ -13,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getsentry/sentry-go"
+
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/ai/aitest"
 	"github.com/aytan04/studya/internal/extract/extracttest"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/storage"
 	"github.com/aytan04/studya/internal/testutil"
 )
@@ -438,6 +441,7 @@ func (panicStorage) Open(context.Context, string) (io.ReadCloser, error) {
 // a goroutine of singleflight's: the file is not tried again for refuseFor,
 // and the processor goes on.
 func TestProcessRecoversFromAPanicInTheGeminiStep(t *testing.T) {
+	events := sentrytest.Start(t)
 	pt := newProcTest(t)
 	id := pt.add("image/png", statusSkipped, []byte("\x89PNG\r\n\x1a\n...."))
 	pt.p.files = panicStorage{pt.files}
@@ -453,11 +457,15 @@ func TestProcessRecoversFromAPanicInTheGeminiStep(t *testing.T) {
 			t.Errorf("the logs lack %q:\n%s", want, logs)
 		}
 	}
+	if e := events.One(t); e.Tags["component"] != "processor" || e.Message != "the disk driver panicked" {
+		t.Errorf("the event: tags %v, message %q", e.Tags, e.Message)
+	}
 }
 
 // A panic fails the resource, its stack goes to the log, and the processor
 // goes on.
 func TestProcessRecoversFromAPanic(t *testing.T) {
+	events := sentrytest.Start(t)
 	pt := newProcTest(t)
 	id := pt.add("text/plain", statusPending, []byte("text"))
 	pt.p.files = panicStorage{pt.files}
@@ -468,6 +476,9 @@ func TestProcessRecoversFromAPanic(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("the logs lack %q:\n%s", want, logs)
 		}
+	}
+	if e := events.One(t); e.Tags["component"] != "processor" || e.Message != "the disk driver panicked" {
+		t.Errorf("the event: tags %v, message %q", e.Tags, e.Message)
 	}
 
 	pt.p.files = pt.files
@@ -551,6 +562,7 @@ func TestProcessPausesGeminiAfterA429WithoutWait(t *testing.T) {
 // A key that Gemini refuses pauses the Gemini steps for longer, with an
 // error in the log: the server is misconfigured.
 func TestProcessPausesGeminiWhenTheKeyIsRefused(t *testing.T) {
+	events := sentrytest.Start(t)
 	pt := newProcTest(t)
 	pt.gemini.UploadErrs = []error{ai.ErrBadAPIKey}
 	id := pt.add("text/plain", statusPending, []byte("text"))
@@ -562,6 +574,20 @@ func TestProcessPausesGeminiWhenTheKeyIsRefused(t *testing.T) {
 	if logs := pt.logs.String(); !strings.Contains(logs, "level=ERROR") || !strings.Contains(logs, "check GEMINI_API_KEY") {
 		t.Errorf("the logs lack the error:\n%s", logs)
 	}
+	// So does Sentry: someone must fix the server.
+	if e := events.One(t); e.Tags["component"] != "processor" || !errorsIn(e, ai.ErrBadAPIKey.Error()) {
+		t.Errorf("the event: tags %v, exceptions %+v", e.Tags, e.Exception)
+	}
+}
+
+// errorsIn reports whether one of the event's exceptions reads text.
+func errorsIn(e *sentry.Event, text string) bool {
+	for _, x := range e.Exception {
+		if x.Value == text {
+			return true
+		}
+	}
+	return false
 }
 
 // A file that Gemini refuses is not sent again; the others are.

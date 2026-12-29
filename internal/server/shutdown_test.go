@@ -55,6 +55,9 @@ func TestTheServerWaitsForItsEmails(t *testing.T) {
 			testutil.MustStatus(t, testutil.Do(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/workspaces/%d/invites", ws), token,
 				map[string]string{"email": testutil.Email(), "role": "member"}), http.StatusCreated)
 		}},
+		{"the contact message", "github.com/aytan04/studya/internal/contact.(*Service)", func(t *testing.T, srv *servertest.Server) {
+			testutil.MustOK(t, testutil.Do(t, srv, http.MethodPost, "/api/v1/contact", "", contactBody(contactSender(t, srv), "")))
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			mailer := &slowMailer{}

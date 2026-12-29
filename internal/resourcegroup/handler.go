@@ -36,7 +36,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups [post]
+//	@Router			/api/v1/resource-groups [post]
 func (h *Handler) Create(c *gin.Context) {
 	var req CreateGroupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -66,7 +66,7 @@ func (h *Handler) Create(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups [get]
+//	@Router			/api/v1/resource-groups [get]
 func (h *Handler) List(c *gin.Context) {
 	var q ListGroupsQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -100,7 +100,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups/{id} [patch]
+//	@Router			/api/v1/resource-groups/{id} [patch]
 func (h *Handler) Rename(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -128,7 +128,7 @@ func (h *Handler) Rename(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Group id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete it"
@@ -136,7 +136,7 @@ func (h *Handler) Rename(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups/{id} [delete]
+//	@Router			/api/v1/resource-groups/{id} [delete]
 func (h *Handler) Delete(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -147,7 +147,7 @@ func (h *Handler) Delete(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Resource group deleted"})
+	response.OK(c, response.Message{Message: "Resource group deleted"})
 }
 
 // AddResource handles POST /resource-groups/:id/resources/:resourceId.
@@ -167,7 +167,7 @@ func (h *Handler) Delete(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups/{id}/resources/{resourceId} [post]
+//	@Router			/api/v1/resource-groups/{id}/resources/{resourceId} [post]
 func (h *Handler) AddResource(c *gin.Context) {
 	id, resourceID, ok := groupAndResource(c)
 	if !ok {
@@ -198,7 +198,7 @@ func (h *Handler) AddResource(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/resource-groups/{id}/resources/{resourceId} [delete]
+//	@Router			/api/v1/resource-groups/{id}/resources/{resourceId} [delete]
 func (h *Handler) RemoveResource(c *gin.Context) {
 	id, resourceID, ok := groupAndResource(c)
 	if !ok {

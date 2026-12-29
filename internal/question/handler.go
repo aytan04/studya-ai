@@ -43,7 +43,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		502		{object}	response.Failure	"The AI's answer could not be used, or it refused the request: nothing is saved"
 //	@Failure		503		{object}	response.Failure	"The AI is not configured or not available, or Redis is down"
 //	@Failure		504		{object}	response.Failure	"The AI took too long"
-//	@Router			/questions [post]
+//	@Router			/api/v1/questions [post]
 func (h *Handler) Generate(c *gin.Context) {
 	var req GenerateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -73,7 +73,7 @@ func (h *Handler) Generate(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/questions [get]
+//	@Router			/api/v1/questions [get]
 func (h *Handler) List(c *gin.Context) {
 	var q ListQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -107,7 +107,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/questions/{id} [patch]
+//	@Router			/api/v1/questions/{id} [patch]
 func (h *Handler) Update(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -149,7 +149,7 @@ func (h *Handler) Update(c *gin.Context) {
 //	@Failure		502		{object}	response.Failure	"The AI's answer could not be used, or it refused the request: the old question stays"
 //	@Failure		503		{object}	response.Failure	"The AI is not configured or not available, or Redis is down"
 //	@Failure		504		{object}	response.Failure	"The AI took too long"
-//	@Router			/questions/{id}/regenerate [post]
+//	@Router			/api/v1/questions/{id}/regenerate [post]
 func (h *Handler) Regenerate(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -178,16 +178,16 @@ func (h *Handler) Regenerate(c *gin.Context) {
 //	@Produce		application/pdf
 //	@Produce		json
 //	@Security		BearerAuth
-//	@Param			workbenchId	query		int		true	"Workbench id"
-//	@Param			answers		query		string	false	"Where the answers go"	Enums(end, inline, none)
-//	@Success		200			{file}		file	"The PDF, with Content-Disposition: attachment and the workbench's name as the file name"
+//	@Param			workbenchId	query		int					true	"Workbench id"
+//	@Param			answers		query		string				false	"Where the answers go"	Enums(end, inline, none)
+//	@Success		200			{file}		file				"The PDF, with Content-Disposition: attachment and the workbench's name as the file name"
 //	@Failure		400			{object}	response.Failure	"The workbenchId is missing or not a positive integer, answers is not end, inline or none, or the workbench has no questions yet"
 //	@Failure		401			{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		404			{object}	response.Failure	"No such workbench, or the user is not in its workspace: the two look the same"
 //	@Failure		429			{object}	response.Failure	"Too many requests, or more than 30 exports in an hour: see Retry-After"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"The PDF took too long to make, or Redis is down"
-//	@Router			/questions/export/pdf [get]
+//	@Router			/api/v1/questions/export/pdf [get]
 func (h *Handler) ExportPDF(c *gin.Context) {
 	var q ExportQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -214,7 +214,7 @@ func (h *Handler) ExportPDF(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Question id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete questions"
@@ -222,7 +222,7 @@ func (h *Handler) ExportPDF(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/questions/{id} [delete]
+//	@Router			/api/v1/questions/{id} [delete]
 func (h *Handler) Delete(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -233,5 +233,5 @@ func (h *Handler) Delete(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Question deleted"})
+	response.OK(c, response.Message{Message: "Question deleted"})
 }

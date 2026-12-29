@@ -53,6 +53,13 @@ import (
 // the links in its emails.
 const Origin = "http://localhost:5173"
 
+// Version is the build's version that the router gets (GET /health shows it).
+const Version = "v0.0.0-test"
+
+// ContactInbox is CONTACT_TO_EMAIL: the inbox that gets the messages of the
+// contact form, in the Mailbox.
+const ContactInbox = "contact-inbox@example.com"
+
 // maxAICalls is how many AI calls the app makes at the same time, as main's
 // constant of the same name sets it.
 const maxAICalls = 3
@@ -197,11 +204,14 @@ func New(t testing.TB, opts Options) *Server {
 		GeminiModel:       "gemini-3.1-flash-lite",
 		AIWorkers:         2,
 		MailFromName:      "Studya",
+		ContactToEmail:    ContactInbox,
 		UploadDir:         dir,
 		MaxUploadMB:       maxUploadMB,
 		WSMaxConnsPerUser: ws.DefaultMaxConnsPerUser,
 		WSMaxConns:        ws.DefaultMaxConns,
 		WSSessionCheck:    60 * time.Second,
+		// As in development, so that the route lists of the tests have it.
+		SwaggerEnabled: true,
 	}
 	s.Tokens = auth.NewTokenManager(s.Config)
 
@@ -223,6 +233,7 @@ func New(t testing.TB, opts Options) *Server {
 		HealthChecks: map[string]health.Checker{
 			"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 		},
+		Version:    Version,
 		Background: s.Background,
 		Hub:        s.Hub,
 	}

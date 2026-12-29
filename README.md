@@ -168,6 +168,32 @@ What works now:
   two minutes later. The workspace overview counts only the user's own
   chats. The messages, and the AI's answers, go over the chat's WebSocket:
   see [The WebSocket](#the-websocket).
+- Contact form: `POST /contact`, public, with `{name, email, subject,
+  message, website}`. Each field is trimmed; the name, the email and the
+  subject go on one line, and the limits count the trimmed text: the name
+  1 to 100 characters, the email a valid address of at most 254, the subject
+  1 to 200, the message 10 to 5000. The message is saved (`contact_messages`,
+  migration 00012), the answer is 200 `{message: "Thanks! We will reply to
+  your email soon."}`, and the email to `CONTACT_TO_EMAIL` goes out in the
+  background, with the visitor's address as its Reply-To; the row then says
+  `sent` or `failed`. `website` is a honeypot: the frontend must hide it
+  from people (off the screen, not `type="hidden"`, with
+  `autocomplete="off"`, `tabindex="-1"` and `aria-hidden="true"`), so that
+  only bots fill it in. A message with it filled gets the same 200 and is
+  dropped: nothing is saved or sent. The visitor gets no email: anyone can
+  type any address into the form. 3 messages an hour per IP.
+- Error tracking with [Sentry](https://sentry.io), when `SENTRY_DSN` is set
+  (without it, nothing is sent). Sentry gets each panic with its stack, the
+  cause of each 5xx answer (not the AI's rate limits and outages, nor the
+  503s of `GET /health`, which an uptime checker asks every minute), panics
+  in background work, emails that could not be sent (as warnings), and AI
+  settings that Gemini refuses. A 4xx never goes. An event has the
+  request's id, its route pattern (`/api/v1/quizzes/:id`, never the path
+  with its ids), method and status, and the user's id only; the request's
+  body, cookies, query string, `Authorization` and IP headers are taken out,
+  and so is every email address and JWT in an error's text.
+  `SENTRY_TRACES_SAMPLE_RATE` (0 by default) is the share of requests that
+  Sentry also measures for performance.
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -195,6 +221,15 @@ macOS. `make` needs GNU make; each step also shows the command without it.
 
    ```bash
    go run ./cmd/aicheck
+   ```
+
+   For error tracking, put the DSN of your Sentry project (Settings → Client
+   Keys (DSN)) in `SENTRY_DSN`; without one, nothing is sent. To check it,
+   run the Sentry check: it sends one test error, "studya sentry check
+   <time>", and says whether Sentry took it.
+
+   ```bash
+   go run ./cmd/sentrycheck
    ```
 
 2. Start Postgres and Redis.
@@ -227,7 +262,10 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    `$(pwd -W)` instead of `$PWD`.
 
 5. Start the API. It listens on `http://localhost:3000` (`PORT` in `.env`),
-   and `GET /health` checks the database and Redis. Ctrl+C stops it
+   and `GET /health` checks the database and Redis, and says which version
+   runs, with which `APP_ENV`. The docs of every route are at
+   `http://localhost:3000/swagger/index.html`: see [API docs
+   (Swagger)](#api-docs-swagger). Ctrl+C stops it
    cleanly: first it closes the WebSockets (code 1001) and waits up to 5
    seconds for them; then it waits up to 10 seconds each for the open
    requests, for the emails they started, and for the files being
@@ -239,13 +277,48 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    go run ./cmd/api
    ```
 
+   To build a binary, `make build` writes `bin/study`, with the version from
+   git (the newest tag, or the commit), which `GET /health`, Sentry and
+   Swagger show. A build without it, such as `go run`, is version "dev".
+
+   ```bash
+   make build
+   # without make:
+   go build -ldflags "-X main.version=$(git describe --tags --always)" -o bin/study ./cmd/api
+   ```
+
 6. Run the tests: see [Tests and checks](#tests-and-checks).
 
    ```bash
    make test
    # without make:
-   GEMINI_API_KEY= go test ./...
+   GEMINI_API_KEY= SENTRY_DSN= go test ./...
    ```
+
+## API docs (Swagger)
+
+In development, `/swagger/index.html` shows every route, with its
+parameters, bodies and answers, and lets you try it: press Authorize and
+paste `Bearer <access token>` (from `POST /api/v1/auth/login`). Swagger UI
+remembers it when the page reloads. `SWAGGER_ENABLED` turns it on or off:
+left out or empty, it is on when `APP_ENV=development` and off anywhere
+else, since it shows the whole API to anyone. The chat's WebSocket is not
+in it: see [The WebSocket](#the-websocket).
+
+[swag](https://github.com/swaggo/swag) makes the docs from the comment
+above each handler, and from the general info above `main` in
+`cmd/api/main.go`, into `internal/docs`, which is committed. After you change
+such a comment, or add a route, make them again:
+
+```bash
+make swagger
+# without make:
+go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -g cmd/api/main.go -d ./ -o internal/docs --outputTypes go,json
+```
+
+A test fails when the docs miss a route of the router, name one that is
+gone, or ask for a token on a route that needs none (or the other way
+round): `go test ./internal/server -run TestTheDocs`.
 
 ## Working without Gemini
 
@@ -295,16 +368,17 @@ of `.env`. Write the variable after the target instead:
 ### Tests
 
 `make test` runs every test; the ones that need the database skip. `make
-test-db` runs them all, on the database. Both empty `GEMINI_API_KEY`, so no
-test calls the real Gemini API. The tests roll back or delete the rows they
-make, so they leave your data alone.
+test-db` runs them all, on the database. Both empty `GEMINI_API_KEY` and
+`SENTRY_DSN`, so no test calls the real Gemini API or can send to your Sentry
+project. The tests roll back or delete the rows they make, so they leave your
+data alone.
 
 ```bash
 make test
 make test-db
 # without make:
-GEMINI_API_KEY= go test ./...
-TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 ./...
+GEMINI_API_KEY= SENTRY_DSN= go test ./...
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 ./...
 ```
 
 Four tests do call the real Gemini API, when you start them on purpose
@@ -360,6 +434,7 @@ go test -run='^$' -fuzz='^FuzzResetToken$' -fuzztime=10s ./internal/auth
 go test -run='^$' -fuzz='^FuzzAcceptToken$' -fuzztime=10s ./internal/invite
 go test -run='^$' -fuzz='^FuzzFromPDF$' -fuzztime=10s ./internal/extract
 go test -run='^$' -fuzz='^FuzzGrade$' -fuzztime=10s ./internal/quiz
+go test -run='^$' -fuzz='^FuzzClean$' -fuzztime=10s ./internal/contact
 ```
 
 ### Coverage
@@ -373,7 +448,7 @@ test runs (`-coverpkg`): code that only the router tests reach counts too.
 ```bash
 make cover
 # without make:
-TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out -o coverage.html
 ```
 
@@ -419,6 +494,18 @@ It changes no file.
 make sqlc-check
 # without make:
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src sqlc/sqlc:1.29.0 diff
+```
+
+`make swagger-check` makes the Swagger docs again, and fails when
+`internal/docs` is then not what git has: a comment changed without `make
+swagger`, or its new files are not committed.
+
+```bash
+make swagger-check
+# without make:
+go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -g cmd/api/main.go -d ./ -o internal/docs --outputTypes go,json
+git diff --exit-code -- internal/docs
+git status --short -- internal/docs   # must print nothing
 ```
 
 ## Writing tests
@@ -498,7 +585,8 @@ docker compose exec -T postgres psql -U study -d study -c \
 
 ## Routes
 
-All paths but `/health` and the WebSocket (`/chat`) start with `/api/v1`.
+All paths but `/health`, the WebSocket (`/chat`) and the docs (`/swagger`)
+start with `/api/v1`.
 A protected route needs the header `Authorization: Bearer <access token>`;
 sign up, sign in and refresh give you the token. Every route but `GET /health` also counts against a global
 limit of 100 requests per minute per IP.
@@ -588,6 +676,7 @@ Besides the tests that "Tests" lists (under `internal/`),
 | DELETE | `/api/v1/chat/:id` | the chat's user | 300 per minute per user | `chat/service_test`, `chat/handler_test`, `chat/queries_test`, `server/chat_test` |
 | POST | `/api/v1/chat/ws-ticket` | signed in | 300 per minute, and 30 tickets per minute, per user | `ws/ticket_test`, `ws/socket_test`, `server/socket_test` |
 | GET | `/chat` (the WebSocket) | a ticket or a token | 30 per minute per IP; its AI messages 30 per hour per user ("ai-chat") | `ws/socket_test`, `ws/message_test`, `ws/work_test`, `chat/tutor_test`, `server/socket_test`, `server/chat_ai_test` |
+| POST | `/api/v1/contact` | public | 3 per hour per IP | `contact/handler_test`, `contact/service_test`, `contact/dto_test`, `contact/repository_test`, `server/contact_test`, `server/shutdown_test` |
 
 An upload is sent as `multipart/form-data`, with the file in the form field
 `file`. The server saves uploaded files in `UPLOAD_DIR` (`./uploads` by

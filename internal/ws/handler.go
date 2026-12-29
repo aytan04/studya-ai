@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/aytan04/studya/internal/auth"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 )
 
@@ -94,8 +95,9 @@ type TicketResponse struct {
 //	@Success		201	{object}	response.Envelope{data=TicketResponse}
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		429	{object}	response.Failure	"Too many requests, or more than 30 tickets in a minute"
+//	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down: no ticket can be stored, nor the token checked"
-//	@Router			/chat/ws-ticket [post]
+//	@Router			/api/v1/chat/ws-ticket [post]
 func (h *Handler) Ticket(c *gin.Context) {
 	ticket, err := h.d.Tickets.Issue(c.Request.Context(), auth.MustCurrentUser(c))
 	if err != nil {
@@ -131,6 +133,8 @@ func (h *Handler) Connect(c *gin.Context) {
 		_ = conn.Close(code, reason)
 		return
 	}
+	// Sentry names the user of the socket's errors, by id only.
+	observability.SetUser(ctx, p.UserID)
 	client := h.newClient(ctx, conn, p)
 	if err := h.d.Hub.Register(client); err != nil {
 		code, reason := CodeTooManySockets, reasonTooManySockets

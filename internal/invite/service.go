@@ -22,6 +22,7 @@ import (
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/user"
 	"github.com/aytan04/studya/internal/workspace"
@@ -264,12 +265,14 @@ func normalizeEmail(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// logSent logs how sending an email went: an error, or that it went out. args
-// say whose email it was. Never the address, the link or the token.
+// logSent logs how sending an email went: an error, which Sentry gets too, or
+// that it went out. args say whose email it was. Never the address, the link
+// or the token.
 func (s *Service) logSent(ctx context.Context, what string, err error, args ...any) {
 	args = append(args, "request_id", response.RequestIDFrom(ctx))
 	if err != nil {
 		s.logger.ErrorContext(ctx, "cannot send the "+what, append(args, "error", err)...)
+		observability.MailFailure(ctx, "send the "+what, err)
 		return
 	}
 	s.logger.InfoContext(ctx, what+" sent", args...)
@@ -278,8 +281,9 @@ func (s *Service) logSent(ctx context.Context, what string, err error, args ...a
 // inBackground runs job through s.runAsync, as auth.Service.inBackground does.
 // The request's ctx ends when the response is sent, so job gets one that keeps
 // its values (the request id) but not its end, with 30 seconds of its own. A
-// panic in job is logged: no Recovery middleware is around it, and it would
-// crash the server. name says in the log which job it was.
+// panic in job is logged, and reported to Sentry: no Recovery middleware is
+// around it, and it would crash the server. name says in the log which job it
+// was.
 func (s *Service) inBackground(ctx context.Context, name string, job func(ctx context.Context)) {
 	ctx = context.WithoutCancel(ctx)
 	s.runAsync(func() {
@@ -293,6 +297,7 @@ func (s *Service) inBackground(ctx context.Context, name string, job func(ctx co
 					"request_id", response.RequestIDFrom(ctx),
 					"stack", string(debug.Stack()),
 				)
+				observability.Panic(ctx, observability.ComponentEmail, rec)
 			}
 		}()
 		job(ctx)
