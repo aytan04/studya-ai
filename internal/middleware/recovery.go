@@ -7,11 +7,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 )
 
 // Recovery stops a panic in a handler from crashing the server.
-// It logs the stack and hands the panic to ErrorHandler, which answers 500.
+// It logs the stack, reports the panic to Sentry with that stack, and hands
+// the panic to ErrorHandler, which answers 500.
 func Recovery(logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
@@ -21,9 +23,18 @@ func Recovery(logger *slog.Logger) gin.HandlerFunc {
 					"request_id", c.GetString(response.RequestIDKey),
 					"stack", string(debug.Stack()),
 				)
-				response.Error(c, fmt.Errorf("panic: %v", rec))
+				// Here, in the deferred call, the stack still holds the panic.
+				observability.RequestPanic(c, rec)
+				response.Error(c, recoveredPanic{value: rec})
 			}
 		}()
 		c.Next()
 	}
 }
+
+// recoveredPanic is the error that Recovery hands to ErrorHandler for a
+// panic. Recovery has reported it to Sentry already, so ErrorHandler does
+// not report it again.
+type recoveredPanic struct{ value any }
+
+func (p recoveredPanic) Error() string { return fmt.Sprintf("panic: %v", p.value) }

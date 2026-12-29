@@ -37,6 +37,7 @@ func testConfig() *config.Config {
 		JWTAccessTTL:     time.Minute,
 		JWTRefreshTTL:    time.Hour,
 		AllowedOrigins:   []string{testOrigin},
+		SwaggerEnabled:   true, // as in development
 	}
 }
 
@@ -143,6 +144,8 @@ func TestEveryRouteButThePublicOnesNeedsAToken(t *testing.T) {
 		"POST /api/v1/auth/reset-password":  true,
 		// The contact form: anyone may write. Its limit is by IP.
 		"POST /api/v1/contact": true,
+		// Swagger UI and its docs (only with SWAGGER_ENABLED): pages, no data.
+		"GET /swagger/*any": true,
 	}
 	// The WebSocket needs a signed-in user too, but not RequireAuth: it
 	// checks the ticket or the Authorization header itself, after the

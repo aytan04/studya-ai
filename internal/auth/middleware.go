@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 )
 
@@ -84,6 +85,8 @@ func (a *Authenticator) RequireAuth() gin.HandlerFunc {
 			return
 		}
 		c.Set(principalKey{}, p)
+		// Sentry names the user of this request's errors, by id only.
+		observability.SetUser(c.Request.Context(), p.UserID)
 		c.Next()
 	}
 }

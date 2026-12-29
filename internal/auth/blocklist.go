@@ -70,5 +70,7 @@ func (b *RedisBlocklist) IsRevoked(ctx context.Context, jti string) (bool, error
 func blocklistDown(ctx context.Context, logger *slog.Logger, userID int64, err error) *response.AppError {
 	logger.ErrorContext(ctx, "token blocklist unavailable",
 		"user_id", userID, "request_id", response.RequestIDFrom(ctx), "error", err)
-	return response.New(http.StatusServiceUnavailable, "Service temporarily unavailable")
+	// err stays in the AppError for Sentry, which gets the cause of a 5xx;
+	// the client reads only Message.
+	return &response.AppError{Status: http.StatusServiceUnavailable, Message: "Service temporarily unavailable", Err: err}
 }

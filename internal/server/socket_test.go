@@ -16,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/server"
 	"github.com/aytan04/studya/internal/server/servertest"
 	"github.com/aytan04/studya/internal/testutil"
@@ -103,6 +104,7 @@ func openSocket(t *testing.T, srv *servertest.Server, token string) (*websocket.
 // the tutor panic: the client still gets its chat:error, and the log the
 // stack.
 func TestTheSocketThroughTheRouter(t *testing.T) {
+	events := sentrytest.Start(t)
 	logs := &lockedLog{}
 	srv := servertest.New(t, servertest.Options{NoDatabase: true, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	token := srv.Token(t, 42)
@@ -142,6 +144,10 @@ func TestTheSocketThroughTheRouter(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `msg="a chat message panicked" chat_id=12 user_id=42`) || !strings.Contains(logs.String(), `stack="goroutine `) {
 		t.Errorf("the log has no panic with its stack:\n%s", logs)
+	}
+	// Sentry gets the panic, on the socket's hub: its route, and its user.
+	if e := events.One(t); e.Tags["component"] != "chat" || e.Tags["route"] != "/chat" || e.User.ID != "42" {
+		t.Errorf("the event: tags %v, user %+v", e.Tags, e.User)
 	}
 	again, _, err := srv.Socket(t, "?ticket="+got.Ticket, nil)
 	if err != nil {

@@ -29,6 +29,7 @@ import (
 
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/db"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/user"
 )
@@ -94,9 +95,9 @@ const backgroundTimeout = 30 * time.Second
 
 // inBackground runs job through s.runAsync. The request's ctx ends when the
 // response is sent, so job gets one that keeps its values (the request id) but
-// not its end, with 30 seconds of its own. A panic in job is logged: no
-// Recovery middleware is around it, and it would crash the server. name says
-// in the log which job it was.
+// not its end, with 30 seconds of its own. A panic in job is logged, and
+// reported to Sentry: no Recovery middleware is around it, and it would crash
+// the server. name says in the log which job it was.
 func (s *Service) inBackground(ctx context.Context, name string, job func(ctx context.Context)) {
 	ctx = context.WithoutCancel(ctx)
 	s.runAsync(func() {
@@ -110,6 +111,7 @@ func (s *Service) inBackground(ctx context.Context, name string, job func(ctx co
 					"request_id", response.RequestIDFrom(ctx),
 					"stack", string(debug.Stack()),
 				)
+				observability.Panic(ctx, observability.ComponentEmail, rec)
 			}
 		}()
 		job(ctx)

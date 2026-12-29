@@ -31,7 +31,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		413		{object}	response.Failure	"Request body is too large"
 //	@Failure		429		{object}	response.Failure	"Too many requests, or more than 3 messages in an hour from this IP"
 //	@Failure		500		{object}	response.Failure
-//	@Router			/contact [post]
+//	@Router			/api/v1/contact [post]
 func (h *Handler) Send(c *gin.Context) {
 	// Decoded without the checks of ShouldBindJSON: they run once, on the
 	// clean text. So " ana@example.com " (a phone keyboard often adds the

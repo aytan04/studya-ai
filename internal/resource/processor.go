@@ -18,6 +18,7 @@ import (
 	"github.com/aytan04/studya/internal/ai"
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/extract"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/storage"
 )
 
@@ -303,7 +304,8 @@ func (p *Processor) sweepFailed(ctx context.Context, err error) {
 // first, when that is pending, then its Gemini copy, when it has none. The
 // text comes first because it is quick, so a slow Gemini cannot use up the
 // job's time before it. A resource that another worker has ('processing')
-// is left to it. A panic fails the resource, and the worker goes on.
+// is left to it. A panic fails the resource (Sentry gets it), and the worker
+// goes on.
 func (p *Processor) process(ctx context.Context, id int64) {
 	ctx, cancel := context.WithTimeout(ctx, p.jobTimeout)
 	defer cancel()
@@ -311,6 +313,7 @@ func (p *Processor) process(ctx context.Context, id int64) {
 	defer func() {
 		if r := recover(); r != nil {
 			p.logger.ErrorContext(ctx, "processing a resource panicked", "resource_id", id, "panic", r, "stack", string(debug.Stack()))
+			observability.Panic(ctx, observability.ComponentProcessor, r)
 			if claimed {
 				p.finish(ctx, id, nil, statusFailed, reasonFailed)
 			}
@@ -494,6 +497,7 @@ func (p *Processor) copyOf(ctx context.Context, id int64) (ai.FileRef, error) {
 		defer func() {
 			if r := recover(); r != nil {
 				p.logger.ErrorContext(ctx, "making a Gemini copy panicked", "resource_id", id, "panic", r, "stack", string(debug.Stack()))
+				observability.Panic(ctx, observability.ComponentProcessor, r)
 				ref, err = nil, errCopyPanicked
 			}
 		}()
@@ -586,6 +590,7 @@ func (p *Processor) geminiFailed(ctx context.Context, id int64, err error) {
 		p.pauseGemini(badConfigPause)
 		p.logger.ErrorContext(ctx, "Gemini refuses the API key or the model: the Gemini steps wait; check GEMINI_API_KEY and GEMINI_MODEL",
 			"error_class", class, "wait", badConfigPause)
+		observability.Misconfigured(ctx, observability.ComponentProcessor, err)
 	case errors.Is(err, ai.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
 		p.logger.WarnContext(ctx, "a resource's Gemini copy could not be made; the sweeper tries again", "resource_id", id, "error_class", class)
 	default:

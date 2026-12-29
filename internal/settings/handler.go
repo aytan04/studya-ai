@@ -18,17 +18,18 @@ func NewHandler(svc *Service) *Handler {
 
 // GetProfile handles GET /settings/profile. It must run behind RequireAuth.
 //
-//	@Summary	Get the signed-in user's profile
-//	@Tags		settings
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Success	200	{object}	response.Envelope{data=user.Response}
-//	@Failure	401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
-//	@Failure	404	{object}	response.Failure	"User not found: the account was deleted, though the token is still valid"
-//	@Failure	429	{object}	response.Failure	"Too many requests"
-//	@Failure	500	{object}	response.Failure
-//	@Failure	503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router		/settings/profile [get]
+//	@Summary		Get the signed-in user's profile
+//	@Description	The account of the access token's user, for the settings page: the same as GET /api/v1/auth/me.
+//	@Tags			settings
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Success		200	{object}	response.Envelope{data=user.Response}
+//	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
+//	@Failure		404	{object}	response.Failure	"User not found: the account was deleted, though the token is still valid"
+//	@Failure		429	{object}	response.Failure	"Too many requests"
+//	@Failure		500	{object}	response.Failure
+//	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
+//	@Router			/api/v1/settings/profile [get]
 func (h *Handler) GetProfile(c *gin.Context) {
 	p, err := h.svc.Profile(c.Request.Context(), auth.MustCurrentUser(c).UserID)
 	if err != nil {
@@ -55,7 +56,7 @@ func (h *Handler) GetProfile(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/settings/profile [patch]
+//	@Router			/api/v1/settings/profile [patch]
 func (h *Handler) UpdateProfile(c *gin.Context) {
 	var req UpdateProfileRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

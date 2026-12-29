@@ -33,7 +33,7 @@ func NewMemberHandler(svc *MemberService) *MemberHandler {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/members [get]
+//	@Router			/api/v1/workspaces/{id}/members [get]
 func (h *MemberHandler) List(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -68,7 +68,7 @@ func (h *MemberHandler) List(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/members/{memberId} [patch]
+//	@Router			/api/v1/workspaces/{id}/members/{memberId} [patch]
 func (h *MemberHandler) ChangeRole(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -102,7 +102,7 @@ func (h *MemberHandler) ChangeRole(c *gin.Context) {
 //	@Security		BearerAuth
 //	@Param			id			path		int	true	"Workspace id"
 //	@Param			memberId	path		int	true	"Member id: memberId in the list, not the user id"
-//	@Success		200			{object}	response.Envelope{data=object}
+//	@Success		200			{object}	response.Envelope{data=response.Message}
 //	@Failure		400			{object}	response.Failure	"An id is not a positive integer, or the member is the owner"
 //	@Failure		401			{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403			{object}	response.Failure	"The user is an editor or a member, who may not remove members"
@@ -110,7 +110,7 @@ func (h *MemberHandler) ChangeRole(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/members/{memberId} [delete]
+//	@Router			/api/v1/workspaces/{id}/members/{memberId} [delete]
 func (h *MemberHandler) Remove(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -126,7 +126,7 @@ func (h *MemberHandler) Remove(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Member removed"})
+	response.OK(c, response.Message{Message: "Member removed"})
 }
 
 // Leave handles DELETE /workspaces/:id/members/me: the signed-in user leaves
@@ -138,14 +138,14 @@ func (h *MemberHandler) Remove(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Workspace id"
-//	@Success		200	{object}	response.Envelope{data=object}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer, or the user is the owner"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		404	{object}	response.Failure	"No such workspace, or the user is not a member of it: the two look the same"
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/workspaces/{id}/members/me [delete]
+//	@Router			/api/v1/workspaces/{id}/members/me [delete]
 func (h *MemberHandler) Leave(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -156,5 +156,5 @@ func (h *MemberHandler) Leave(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "You left the workspace"})
+	response.OK(c, response.Message{Message: "You left the workspace"})
 }

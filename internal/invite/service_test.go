@@ -15,6 +15,7 @@ import (
 
 	"github.com/aytan04/studya/internal/db"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/user"
 	"github.com/aytan04/studya/internal/workspace"
@@ -211,9 +212,13 @@ type fakeMailer struct {
 	sent    []mail.Message
 	ctxErrs []error
 	err     error
+	panic   any // when set, Send panics with it
 }
 
 func (f *fakeMailer) Send(ctx context.Context, m mail.Message) error {
+	if f.panic != nil {
+		panic(f.panic)
+	}
 	f.sent = append(f.sent, m)
 	f.ctxErrs = append(f.ctxErrs, ctx.Err())
 	return f.err
@@ -498,6 +503,7 @@ func TestInviteDoesNotWaitForTheEmail(t *testing.T) {
 // When an email cannot be sent, the invite stands, and the failure is only
 // logged: without the address, the link or the token.
 func TestInviteMailFailureIsOnlyLogged(t *testing.T) {
+	events := sentrytest.Start(t)
 	st := newServiceTest()
 	st.mailer.err = errors.New("brevo answered 500 Internal Server Error")
 
@@ -515,6 +521,29 @@ func TestInviteMailFailureIsOnlyLogged(t *testing.T) {
 		"brevo answered 500",
 	)
 	st.wantLogsWithout(t, tokenIn(t, st.mailer.sent[0]), "invites/accept", "ana@mail.com", "outsider@example.com")
+	// Sentry gets each, as a warning.
+	got := events.Events()
+	if len(got) != 2 || got[0].Tags["email"] != "send the invite email" || got[1].Tags["email"] != "send the member added email" ||
+		got[0].Level != "warning" || got[1].Level != "warning" {
+		t.Errorf("%d events: %+v", len(got), got)
+	}
+}
+
+// A panic in the email's work is logged and goes to Sentry, and goes no
+// further: no Recovery middleware is around it. The invite stands.
+func TestAPanicInTheInviteEmail(t *testing.T) {
+	events := sentrytest.Start(t)
+	st := newServiceTest()
+	st.mailer.panic = "the mailer exploded"
+
+	invited, err := st.svc.Invite(context.Background(), owner, workspaceID, "ana@mail.com", workspace.RoleMember)
+	if err != nil || invited.Status != StatusInvited {
+		t.Fatalf("got %+v, %v; want invited", invited, err)
+	}
+	st.wantLogs(t, `level=ERROR msg="panic recovered in background job" job="send the invite email" panic="the mailer exploded"`)
+	if e := events.One(t); e.Level != "fatal" || e.Tags["component"] != "email" || e.Message != "the mailer exploded" {
+		t.Errorf("the event: level %q, tags %v, message %q", e.Level, e.Tags, e.Message)
+	}
 }
 
 // Accepting makes the user a member with the invite's role, and marks the

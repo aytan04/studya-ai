@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/mail"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -87,8 +88,18 @@ type Config struct {
 	WSMaxConns        int           `env:"WS_MAX_CONNS" envDefault:"1000"`
 	WSSessionCheck    time.Duration `env:"WS_SESSION_CHECK" envDefault:"60s"`
 
-	// Monitoring (Day 19).
-	SentryDSN string `env:"SENTRY_DSN"`
+	// Monitoring (Day 19), with Sentry (package observability). Without a
+	// SentryDSN, Sentry is off and nothing is sent. SentryTracesSampleRate
+	// is the share of requests measured as transactions, from 0 (none, the
+	// default: a free plan has few) to 1 (all); Load checks it.
+	SentryDSN              string  `env:"SENTRY_DSN"`
+	SentryTracesSampleRate float64 `env:"SENTRY_TRACES_SAMPLE_RATE" envDefault:"0"`
+
+	// Swagger UI (Day 19) at GET /swagger/index.html: the API's docs, which
+	// swag makes from the handlers' comments (internal/docs). SWAGGER_ENABLED
+	// left out or empty: on when APP_ENV=development, off otherwise (Load
+	// decides, see swaggerByDefault).
+	SwaggerEnabled bool `env:"SWAGGER_ENABLED"`
 }
 
 // Load reads the environment. It fails if a required variable is missing.
@@ -97,10 +108,20 @@ func Load() (*Config, error) {
 	if err := env.Parse(cfg); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
+	if v, ok := os.LookupEnv("SWAGGER_ENABLED"); !ok || v == "" {
+		cfg.SwaggerEnabled = swaggerByDefault(cfg.AppEnv)
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
+}
+
+// swaggerByDefault is SWAGGER_ENABLED when it is left out or empty: Swagger
+// UI only in development. Anywhere else it would show every route to anyone,
+// so it must be asked for.
+func swaggerByDefault(appEnv string) bool {
+	return appEnv == "development"
 }
 
 // minSecretLength keeps the HS256 secrets out of brute-force reach.
@@ -155,7 +176,19 @@ func (c *Config) validate() error {
 	if err := validateWS(c.WSMaxConnsPerUser, c.WSMaxConns, c.WSSessionCheck); err != nil {
 		return err
 	}
+	if err := validateSentry(c.SentryTracesSampleRate); err != nil {
+		return err
+	}
 	return validateUploads(c.UploadDir, c.MaxUploadMB)
+}
+
+// validateSentry checks SENTRY_TRACES_SAMPLE_RATE: a share, from 0 to 1.
+// Written this way round, NaN fails too.
+func validateSentry(tracesSampleRate float64) error {
+	if !(tracesSampleRate >= 0 && tracesSampleRate <= 1) {
+		return fmt.Errorf("SENTRY_TRACES_SAMPLE_RATE must be between 0 and 1, got %v", tracesSampleRate)
+	}
+	return nil
 }
 
 // validateContactInbox checks CONTACT_TO_EMAIL: empty, or one email address

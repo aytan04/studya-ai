@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aytan04/studya/internal/ai/aierr"
+	"github.com/aytan04/studya/internal/observability"
 	"github.com/aytan04/studya/internal/response"
 	"github.com/aytan04/studya/internal/ws"
 )
@@ -104,14 +105,16 @@ func (s socket) editMessage(ctx context.Context, c *ws.Client, m ws.Message) {
 
 // start runs work in a goroutine of s.work, and answers m with chat:error
 // when work refuses the message, or at once when the server stops and takes
-// no more work. A panic of work is logged with its stack, and refuses the
-// message as an error of the server does: the client is not left waiting.
+// no more work. A panic of work is logged with its stack, goes to Sentry, and
+// refuses the message as an error of the server does: the client is not left
+// waiting.
 func (s socket) start(ctx context.Context, c *ws.Client, m ws.Message, chatID int64, work func(ctx context.Context) error) {
 	started := s.work.Go(ctx, func(ctx context.Context) {
 		defer func() {
 			if r := recover(); r != nil {
 				s.logger.ErrorContext(ctx, "a chat message panicked", "chat_id", chatID, "user_id", c.UserID,
 					"request_id", response.RequestIDFrom(ctx), "panic", r, "stack", string(debug.Stack()))
+				observability.Panic(ctx, observability.ComponentChat, r)
 				c.Error(m, ws.ErrorData{ChatID: chatID, Code: codeInternal, Message: response.Internal(nil).Message})
 			}
 		}()

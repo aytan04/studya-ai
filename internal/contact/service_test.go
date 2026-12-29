@@ -17,6 +17,7 @@ import (
 
 	"github.com/aytan04/studya/internal/background"
 	"github.com/aytan04/studya/internal/mail"
+	"github.com/aytan04/studya/internal/observability/sentrytest"
 	"github.com/aytan04/studya/internal/response"
 )
 
@@ -215,6 +216,7 @@ func TestSendDropsTheHoneypot(t *testing.T) {
 // so Send still returns nil. The row becomes 'failed', and the log says why,
 // with the message's id, and nothing that the visitor wrote.
 func TestSendEmailFails(t *testing.T) {
+	events := sentrytest.Start(t)
 	repo := &fakeRepository{}
 	mailer := &fakeMailer{err: errors.New("brevo answered 502 Bad Gateway")}
 	s, logs := newTestService(repo, mailer, testInbox)
@@ -230,6 +232,10 @@ func TestSendEmailFails(t *testing.T) {
 		"error":              "brevo answered 502 Bad Gateway",
 	})
 	wantNothingOfTheVisitor(t, logs)
+	// Sentry gets it too, as a warning.
+	if e := events.One(t); e.Level != "warning" || e.Tags["email"] != "send the contact email" {
+		t.Errorf("the event: level %q, tags %v", e.Level, e.Tags)
+	}
 }
 
 // In development CONTACT_TO_EMAIL may be empty: the message is saved, nothing
@@ -364,6 +370,7 @@ func TestTheEmailOutlivesTheRequest(t *testing.T) {
 // A panic in the email's work is caught and logged: nothing else would
 // catch it, and it would stop the server.
 func TestAPanicInTheEmailIsLogged(t *testing.T) {
+	events := sentrytest.Start(t)
 	repo := &fakeRepository{}
 	mailer := &fakeMailer{hook: func(context.Context) { panic("boom") }}
 	s, logs := newTestService(repo, mailer, testInbox)
@@ -378,6 +385,9 @@ func TestAPanicInTheEmailIsLogged(t *testing.T) {
 	// It never got to record a status.
 	if rows := repo.rows(); rows[0].status != "pending" {
 		t.Errorf("status = %q, want pending", rows[0].status)
+	}
+	if e := events.One(t); e.Level != "fatal" || e.Tags["component"] != "email" || e.Message != "boom" {
+		t.Errorf("the event: level %q, tags %v, message %q", e.Level, e.Tags, e.Message)
 	}
 }
 

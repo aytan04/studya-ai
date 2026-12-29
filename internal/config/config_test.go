@@ -2,6 +2,7 @@ package config
 
 import (
 	"maps"
+	"math"
 	"os"
 	"reflect"
 	"strings"
@@ -173,6 +174,118 @@ func TestValidateContactInbox(t *testing.T) {
 				t.Errorf("validate() = %q, want %q", got, tt.wantErr)
 			}
 		})
+	}
+}
+
+// loadWith runs Load with the shell's variables put aside, only the four
+// required ones set, and then vars.
+func loadWith(t *testing.T, vars map[string]string) (*Config, error) {
+	t.Helper()
+	for _, name := range envNames(t) {
+		t.Setenv(name, "") // remembers the shell's value, to put it back
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/study")
+	t.Setenv("REDIS_URL", "redis://localhost:6379/0")
+	t.Setenv("JWT_ACCESS_SECRET", strings.Repeat("a", minSecretLength))
+	t.Setenv("JWT_REFRESH_SECRET", strings.Repeat("b", minSecretLength))
+	for k, v := range vars {
+		t.Setenv(k, v)
+	}
+	return Load()
+}
+
+// SWAGGER_ENABLED left out or empty: Swagger UI only in development (the
+// default APP_ENV). true or false wins, in production too; anything else
+// stops Load.
+func TestSwaggerEnabled(t *testing.T) {
+	production := map[string]string{
+		"APP_ENV": "production", "BREVO_API_KEY": "key", "MAIL_FROM_EMAIL": "noreply@example.com",
+		"CONTACT_TO_EMAIL": "team@example.com", "GOOGLE_CLIENT_ID": "client-id", "GEMINI_API_KEY": "gemini-key",
+		"ALLOWED_ORIGINS": "https://studya.app",
+	}
+	productionWith := maps.Clone(production)
+	productionWith["SWAGGER_ENABLED"] = "true"
+	for _, tt := range []struct {
+		name string
+		vars map[string]string
+		want bool
+	}{
+		{"APP_ENV left out: development", nil, true},
+		{"development, left out", map[string]string{"APP_ENV": "development"}, true},
+		{"development, empty", map[string]string{"APP_ENV": "development", "SWAGGER_ENABLED": ""}, true},
+		{"development, false", map[string]string{"APP_ENV": "development", "SWAGGER_ENABLED": "false"}, false},
+		{"staging, left out", map[string]string{"APP_ENV": "staging"}, false},
+		{"production, left out", production, false},
+		{"production, true", productionWith, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadWith(t, tt.vars)
+			if err != nil {
+				t.Fatalf("Load = %v", err)
+			}
+			if cfg.SwaggerEnabled != tt.want {
+				t.Errorf("SwaggerEnabled = %v, want %v", cfg.SwaggerEnabled, tt.want)
+			}
+		})
+	}
+	if _, err := loadWith(t, map[string]string{"SWAGGER_ENABLED": "yes"}); err == nil || !strings.Contains(err.Error(), `"yes"`) {
+		t.Errorf(`SWAGGER_ENABLED=yes: Load = %v, want an error`, err)
+	}
+}
+
+// Without SENTRY_DSN, Sentry is off; SENTRY_TRACES_SAMPLE_RATE is 0, left
+// out or empty: a free Sentry plan has a small quota for transactions.
+func TestSentrySettingsDefaults(t *testing.T) {
+	required := map[string]string{
+		"DATABASE_URL":       "postgres://localhost:5432/study",
+		"REDIS_URL":          "redis://localhost:6379/0",
+		"JWT_ACCESS_SECRET":  strings.Repeat("a", minSecretLength),
+		"JWT_REFRESH_SECRET": strings.Repeat("b", minSecretLength),
+	}
+	for _, tt := range []struct {
+		name string
+		vars map[string]string
+		dsn  string
+		rate float64
+	}{
+		{"left out", nil, "", 0},
+		{"set to nothing", map[string]string{"SENTRY_DSN": "", "SENTRY_TRACES_SAMPLE_RATE": ""}, "", 0},
+		{"set", map[string]string{"SENTRY_DSN": "https://key@o1.ingest.sentry.io/2", "SENTRY_TRACES_SAMPLE_RATE": "0.25"}, "https://key@o1.ingest.sentry.io/2", 0.25},
+	} {
+		vars := maps.Clone(required)
+		maps.Copy(vars, tt.vars)
+		var c Config
+		if err := env.ParseWithOptions(&c, env.Options{Environment: vars}); err != nil {
+			t.Fatalf("%s: parse: %v", tt.name, err)
+		}
+		if c.SentryDSN != tt.dsn || c.SentryTracesSampleRate != tt.rate {
+			t.Errorf("%s: got %q, %v; want %q, %v", tt.name, c.SentryDSN, c.SentryTracesSampleRate, tt.dsn, tt.rate)
+		}
+	}
+}
+
+// SENTRY_TRACES_SAMPLE_RATE is a share: from 0 (no transactions, the
+// default) to 1 (all of them).
+func TestValidateSentry(t *testing.T) {
+	for _, tt := range []struct {
+		rate float64
+		ok   bool
+	}{
+		{0, true}, {0.25, true}, {1, true},
+		{-0.1, false}, {1.5, false}, {math.NaN(), false},
+	} {
+		c := validConfig(true)
+		c.SentryTracesSampleRate = tt.rate
+		err := c.validate()
+		if (err == nil) != tt.ok {
+			t.Errorf("SENTRY_TRACES_SAMPLE_RATE=%v: validate() = %v, want ok: %v", tt.rate, err, tt.ok)
+		}
+		if err != nil && !strings.HasPrefix(err.Error(), "SENTRY_TRACES_SAMPLE_RATE must be between 0 and 1") {
+			t.Errorf("SENTRY_TRACES_SAMPLE_RATE=%v: the error %q does not name the setting", tt.rate, err)
+		}
 	}
 }
 

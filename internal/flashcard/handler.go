@@ -39,7 +39,7 @@ func NewHandler(svc *Service) *Handler {
 //	@Failure		502		{object}	response.Failure	"The AI's answer could not be used, or it refused the request: nothing is saved"
 //	@Failure		503		{object}	response.Failure	"The AI is not configured or not available, or Redis is down"
 //	@Failure		504		{object}	response.Failure	"The AI took too long"
-//	@Router			/flashcards/sets [post]
+//	@Router			/api/v1/flashcards/sets [post]
 func (h *Handler) Generate(c *gin.Context) {
 	var req GenerateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -69,7 +69,7 @@ func (h *Handler) Generate(c *gin.Context) {
 //	@Failure		429			{object}	response.Failure	"Too many requests"
 //	@Failure		500			{object}	response.Failure
 //	@Failure		503			{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/sets [get]
+//	@Router			/api/v1/flashcards/sets [get]
 func (h *Handler) List(c *gin.Context) {
 	var q ListQuery
 	if err := c.ShouldBindQuery(&q); err != nil {
@@ -99,7 +99,7 @@ func (h *Handler) List(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/sets/{id} [get]
+//	@Router			/api/v1/flashcards/sets/{id} [get]
 func (h *Handler) Get(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -133,7 +133,7 @@ func (h *Handler) Get(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/sets/{id} [patch]
+//	@Router			/api/v1/flashcards/sets/{id} [patch]
 func (h *Handler) UpdateSet(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -161,7 +161,7 @@ func (h *Handler) UpdateSet(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Flashcard set id"
-//	@Success		200	{object}	response.Envelope{data=object{message=string}}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete flashcards"
@@ -169,7 +169,7 @@ func (h *Handler) UpdateSet(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/sets/{id} [delete]
+//	@Router			/api/v1/flashcards/sets/{id} [delete]
 func (h *Handler) DeleteSet(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -180,7 +180,7 @@ func (h *Handler) DeleteSet(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Flashcard set deleted"})
+	response.OK(c, response.Message{Message: "Flashcard set deleted"})
 }
 
 // AddCard handles POST /flashcards/sets/:id/cards.
@@ -203,7 +203,7 @@ func (h *Handler) DeleteSet(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/sets/{id}/cards [post]
+//	@Router			/api/v1/flashcards/sets/{id}/cards [post]
 func (h *Handler) AddCard(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -243,7 +243,7 @@ func (h *Handler) AddCard(c *gin.Context) {
 //	@Failure		429		{object}	response.Failure	"Too many requests"
 //	@Failure		500		{object}	response.Failure
 //	@Failure		503		{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/cards/{id} [patch]
+//	@Router			/api/v1/flashcards/cards/{id} [patch]
 func (h *Handler) UpdateCard(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -271,7 +271,7 @@ func (h *Handler) UpdateCard(c *gin.Context) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		int	true	"Card id"
-//	@Success		200	{object}	response.Envelope{data=object{message=string}}
+//	@Success		200	{object}	response.Envelope{data=response.Message}
 //	@Failure		400	{object}	response.Failure	"The id is not a positive integer"
 //	@Failure		401	{object}	response.Failure	"Missing, invalid, expired or revoked access token"
 //	@Failure		403	{object}	response.Failure	"The user is a member, who may not delete cards"
@@ -279,7 +279,7 @@ func (h *Handler) UpdateCard(c *gin.Context) {
 //	@Failure		429	{object}	response.Failure	"Too many requests"
 //	@Failure		500	{object}	response.Failure
 //	@Failure		503	{object}	response.Failure	"Redis is down, so the token cannot be checked against the blocklist"
-//	@Router			/flashcards/cards/{id} [delete]
+//	@Router			/api/v1/flashcards/cards/{id} [delete]
 func (h *Handler) DeleteCard(c *gin.Context) {
 	id, err := httpx.ParamID(c, "id")
 	if err != nil {
@@ -290,5 +290,5 @@ func (h *Handler) DeleteCard(c *gin.Context) {
 		response.Error(c, err)
 		return
 	}
-	response.OK(c, gin.H{"message": "Flashcard deleted"})
+	response.OK(c, response.Message{Message: "Flashcard deleted"})
 }
