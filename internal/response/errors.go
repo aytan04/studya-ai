@@ -114,6 +114,8 @@ func FromError(err error) *AppError {
 			return &AppError{Status: http.StatusBadRequest, Message: "Related resource does not exist", Err: err}
 		case "23502", "22P02", "23514": // not null, bad input syntax, check constraint
 			return &AppError{Status: http.StatusBadRequest, Message: "Invalid data", Err: err}
+		case "22021", "22P05": // a NUL byte (U+0000), which no text (22021) or jsonb (22P05) value can hold
+			return &AppError{Status: http.StatusBadRequest, Message: "Invalid data", Err: err}
 		}
 	}
 

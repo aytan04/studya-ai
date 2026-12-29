@@ -10,7 +10,38 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// What the database refuses becomes a 4xx with a short message: a value
+// that is taken, a row that does not exist, data that does not fit. A NUL
+// byte (\u0000) is valid JSON, but Postgres keeps none in text (22021) nor
+// in jsonb (22P05): it is data that does not fit too. Any other database
+// error is the server's: 500. The database's own text stays in Err, for
+// the log and for Sentry.
+func TestFromErrorPostgres(t *testing.T) {
+	for _, tt := range []struct {
+		code    string
+		status  int
+		message string
+	}{
+		{"23505", http.StatusConflict, "Resource already exists"},
+		{"23503", http.StatusBadRequest, "Related resource does not exist"},
+		{"23502", http.StatusBadRequest, "Invalid data"},
+		{"22P02", http.StatusBadRequest, "Invalid data"},
+		{"23514", http.StatusBadRequest, "Invalid data"},
+		{"22021", http.StatusBadRequest, "Invalid data"}, // a NUL byte in text
+		{"22P05", http.StatusBadRequest, "Invalid data"}, // a NUL byte in jsonb
+		{"42P01", http.StatusInternalServerError, "Internal server error"},
+	} {
+		pgErr := &pgconn.PgError{Code: tt.code, Message: "the database's own text"}
+		got := FromError(fmt.Errorf("create workspace: %w", pgErr))
+		if got.Status != tt.status || got.Message != tt.message || !strings.Contains(got.Error(), "the database's own text") {
+			t.Errorf("SQLSTATE %s: %d %q (%v), want %d %q, with the cause", tt.code, got.Status, got.Message, got, tt.status, tt.message)
+		}
+	}
+}
 
 // The error a handler gets for a body over middleware.BodyLimit: the JSON
 // decoder hands up the *http.MaxBytesError of the reader BodyLimit put there.
