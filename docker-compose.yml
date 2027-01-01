@@ -11,7 +11,7 @@
 #
 # Stop the whole stack with docker compose --profile app down (make
 # stack-down): a plain docker compose down leaves the app's containers
-# running. See "The whole stack in Docker" in the README.
+# running. See "Run everything with Docker" in the README.
 services:
   postgres:
     image: postgres:17-alpine

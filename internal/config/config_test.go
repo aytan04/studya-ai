@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,8 +28,13 @@ func envNames(t *testing.T) []string {
 	return names
 }
 
+// composeOnly are the variables of .env.example that docker-compose.yml
+// reads, and the server does not.
+var composeOnly = []string{"REDIS_PASSWORD"}
+
 // .env.example lists each variable that Config reads, once, and nothing
-// else (a NAME=value line), so that it never falls behind the code.
+// else (a NAME=value line) but composeOnly, so that it never falls behind
+// the code.
 func TestEnvExampleListsEveryVariable(t *testing.T) {
 	b, err := os.ReadFile("../../.env.example")
 	if err != nil {
@@ -41,7 +47,7 @@ func TestEnvExampleListsEveryVariable(t *testing.T) {
 			listed[name]++
 		}
 	}
-	for _, name := range envNames(t) {
+	for _, name := range append(envNames(t), composeOnly...) {
 		if listed[name] != 1 {
 			t.Errorf(".env.example has %s %d times, want once", name, listed[name])
 		}
@@ -49,6 +55,16 @@ func TestEnvExampleListsEveryVariable(t *testing.T) {
 	}
 	for name := range listed {
 		t.Errorf(".env.example has %s, which config does not read", name)
+	}
+}
+
+// What composeOnly lists, config really does not read: a variable that it
+// came to read would be listed twice.
+func TestComposeOnlyIsNotConfig(t *testing.T) {
+	for _, name := range composeOnly {
+		if slices.Contains(envNames(t), name) {
+			t.Errorf("config reads %s: take it out of composeOnly", name)
+		}
 	}
 }
 
