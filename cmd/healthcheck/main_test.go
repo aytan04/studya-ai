@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// healthURL points at GET /health on this machine: at PORT, or at the
-// server's default port 3000 when PORT is not set.
+// The check asks GET /health on this machine: at PORT, or at the API's
+// default port 3000 when PORT is not set.
 func TestHealthURL(t *testing.T) {
 	for _, c := range []struct{ port, want string }{
 		{"", "http://127.0.0.1:3000/health"},
@@ -22,8 +22,15 @@ func TestHealthURL(t *testing.T) {
 	}
 }
 
+// The check waits 3 seconds, as the Dockerfile and docker-compose.yml expect.
+func TestTimeout(t *testing.T) {
+	if timeout != 3*time.Second {
+		t.Errorf("timeout = %v, want 3s", timeout)
+	}
+}
+
 // A 200 from GET /health is healthy: exit code 0, and nothing on stderr.
-func TestHealthcheckHealthy(t *testing.T) {
+func TestCheckHealthy(t *testing.T) {
 	var method, path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method, path = r.Method, r.URL.Path
@@ -31,7 +38,7 @@ func TestHealthcheckHealthy(t *testing.T) {
 	}))
 	defer srv.Close()
 	var stderr bytes.Buffer
-	if code := healthcheck(srv.URL+"/health", time.Second, &stderr); code != 0 || stderr.Len() > 0 {
+	if code := check(srv.URL+"/health", time.Second, &stderr); code != 0 || stderr.Len() > 0 {
 		t.Errorf("exit code %d, stderr %q; want 0 and nothing", code, stderr.String())
 	}
 	if method != http.MethodGet || path != "/health" {
@@ -41,7 +48,7 @@ func TestHealthcheckHealthy(t *testing.T) {
 
 // Any other answer, no answer, and a slow answer are unhealthy: exit code 1,
 // and the reason on stderr.
-func TestHealthcheckUnhealthy(t *testing.T) {
+func TestCheckUnhealthy(t *testing.T) {
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable) // the database or Redis does not answer
 	}))
@@ -64,7 +71,7 @@ func TestHealthcheckUnhealthy(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var stderr bytes.Buffer
 			done := make(chan int, 1)
-			go func() { done <- healthcheck(c.url, 200*time.Millisecond, &stderr) }()
+			go func() { done <- check(c.url, 200*time.Millisecond, &stderr) }()
 			select {
 			case code := <-done:
 				if code != 1 || !strings.Contains(stderr.String(), c.want) {
