@@ -1,3 +1,15 @@
+# Local development with Docker.
+#
+#   docker compose up -d               Postgres and Redis, for the API that
+#                                      you start with go run ./cmd/api
+#   docker compose --profile app up    the whole stack in containers:
+#                                      Postgres, Redis, the migrations (they
+#                                      run once, then stop) and the API at
+#                                      http://localhost:3000
+#
+# The app profile builds its two images from the Dockerfile each time it
+# starts (quick when nothing changed). See "The whole stack in Docker" in the
+# README.
 services:
   postgres:
     image: postgres:17-alpine
@@ -16,7 +28,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     ports:
       - "6379:6379"
     healthcheck:
@@ -24,6 +36,69 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # goose up, once: it waits for Postgres, runs the migrations that the
+  # database does not have yet, and stops. The API waits for it to end well.
+  migrate:
+    profiles: [app]
+    build:
+      context: .
+      target: migrate
+    image: studya-migrate:local
+    pull_policy: build
+    environment:
+      GOOSE_DBSTRING: postgres://study:study@postgres:5432/study?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    profiles: [app]
+    build:
+      context: .
+      args:
+        # GET /health shows it. Set VERSION before docker compose to name the build.
+        VERSION: ${VERSION:-dev}
+    image: studya-api:local
+    pull_policy: build
+    # Your settings, as go run reads them: the JWT secrets, the Gemini key
+    # and the rest. Without .env, only the lines below and the defaults.
+    env_file:
+      - path: .env
+        required: false
+    # These win over .env. Inside a container, localhost is the container
+    # itself: the API reaches Postgres and Redis by their service names.
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "3000"
+      DATABASE_URL: postgres://study:study@postgres:5432/study?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      UPLOAD_DIR: /data/uploads
+    ports:
+      - "3000:3000"
+    # The folder of go run's UPLOAD_DIR (./uploads): both use the same
+    # database, so both must find the same files.
+    volumes:
+      - ./uploads:/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # Safety: the container's files cannot change (the API writes only in
+    # /data/uploads), it has no Linux capabilities, and it cannot gain more
+    # rights than its user has.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # When it stops, the API waits for the AI answers, the sockets, the
+    # requests, the emails and the file processor: about 45 seconds at most.
+    # Docker's default of 10 seconds would kill it halfway.
+    stop_grace_period: 60s
 
 volumes:
   pgdata:

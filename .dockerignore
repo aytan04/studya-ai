@@ -1,0 +1,9 @@
+# docker build may read only what the Dockerfile copies. Everything else
+# stays out: .env and its secrets, .git, the .exe files, uploads/, bin/,
+# coverage files.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!migrations

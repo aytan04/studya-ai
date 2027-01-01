@@ -194,6 +194,8 @@ What works now:
   and so is every email address and JWT in an error's text.
   `SENTRY_TRACES_SAMPLE_RATE` (0 by default) is the share of requests that
   Sentry also measures for performance.
+- A Docker image of about 19 MB, and the whole stack in containers with one
+  command: see [The whole stack in Docker](#the-whole-stack-in-docker).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -246,7 +248,7 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    make migrate-up
    # without make: load .env into the shell, then run goose
    set -a; . ./.env; set +a
-   go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$DATABASE_URL" up
+   go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$DATABASE_URL" up
    ```
 
 4. Generate the database code, only after you change `queries/` or
@@ -352,6 +354,89 @@ AI_PROVIDER=fake go run ./cmd/api
 With the default `AI_PROVIDER=gemini` and no `GEMINI_API_KEY`, the server
 runs too, and extracts the text of the files; the AI routes then answer 503
 "AI is not configured on this server.".
+
+## The whole stack in Docker
+
+One command builds the API's image and starts everything in containers:
+Postgres, Redis, the migrations and the API. It needs only Docker and your
+`.env` (step 1 of [Run it locally](#run-it-locally)).
+
+```bash
+docker compose --profile app up
+```
+
+- The API listens on `http://localhost:3000`, as `go run ./cmd/api` does:
+  stop that one first, since both need port 3000. `GET /health` answers
+  once it is ready, and Swagger is at `/swagger/index.html`.
+- First `migrate` runs goose up once, and stops: `migrate-1 exited with
+  code 0`. The API starts only after that, once Postgres and Redis are
+  healthy too.
+- The API reads your `.env`, as `go run` does: the JWT secrets, your Gemini
+  key and the rest. So with a real `GEMINI_API_KEY`, the AI features use
+  Gemini here too; write `AI_PROVIDER=fake` in `.env` to work without it.
+  `docker-compose.yml` sets five settings itself, over `.env`:
+  `DATABASE_URL` and `REDIS_URL` name the `postgres` and `redis` containers
+  (inside a container, `localhost` is the container itself), `PORT` is 3000,
+  `UPLOAD_DIR` is `/data/uploads`, and `APP_ENV` is `development` unless
+  `.env` says otherwise.
+- It uses the same database as `go run` (the `pgdata` volume), and the same
+  upload folder: your `./uploads` is `/data/uploads` in the container.
+- Each start builds the two images again from your code. When nothing
+  changed, that takes a few seconds. `GET /health` shows the version "dev";
+  to name the build, set `VERSION` first:
+  `VERSION=$(git describe --tags --always) docker compose --profile app up`
+  (in PowerShell: `$env:VERSION = git describe --tags --always`).
+- Ctrl+C stops it, and the API shuts down cleanly: compose gives it up to 60
+  seconds (`stop_grace_period`), as its shutdown may need about 45. Then
+  remove the containers with `docker compose --profile app down`. Without
+  `--profile app`, `down` removes only Postgres and Redis, and leaves the
+  API running without its database.
+- In the background instead: `-d --wait` returns once the API is healthy,
+  and `docker compose logs -f api` shows its log.
+
+```bash
+make app-up      # start it in the background
+make down        # stop everything
+# without make:
+docker compose --profile app up -d --wait
+docker compose --profile app down
+```
+
+The images, from the `Dockerfile`:
+
+- `studya-api`, the API: about 19 MB compressed (the CONTENT SIZE of
+  `docker images`), 57 MB unpacked. It is built on distroless static: no
+  shell and no package manager, only CA certificates (for HTTPS to Gemini,
+  Brevo, Sentry and Google), time zones and the user `nonroot`. The binary
+  is static (`CGO_ENABLED=0`), without symbols and debug information (`-s
+  -w`), and without gin's MessagePack code (`-tags nomsgpack`): this API
+  reads only JSON and query strings.
+- It runs as user 65532 (`nonroot`), never as root. `docker-compose.yml`
+  also makes its files read-only (the API writes only in `/data/uploads`),
+  takes away every Linux capability, and forbids it to gain rights.
+- The image's `APP_ENV` is `production`: a container started without
+  settings makes every production check of the config. No setting and no
+  secret is in the image; `docker build` only sees `go.mod`, `go.sum`,
+  `cmd/`, `internal/` and `migrations/` (`.dockerignore`), so your `.env`
+  never gets into it.
+- Its health check runs `/studya healthcheck`, which asks `GET /health` on
+  `PORT`: every 2 seconds while the container starts, then every 30.
+  `docker compose ps` shows "healthy".
+- `studya-migrate`: goose v3.30.2, with its Postgres driver only, and the
+  files of `migrations/`; about 6 MB. It needs `GOOSE_DBSTRING`, the
+  database's URL.
+- On Linux, the upload folder must belong to the image's user before the
+  first start: `mkdir -p uploads && sudo chown 65532:65532 uploads`. On
+  Windows and macOS, Docker Desktop lets the container write there as it is.
+
+To build the images alone:
+
+```bash
+make image
+# without make:
+docker build --build-arg VERSION=$(git describe --tags --always) -t studya-api:local .
+docker build --target migrate -t studya-migrate:local .
+```
 
 ## Tests and checks
 
@@ -478,9 +563,9 @@ make migrate-cycle
 # without make:
 docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE IF EXISTS studya_migrate_cycle" -c "CREATE DATABASE studya_migrate_cycle"
 CYCLE_URL="postgres://study:study@localhost:5432/studya_migrate_cycle?sslmode=disable"
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" down-to 0
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" up
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" down-to 0
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" up
 docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE studya_migrate_cycle"
 ```
 

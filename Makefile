@@ -5,20 +5,37 @@
 -include .env
 export
 
-GOOSE_CMD = go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations
+# goose is pinned, like every tool here: the Dockerfile (GOOSE_VERSION) and CI
+# build the same version.
+GOOSE_VERSION = v3.30.2
+GOOSE_CMD = go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION) -dir migrations
 GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
 # sqlc runs in Docker so it works on Windows too. MSYS_NO_PATHCONV stops Git Bash
 # from turning /src into a Windows path (C:/Program Files/Git/src); elsewhere it does nothing.
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
+.PHONY: up down app-up image run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
 
-down:          ## stop Postgres + Redis
-	docker compose down
+# --profile app, so that the containers of app-up stop too: a plain
+# docker compose down leaves them running.
+down:          ## stop everything that up or app-up started
+	docker compose --profile app down
+
+# The whole stack in containers (docker-compose.yml): Postgres, Redis, the
+# migrations and the API at http://localhost:3000, with the version from git.
+# --wait returns once the API is healthy. docker compose logs -f api shows
+# its log.
+app-up:        ## build and start the whole stack in Docker (stop it with make down)
+	docker compose --profile app up -d --wait
+
+# The two images, as docker compose builds them (see the Dockerfile).
+image:         ## build the Docker images studya-api:local and studya-migrate:local
+	docker build --build-arg VERSION=$(VERSION) -t studya-api:local .
+	docker build --target migrate -t studya-migrate:local .
 
 run:           ## start the API
 	go run ./cmd/api
