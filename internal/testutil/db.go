@@ -1,10 +1,10 @@
 // Package testutil holds what the tests of every package share: the test
-// database (DB, Tx), factories that put rows in it (NewUser, NewWorkspace,
-// …), and helpers that send a request to a router and read its answer (Do,
-// MustOK, …).
+// database (DB, Tx) and factories that put rows in it (NewUser,
+// NewWorkspace, …), the test Redis (Redis), and helpers that send a request
+// to a router and read its answer (Do, MustOK, …).
 //
-// It imports only packages at the bottom of the app (db, response,
-// storage). The tests of a package are internal tests (package
+// It imports only packages at the bottom of the app (database, db,
+// response, storage). The tests of a package are internal tests (package
 // workspace, not workspace_test), and Go refuses an import cycle: if
 // testutil imported workspace, workspace's tests could not import testutil.
 // The real router is in package servertest, which imports every feature

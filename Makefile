@@ -80,8 +80,11 @@ test:          ## all tests; those against the database skip without it
 
 # A target-specific exported variable instead of `VAR=x cmd`, so it works in cmd.exe too.
 # -count=1: never reuse a cached pass, the database may have changed since.
+# TEST_REDIS_URL runs the few tests that need the real Redis (most use
+# miniredis); they use keys of their own, and delete them.
 test-db: export TEST_DATABASE_URL = $(DATABASE_URL)
-test-db:       ## all tests, plus those against the real database (needs make up + migrate-up)
+test-db: export TEST_REDIS_URL = $(REDIS_URL)
+test-db:       ## all tests, plus those against the real database and Redis (needs make up + migrate-up)
 	go test -count=1 ./...
 
 # The race detector needs cgo and a C compiler, which Windows often lacks: so
@@ -91,11 +94,14 @@ test-db:       ## all tests, plus those against the real database (needs make up
 GO_IMAGE ?= golang:1.27.5
 COMPOSE_NETWORK ?= studya_default
 RACE_DATABASE_URL ?= postgres://study:study@postgres:5432/study?sslmode=disable
+# The compose Redis's password: REDIS_PASSWORD, as in docker-compose.yml.
+REDIS_PASSWORD ?= devpassword
+RACE_REDIS_URL ?= redis://:$(REDIS_PASSWORD)@redis:6379/0
 
 test-race:     ## all tests with the race detector, in Docker (needs make up + migrate-up)
 	docker run --rm --network $(COMPOSE_NETWORK) -v "$(CURDIR):/src" -w /src \
 		-v studya-gomod:/go/pkg/mod -v studya-gobuild:/root/.cache/go-build \
-		-e TEST_DATABASE_URL="$(RACE_DATABASE_URL)" -e GEMINI_API_KEY= \
+		-e TEST_DATABASE_URL="$(RACE_DATABASE_URL)" -e TEST_REDIS_URL="$(RACE_REDIS_URL)" -e GEMINI_API_KEY= \
 		$(GO_IMAGE) go test -race -count=1 ./...
 
 # Each fuzz test runs on random input for FUZZTIME (make fuzz FUZZTIME=1m for
@@ -119,6 +125,7 @@ fuzz:          ## each fuzz test for FUZZTIME (default 10s)
 # test runs: code that only the router tests reach counts too. Open
 # coverage.html in a browser: each file, what ran in green, the rest in red.
 cover: export TEST_DATABASE_URL = $(DATABASE_URL)
+cover: export TEST_REDIS_URL = $(REDIS_URL)
 cover:         ## coverage of all tests: coverage.out and coverage.html (needs make up + migrate-up)
 	go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out -o coverage.html

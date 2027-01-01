@@ -1,0 +1,45 @@
+# Dependabot looks for newer versions every week, and opens a pull request
+# for them; CI checks each one like any other. Updates of one kind come
+# together in one pull request (groups), so that a week gives a few of them,
+# not dozens.
+version: 2
+updates:
+  # The Go modules of go.mod.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        update-types: [minor, patch]
+
+  # The actions of .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The images of the Dockerfile's FROM lines.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # A new Go minor (1.28) goes into go.mod, the Dockerfile and the
+      # Makefile's GO_IMAGE together, by hand. Patches (1.27.6) come here.
+      - dependency-name: golang
+        update-types: [version-update:semver-major, version-update:semver-minor]
+
+  # The images of docker-compose.yml.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # A new major of Postgres cannot open the pgdata volume of the old one:
+      # that needs a dump and a restore, by hand.
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]

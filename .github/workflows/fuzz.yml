@@ -1,0 +1,50 @@
+# Fuzzing: every fuzz test (make fuzz) gets 30 seconds of random input,
+# every Monday and by hand (Actions -> Fuzz -> Run workflow). GitHub runs a
+# schedule only on main, and turns it off after 60 days without any change
+# in the repository.
+#
+# A failing input is saved in its package's testdata/fuzz folder: this run
+# keeps the new ones as the artifact "fuzz-inputs". Download it, put its
+# folders in the repository, fix the bug, and commit them: go test then runs
+# them every time.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # -k: after a fuzz test fails, go on with the next ones, so that every
+      # one runs.
+      - name: make fuzz
+        run: make -k fuzz FUZZTIME=30s
+      - name: Collect the new failing inputs
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz-inputs"
+          git ls-files --others --exclude-standard -- '*/testdata/fuzz/*' | while read -r file; do
+            mkdir -p "$RUNNER_TEMP/fuzz-inputs/$(dirname "$file")"
+            cp "$file" "$RUNNER_TEMP/fuzz-inputs/$file"
+          done
+      - name: Keep the new failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-inputs
+          path: ${{ runner.temp }}/fuzz-inputs
+          if-no-files-found: ignore
