@@ -17,22 +17,27 @@ MIGRATE = go run ./cmd/migrate
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down app-up docker-build docker-size run build test test-db test-race fuzz cover lint vuln tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
+.PHONY: up down stack-up stack-down stack-logs docker-build docker-size run build test test-db test-race fuzz cover lint vuln tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
 
-up:            ## start Postgres + Redis
+up:            ## start Postgres + Redis, for make run
 	docker compose up -d
 
-# --profile app, so that the containers of app-up stop too: a plain
+# --profile app, so that the containers of stack-up stop too: a plain
 # docker compose down leaves them running.
-down:          ## stop everything that up or app-up started
+down:          ## stop everything that up or stack-up started (as stack-down)
 	docker compose --profile app down
 
 # The whole stack in containers (docker-compose.yml): Postgres, Redis, the
-# migrations and the API at http://localhost:3000, with the version from git.
-# --wait returns once the API is healthy. docker compose logs -f api shows
-# its log.
-app-up:        ## build and start the whole stack in Docker (stop it with make down)
-	docker compose --profile app up -d --wait
+# migrations and the API at http://localhost:3000, built from your code with
+# the version from git. --wait returns once the API is healthy.
+stack-up:      ## build and start the whole stack in Docker
+	docker compose --profile app up -d --build --wait
+
+stack-down:    ## stop the whole stack, and remove its containers
+	docker compose --profile app down
+
+stack-logs:    ## follow the logs of the whole stack (Ctrl+C stops following)
+	docker compose --profile app logs -f
 
 run:           ## start the API
 	go run ./cmd/api

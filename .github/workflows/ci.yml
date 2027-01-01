@@ -69,8 +69,8 @@ jobs:
       # real one).
       - name: Start Postgres
         run: docker compose up -d --wait postgres
-      - name: Migrations up, down to 0 and up again
-        run: make migrate-cycle
+      # cmd/migrate. Its tests also run every migration up, down to 0 and up
+      # again, on a database of their own.
       - name: Migrations
         run: make migrate-up
       # Linux has the C compiler that the race detector needs. As make test-db
@@ -121,46 +121,38 @@ jobs:
       - name: Version
         run: echo "VERSION=$(git describe --tags --always)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
-      # load: the images go into this machine's Docker, for the checks below.
+      # load: the image goes into this machine's Docker, for the checks below.
       # The GitHub Actions cache keeps the layers for the next run.
-      - name: Build studya-api
+      - name: Build studya
         uses: docker/build-push-action@v7
         with:
           context: .
-          build-args: VERSION=${{ env.VERSION }}
-          tags: studya-api:local
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+          tags: studya:local
           load: true
-          cache-from: type=gha,scope=api
-          cache-to: type=gha,mode=max,scope=api
-      - name: Build studya-migrate
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          target: migrate
-          tags: studya-migrate:local
-          load: true
-          cache-from: type=gha,scope=migrate
-          cache-to: type=gha,mode=max,scope=migrate
+          cache-from: type=gha,scope=studya
+          cache-to: type=gha,mode=max,scope=studya
       # Compressed is what a registry stores and a pull downloads (CONTENT
       # SIZE in docker images); the budget is 40 MB. Unpacked is the files.
-      - name: Size of studya-api
+      - name: Size of the image
         run: |
-          container=$(docker create studya-api:local)
+          container=$(docker create studya:local)
           unpacked=$(docker export "$container" | wc -c)
           compressed=$(docker export "$container" | gzip -c | wc -c)
           docker rm "$container" >/dev/null
-          line="studya-api: $((compressed / 1000000)) MB compressed, $((unpacked / 1000000)) MB unpacked"
+          line="studya: $((compressed / 1000000)) MB compressed, $((unpacked / 1000000)) MB unpacked"
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
           if [ "$compressed" -gt 40000000 ]; then
-            echo "studya-api is over 40 MB compressed"
+            echo "the image is over 40 MB compressed"
             exit 1
           fi
-      - name: studya-api runs as nonroot
-        run: test "$(docker image inspect -f '{{.Config.User}}' studya-api:local)" = "65532:65532"
+      - name: The image runs as nonroot
+        run: test "$(docker image inspect -f '{{.Config.User}}' studya:local)" = "65532:65532"
       # The API reads .env (docker-compose.yml): JWT secrets made for this run
-      # only, and the fake AI, so no key is needed. The upload folder must
-      # belong to the image's user on Linux (see the README).
+      # only, and the fake AI, so no key is needed.
       - name: Start the whole stack
         run: |
           {
@@ -168,8 +160,6 @@ jobs:
             echo "JWT_REFRESH_SECRET=$(openssl rand -base64 48)"
             echo "AI_PROVIDER=fake"
           } > .env
-          mkdir -p uploads
-          sudo chown 65532:65532 uploads
           docker compose --profile app up -d --no-build --wait --wait-timeout 120
       - name: Check the stack
         run: bash .github/scripts/check-stack.sh http://localhost:3000
