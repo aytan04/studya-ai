@@ -15,7 +15,7 @@ GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down app-up image run build test test-db test-race fuzz cover lint tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
+.PHONY: up down app-up image run build test test-db test-race fuzz cover lint vuln tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -112,6 +112,14 @@ GOLANGCI = go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
 lint:          ## the linters of .golangci.yml
 	$(GOLANGCI) run ./...
+
+# govulncheck knows the published vulnerabilities of Go and of every module,
+# and fails when this code calls (or may call) one of the vulnerable
+# functions. The fix is usually a newer version of the module it names.
+GOVULNCHECK = go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+vuln:          ## known vulnerabilities in the modules and in Go itself
+	$(GOVULNCHECK) ./...
 
 tidy:
 	go mod tidy

@@ -195,7 +195,9 @@ What works now:
   `SENTRY_TRACES_SAMPLE_RATE` (0 by default) is the share of requests that
   Sentry also measures for performance.
 - A Docker image of about 19 MB, and the whole stack in containers with one
-  command: see [The whole stack in Docker](#the-whole-stack-in-docker).
+  command: see [The whole stack in Docker](#the-whole-stack-in-docker). CI on
+  GitHub checks every push and pull request: see [CI on
+  GitHub](#ci-on-github).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
@@ -551,6 +553,20 @@ make lint
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 ```
 
+### Vulnerabilities
+
+`make vuln` runs govulncheck. It knows the published vulnerabilities of Go
+and of every module, and fails when this code calls, or may call, a
+vulnerable function: the fix is usually a newer version of the module it
+names (`go get <module>@<version>`, then `go mod tidy`). A new vulnerability
+can make it fail one day without any change of ours.
+
+```bash
+make vuln
+# without make:
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+```
+
 ### Migrations up and down
 
 `make migrate-cycle` runs the migrations up, down to 0 and up again, on a
@@ -592,6 +608,36 @@ go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -g cmd/api/main.go -d ./ -o 
 git diff --exit-code -- internal/docs
 git status --short -- internal/docs   # must print nothing
 ```
+
+### CI on GitHub
+
+`.github/workflows/ci.yml` runs on every push to `main`, on every pull
+request, and by hand (Actions → CI → Run workflow). Its five jobs run at the
+same time, and each one must pass:
+
+| Job | What it checks | The same on your machine |
+|---|---|---|
+| lint | golangci-lint, gofmt, and that `go.mod` and `go.sum` are tidy | `make lint`; `gofmt -l .` prints nothing; `go mod tidy -diff` |
+| test | the migrations up, down to 0 and up again; then every test, with the race detector, on Postgres | `make migrate-cycle`, `make test-race` |
+| generated | `internal/db` and `internal/docs` are what sqlc and swag make | `make sqlc-check`, `make swagger-check` |
+| vuln | govulncheck | `make vuln` |
+| image | builds both images; fails when `studya-api` is over 40 MB compressed or does not run as `nonroot`; starts the whole stack and runs `.github/scripts/check-stack.sh` | `make app-up` |
+
+- The test job starts the Postgres of `docker-compose.yml`, the same as
+  yours. No test needs a real Redis (they use miniredis); the image job
+  uses the real one.
+- `check-stack.sh` uses the API as a user would: `GET /health` (with the
+  build's version), sign up, a new workspace, a text file upload, and then
+  its text, once extracted. It needs curl and jq.
+- CI needs no secret: the image job makes its own JWT secrets, and uses
+  `AI_PROVIDER=fake`. The jobs' token can only read the repository, and the
+  images are built, never pushed.
+- The actions are pinned to their major versions (`actions/checkout@v7`,
+  `actions/setup-go@v7`, `golangci/golangci-lint-action@v10`,
+  `docker/setup-buildx-action@v4`, `docker/build-push-action@v7`), and the
+  tools to exact ones. A new Go version goes in three places: the `go` line
+  of `go.mod`, `GO_IMAGE` in the `Dockerfile`, and `GO_IMAGE` in the
+  `Makefile`.
 
 ## Writing tests
 

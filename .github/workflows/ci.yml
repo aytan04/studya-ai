@@ -1,0 +1,180 @@
+# CI: on every push to main, on every pull request, and by hand (Actions ->
+# CI -> Run workflow). The five jobs run at the same time, and each one must
+# pass. The README ("CI on GitHub") says how to run each check on your
+# machine.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The jobs' token can only read the repository: nothing is pushed anywhere.
+permissions:
+  contents: read
+
+# A new push stops the run that is still going for the same branch or pull
+# request.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # install-mode goinstall builds golangci-lint with the Go of go.mod:
+      # the release binary of v2.16.0 is built with Go 1.27.4, and it refuses
+      # a module of go 1.27.5. Keep the version the same as GOLANGCI in the
+      # Makefile.
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "These files need gofmt -w:"
+            echo "$files"
+            exit 1
+          fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      DATABASE_URL: postgres://study:study@localhost:5432/study?sslmode=disable
+      TEST_DATABASE_URL: postgres://study:study@localhost:5432/study?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # The Postgres of docker-compose.yml, the same as on your machine. No
+      # test needs a real Redis: they use miniredis (the image job uses the
+      # real one).
+      - name: Start Postgres
+        run: docker compose up -d --wait postgres
+      - name: Migrations up, down to 0 and up again
+        run: make migrate-cycle
+      - name: Migrations
+        run: make migrate-up
+      # Linux has the C compiler that the race detector needs. As make test-db
+      # does, the tests get no Gemini key and no Sentry DSN.
+      - name: Tests, with the race detector
+        env:
+          GEMINI_API_KEY: ""
+          RUN_GEMINI_TESTS: ""
+          SENTRY_DSN: ""
+        run: go test -race -count=1 ./...
+
+  generated:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: internal/db is what sqlc makes
+        run: make sqlc-check
+      - name: internal/docs is what swag makes
+        run: make swagger-check
+
+  vuln:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: govulncheck
+        run: make vuln
+
+  image:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the history and the tags, for git describe
+      - name: Version
+        run: echo "VERSION=$(git describe --tags --always)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      # load: the images go into this machine's Docker, for the checks below.
+      # The GitHub Actions cache keeps the layers for the next run.
+      - name: Build studya-api
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: VERSION=${{ env.VERSION }}
+          tags: studya-api:local
+          load: true
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - name: Build studya-migrate
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: migrate
+          tags: studya-migrate:local
+          load: true
+          cache-from: type=gha,scope=migrate
+          cache-to: type=gha,mode=max,scope=migrate
+      # Compressed is what a registry stores and a pull downloads (CONTENT
+      # SIZE in docker images); the budget is 40 MB. Unpacked is the files.
+      - name: Size of studya-api
+        run: |
+          container=$(docker create studya-api:local)
+          unpacked=$(docker export "$container" | wc -c)
+          compressed=$(docker export "$container" | gzip -c | wc -c)
+          docker rm "$container" >/dev/null
+          line="studya-api: $((compressed / 1000000)) MB compressed, $((unpacked / 1000000)) MB unpacked"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$compressed" -gt 40000000 ]; then
+            echo "studya-api is over 40 MB compressed"
+            exit 1
+          fi
+      - name: studya-api runs as nonroot
+        run: test "$(docker image inspect -f '{{.Config.User}}' studya-api:local)" = "65532:65532"
+      # The API reads .env (docker-compose.yml): JWT secrets made for this run
+      # only, and the fake AI, so no key is needed. The upload folder must
+      # belong to the image's user on Linux (see the README).
+      - name: Start the whole stack
+        run: |
+          {
+            echo "JWT_ACCESS_SECRET=$(openssl rand -base64 48)"
+            echo "JWT_REFRESH_SECRET=$(openssl rand -base64 48)"
+            echo "AI_PROVIDER=fake"
+          } > .env
+          mkdir -p uploads
+          sudo chown 65532:65532 uploads
+          docker compose --profile app up -d --no-build --wait --wait-timeout 120
+      - name: Check the stack
+        run: bash .github/scripts/check-stack.sh http://localhost:3000
+      - name: Logs of the stack
+        if: always()
+        run: docker compose --profile app logs --no-color
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile app down -v
