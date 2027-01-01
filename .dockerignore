@@ -1,6 +1,7 @@
-# docker build may read only what the Dockerfile copies. Everything else
-# stays out: .env and its secrets, .git, the .exe files, uploads/, bin/,
-# coverage files.
+# docker build may read only what the Dockerfile copies: go.mod, go.sum,
+# cmd/, internal/ and migrations/. Everything else stays out: .git, .env and
+# .env.example, uploads/, bin/, coverage files and *.out, .idea/, .vscode/,
+# node_modules/, built docs, and the .exe files of go build on Windows.
 *
 !go.mod
 !go.sum

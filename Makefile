@@ -17,7 +17,7 @@ MIGRATE = go run ./cmd/migrate
 export MSYS_NO_PATHCONV = 1
 SQLC = docker run --rm -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.29.0
 
-.PHONY: up down app-up image run build test test-db test-race fuzz cover lint vuln tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
+.PHONY: up down app-up docker-build docker-size run build test test-db test-race fuzz cover lint vuln tidy migrate-up migrate-down migrate-status migrate-new migrate-cycle sqlc sqlc-check swagger swagger-check
 
 up:            ## start Postgres + Redis
 	docker compose up -d
@@ -34,11 +34,6 @@ down:          ## stop everything that up or app-up started
 app-up:        ## build and start the whole stack in Docker (stop it with make down)
 	docker compose --profile app up -d --wait
 
-# The two images, as docker compose builds them (see the Dockerfile).
-image:         ## build the Docker images studya-api:local and studya-migrate:local
-	docker build --build-arg VERSION=$(VERSION) -t studya-api:local .
-	docker build --target migrate -t studya-migrate:local .
-
 run:           ## start the API
 	go run ./cmd/api
 
@@ -46,6 +41,23 @@ run:           ## start the API
 # ("dev" without git). GET /health shows it, and Sentry and Swagger name the
 # build with it. Give one by hand with: make build VERSION=v1.2.0
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+# The commit, for the Docker image's label org.opencontainers.image.revision.
+REVISION ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
+IMAGE ?= studya:local
+
+docker-build:  ## build the Docker image studya:local (the API, migrate, healthcheck)
+	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) -t $(IMAGE) .
+
+# Compressed is what a registry keeps and a pull downloads: the budget of 40
+# MB is for it (CI checks it too). Unpacked is the image's files. (docker
+# images shows both too, as CONTENT SIZE and DISK USAGE; DISK USAGE also
+# counts the compressed layers.)
+docker-size:   ## the size of the Docker image, compressed and unpacked
+	@container=$$(docker create $(IMAGE)) && \
+	unpacked=$$(docker export $$container | wc -c) && \
+	compressed=$$(docker export $$container | gzip -c | wc -c) && \
+	docker rm $$container >/dev/null && \
+	echo "$(IMAGE): $$((compressed / 1000000)) MB compressed (at most 40 MB), $$((unpacked / 1000000)) MB unpacked"
 
 build:         ## build bin/study, with the version from git
 	go build -ldflags "-X main.version=$(VERSION)" -o bin/study ./cmd/api
