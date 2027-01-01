@@ -1,15 +1,17 @@
-# Load .env so DATABASE_URL is available to goose. A variable that .env sets
+# Load .env so DATABASE_URL is available to the targets. A variable that .env sets
 # wins over one set before make in the shell: APP_ENV=production make run
 # still gets the APP_ENV of .env. Put it after the target instead:
 # make run APP_ENV=production.
 -include .env
 export
 
-# goose is pinned, like every tool here: the Dockerfile (GOOSE_VERSION) and CI
-# build the same version.
+# The migrations run with cmd/migrate, which has them inside (package
+# migrations) and uses goose as a library: see migrate-up below. The goose
+# tool itself, pinned like every tool here, is only for migrate-new and
+# migrate-cycle.
 GOOSE_VERSION = v3.30.2
 GOOSE_CMD = go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION) -dir migrations
-GOOSE = $(GOOSE_CMD) postgres "$(DATABASE_URL)"
+MIGRATE = go run ./cmd/migrate
 # sqlc runs in Docker so it works on Windows too. MSYS_NO_PATHCONV stops Git Bash
 # from turning /src into a Windows path (C:/Program Files/Git/src); elsewhere it does nothing.
 export MSYS_NO_PATHCONV = 1
@@ -124,14 +126,16 @@ vuln:          ## known vulnerabilities in the modules and in Go itself
 tidy:
 	go mod tidy
 
-migrate-up:
-	$(GOOSE) up
+# cmd/migrate reads DATABASE_URL (.env). It holds a Postgres advisory lock
+# while it works, so two at once take turns.
+migrate-up:    ## run the migrations that the database does not have yet
+	$(MIGRATE) up
 
-migrate-down:
-	$(GOOSE) down
+migrate-down:  ## roll back the last migration (one step)
+	$(MIGRATE) down
 
-migrate-status:
-	$(GOOSE) status
+migrate-status: ## list the migrations: applied, or pending
+	$(MIGRATE) status
 
 migrate-new:   ## usage: make migrate-new name=create_workspaces
 	$(GOOSE_CMD) create $(name) sql
