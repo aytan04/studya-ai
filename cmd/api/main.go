@@ -59,6 +59,12 @@ var version = "dev"
 //	@name						Authorization
 //	@description				Type: Bearer <access token>
 func main() {
+	// `studya healthcheck`: the Docker image's health check (healthcheck.go).
+	// It reads PORT as the server does, .env included.
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		_ = godotenv.Load()
+		os.Exit(healthcheck(healthURL(os.Getenv("PORT")), healthcheckTimeout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		slog.Error("server stopped with error", "error", err)
 		os.Exit(1)
