@@ -1,13 +1,14 @@
-# CI: on every push to main, on every pull request, and by hand (Actions ->
-# CI -> Run workflow). The five jobs run at the same time, and each one must
-# pass. The README ("CI on GitHub") says how to run each check on your
-# machine.
+# CI: on every push, to any branch, and by hand. The five jobs run at the
+# same time, and each one must pass. The README ("CI on GitHub") says how to
+# run each check on your machine.
 name: CI
 
 on:
+  # A branch gets its checks as soon as it is pushed, before its pull
+  # request; the pull request then shows them.
   push:
-    branches: [main]
-  pull_request:
+  # Actions -> CI -> Run workflow (GitHub offers it once this file is in
+  # main).
   workflow_dispatch:
 
 # The jobs' token can only read the repository: nothing is pushed anywhere.

@@ -196,7 +196,7 @@ What works now:
   Sentry also measures for performance.
 - A Docker image of about 19 MB, and the whole stack in containers with one
   command: see [The whole stack in Docker](#the-whole-stack-in-docker). CI on
-  GitHub checks every push and pull request: see [CI on
+  GitHub checks every push: see [CI on
   GitHub](#ci-on-github).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
@@ -611,8 +611,9 @@ git status --short -- internal/docs   # must print nothing
 
 ### CI on GitHub
 
-`.github/workflows/ci.yml` runs on every push to `main`, on every pull
-request, and by hand (Actions → CI → Run workflow). Its five jobs run at the
+`.github/workflows/ci.yml` runs on every push, to any branch, and by hand
+(Actions → CI → Run workflow). So a branch is checked as soon as it is
+pushed, and its pull request shows the result. Its five jobs run at the
 same time, and each one must pass:
 
 | Job | What it checks | The same on your machine |
