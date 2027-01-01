@@ -1,0 +1,257 @@
+# CI: on every push to main, on every pull request, and by hand. The jobs
+# lint, test, generated and security run at the same time; docker runs once
+# they have all passed, and on main it publishes the image to ghcr.io. The
+# README ("What CI checks") says how to run each check on your machine.
+#
+# The actions are pinned to their major versions (@v7) to keep this file
+# readable. For the most safety, pin each one to a full commit SHA instead
+# (uses: actions/checkout@<the 40 characters of the commit> # v7.0.1): a
+# tag can be moved to other code, a commit cannot. Trivy does not run as an
+# action here, but as its Docker image pinned by digest: the tags of
+# aquasecurity/trivy-action were moved to code that stole secrets in March
+# 2026.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The jobs' token can only read the repository. Only docker gets more: it
+# pushes the image.
+permissions:
+  contents: read
+
+# A new push stops the older run of the same branch or pull request. On main
+# every run goes to the end, so that every commit of main gets its image.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The Go version of go.mod; the modules and the build cache are
+      # cached between runs.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # golangci-lint with .golangci.yml. install-mode goinstall builds it
+      # with the Go of go.mod: the release binary of v2.16.0 is built with
+      # Go 1.27.4, and it refuses a module of go 1.27.5. Keep the version
+      # the same as GOLANGCI in the Makefile.
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "These files need gofmt -w:"
+            echo "$files"
+            exit 1
+          fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    # A Postgres and a Redis for this job only: the same major versions as
+    # docker-compose.yml. A service container takes no command, so this
+    # Redis has no password; it lives only inside the job.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: study
+          POSTGRES_PASSWORD: study
+          POSTGRES_DB: study
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U study -d study"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    # No GEMINI_API_KEY: the tests that call Gemini skip themselves.
+    env:
+      DATABASE_URL: postgres://study:study@localhost:5432/study?sslmode=disable
+      TEST_DATABASE_URL: postgres://study:study@localhost:5432/study?sslmode=disable
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go mod download
+        run: go mod download
+      - name: Migrations
+        run: go run ./cmd/migrate up
+      - name: go vet
+        run: go vet ./...
+      # -race: Linux has the C compiler that the race detector needs.
+      # -count=1: never a cached pass, as with make test-db.
+      - name: Tests, with the race detector and coverage
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: Keep the coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 14
+
+  generated:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # sqlc diff (sqlc/sqlc:1.29.0 in Docker) fails when internal/db is
+      # not what sqlc makes from migrations/ and queries/, a new file
+      # included; git diff would not see a new file.
+      - name: internal/db is what sqlc makes
+        run: make sqlc-check
+      - name: internal/docs is what swag makes
+        run: make swagger-check
+
+  security:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: govulncheck
+        run: make vuln
+
+  docker:
+    needs: [lint, test, generated, security]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    # packages: write is for the push to ghcr.io (on main only).
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/studya
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the history and the tags, for git describe
+      - name: Version
+        run: |
+          echo "VERSION=$(git describe --tags --always)" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      # load: the image goes into this machine's Docker, for the checks
+      # below. The GitHub Actions cache keeps the layers for the next run.
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+          tags: studya:local
+          load: true
+          cache-from: type=gha,scope=studya
+          cache-to: type=gha,mode=max,scope=studya
+      # Compressed is what a registry stores and a pull downloads (CONTENT
+      # SIZE in docker images); the budget is 40 MB. Unpacked is the files.
+      - name: Size of the image
+        run: |
+          container=$(docker create studya:local)
+          unpacked=$(docker export "$container" | wc -c)
+          compressed=$(docker export "$container" | gzip -c | wc -c)
+          docker rm "$container" >/dev/null
+          line="studya: $((compressed / 1000000)) MB compressed, $((unpacked / 1000000)) MB unpacked"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$compressed" -gt 40000000 ]; then
+            echo "the image is over 40 MB compressed"
+            exit 1
+          fi
+      - name: The image runs as nonroot
+        run: test "$(docker image inspect -f '{{.Config.User}}' studya:local)" = "65532:65532"
+      # Trivy, from its image pinned by digest, on a saved copy of ours: it
+      # gets neither the Docker socket nor a token. It fails on a CRITICAL
+      # or HIGH vulnerability that has a fix.
+      - name: Trivy
+        run: |
+          docker save studya:local -o "$RUNNER_TEMP/studya.tar"
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /scan/studya.tar --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --no-progress
+      # The whole stack, as docker compose --profile app up starts it: the
+      # API reads .env (docker-compose.yml), here with JWT secrets made for
+      # this run only and the fake AI, so no key is needed.
+      - name: Start the whole stack
+        run: |
+          {
+            echo "JWT_ACCESS_SECRET=$(openssl rand -base64 48)"
+            echo "JWT_REFRESH_SECRET=$(openssl rand -base64 48)"
+            echo "AI_PROVIDER=fake"
+          } > .env
+          docker compose --profile app up -d --no-build --wait --wait-timeout 120
+      - name: Check the stack
+        run: bash .github/scripts/check-stack.sh http://localhost:3000
+      - name: Logs of the stack
+        if: always()
+        run: docker compose --profile app logs --no-color
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile app down -v
+      # On main only: the image goes to ghcr.io as sha-<7 characters of the
+      # commit> and latest. The build comes from the cache, so it is the
+      # image checked above. Pull requests only build and check it.
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ env.SHORT_SHA }}
+            ${{ env.IMAGE }}:latest
+          push: true
+          cache-from: type=gha,scope=studya

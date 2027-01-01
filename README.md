@@ -1,5 +1,7 @@
 # Studya API
 
+[![CI](https://github.com/aytan04/studya-ai/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aytan04/studya-ai/actions/workflows/ci.yml)
+
 Studya is a study app. Users keep their study material in shared workspaces,
 and the app uses AI to make questions, quizzes and flashcards from it.
 This repository is the backend: a REST API in Go. The Nextudy frontend calls
@@ -194,15 +196,104 @@ What works now:
   and so is every email address and JWT in an error's text.
   `SENTRY_TRACES_SAMPLE_RATE` (0 by default) is the share of requests that
   Sentry also measures for performance.
+- A Docker image of about 25 MB, which CI publishes as
+  `ghcr.io/aytan04/studya`, and the whole stack in containers with one
+  command: see [Run everything with Docker](#run-everything-with-docker) and
+  [The image](#the-image). CI checks every push to `main` and every pull
+  request: see [What CI checks](#what-ci-checks).
 
 Built with [Gin](https://gin-gonic.com), PostgreSQL ([pgx](https://github.com/jackc/pgx)
 and [sqlc](https://sqlc.dev)), Redis (rate limits and revoked tokens) and
 [goose](https://github.com/pressly/goose) for the migrations.
 
-## Run it locally
+## Run everything with Docker
 
-You need Go 1.27 or newer and Docker. The commands are for Git Bash, Linux or
-macOS. `make` needs GNU make; each step also shows the command without it.
+The whole stack in containers, with one command: Postgres, Redis, the
+migrations and the API. You need only Docker (and GNU make for `make`; each
+step also shows the command without it).
+
+1. Make your settings file, and put two random strings in
+   `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`: the API does not start
+   without them (the comments in the file say how to make them).
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Build the image and start everything. The first time takes a few
+   minutes, as Docker downloads the base images and compiles the code;
+   after that, about a minute, or seconds when nothing changed. `--wait`
+   returns once the API is healthy.
+
+   ```bash
+   make stack-up
+   # without make:
+   docker compose --profile app up -d --build --wait
+   ```
+
+3. Open `http://localhost:3000/swagger/index.html`: the docs of every
+   route, where you can try them (see [API docs (Swagger)](#api-docs-swagger)).
+
+What runs, and how:
+
+- The API listens on `http://localhost:3000`, as `go run ./cmd/api` does:
+  stop that one first, since both need port 3000. `docker compose ps` shows
+  it "healthy" once `GET /health` answers.
+- First the `migrate` service runs `/app/migrate up` once, and stops:
+  `migrate-1 exited with code 0`. The API starts only after that, once
+  Redis is healthy too.
+- The API reads your `.env`, as `go run` does: the JWT secrets, your Gemini
+  key and the rest. So with a real `GEMINI_API_KEY`, the AI features use
+  Gemini here too; write `AI_PROVIDER=fake` in `.env` to work without it.
+  `docker-compose.yml` sets five settings itself, over `.env`:
+  `DATABASE_URL` and `REDIS_URL` name the `postgres` and `redis` containers
+  (inside a container, `localhost` is the container itself), `PORT` is 3000,
+  `UPLOAD_DIR` is `/data/uploads`, and `APP_ENV` is `development` unless
+  `.env` says otherwise.
+- Redis asks for a password: `REDIS_PASSWORD` of `.env` (`devpassword`
+  when it is not set).
+- It uses the same database as `go run` (the `pgdata` volume). The uploaded
+  files go to a volume of their own, `uploads`: the files that `go run`
+  saved in `./uploads` are not in it, so the container cannot open those.
+  Both volumes stay when the containers stop or restart.
+- `make stack-up` builds the image from your code each time, and names it
+  with the version from git, which `GET /health` shows. Plain `docker
+  compose --profile app up` builds it too, as version "dev".
+- `make stack-logs` follows the logs, and `make stack-down` stops
+  everything and removes the containers. The API then shuts down cleanly:
+  compose gives it up to 60 seconds (`stop_grace_period`), as its shutdown
+  may need about 45.
+
+```bash
+make stack-logs
+make stack-down
+# without make:
+docker compose --profile app logs -f
+docker compose --profile app down
+```
+
+Without `--profile app`, `docker compose down` removes only Postgres and
+Redis, and leaves the API running without its database: `make down` stops
+everything too. `docker compose --profile app down -v` also deletes the
+volumes: your database and your uploaded files. To try the stack from an
+empty state and keep them, give the empty one another project name. It
+needs the same ports, so stop yours first:
+
+```bash
+docker compose --profile app down
+docker compose -p studya-empty --profile app up -d --build --wait
+# try it; then delete it, with its volumes, and start yours again:
+docker compose -p studya-empty --profile app down -v
+docker compose --profile app up -d --wait
+```
+
+## Run for development
+
+To work on the code: Postgres and Redis run in Docker, and the API runs on
+your machine with `go run`. In short: `make up`, `make migrate-up`, `make
+run`. You need Go 1.27 or newer and Docker. The commands are for Git Bash,
+Linux or macOS. `make` needs GNU make; each step also shows the command
+without it.
 
 1. Make your settings file, then put two random strings in
    `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` (the comments in it say how).
@@ -232,7 +323,9 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    go run ./cmd/sentrycheck
    ```
 
-2. Start Postgres and Redis.
+2. Start Postgres and Redis. Redis asks for a password: `REDIS_PASSWORD`,
+   `devpassword` unless your shell or `.env` sets another; the `REDIS_URL`
+   of `.env.example` has it (`redis://:devpassword@localhost:6379/0`).
 
    ```bash
    make up
@@ -240,13 +333,14 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    docker compose up -d
    ```
 
-3. Create the tables.
+3. Create the tables. `cmd/migrate` has the migrations inside it (package
+   `migrations`), reads `DATABASE_URL` from `.env`, and knows `up`, `down`
+   (one step back), `status` and `version`.
 
    ```bash
    make migrate-up
-   # without make: load .env into the shell, then run goose
-   set -a; . ./.env; set +a
-   go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$DATABASE_URL" up
+   # without make:
+   go run ./cmd/migrate up
    ```
 
 4. Generate the database code, only after you change `queries/` or
@@ -294,6 +388,81 @@ macOS. `make` needs GNU make; each step also shows the command without it.
    # without make:
    GEMINI_API_KEY= SENTRY_DSN= go test ./...
    ```
+
+## The image
+
+CI builds the image on every pull request and every push to `main`, and on
+`main` it publishes it to the GitHub Container Registry:
+`ghcr.io/aytan04/studya`, tagged `latest` and `sha-` with the first 7
+characters of the commit. On GitHub it is under the profile's Packages.
+
+```bash
+docker pull ghcr.io/aytan04/studya:latest
+```
+
+GitHub makes a new package private. If the pull asks you to log in, make
+the package public (its page → Package settings → Change visibility), or
+log in first with a personal access token that may read packages
+(`read:packages`): `docker login ghcr.io -u <your GitHub name>`.
+
+What is in it:
+
+- Three programs in `/app`: `/app/studya`, the API, which the image
+  starts; `/app/migrate`, the migrations (`cmd/migrate`: `up`, `down`,
+  `status`, `version`); and `/app/healthcheck` (`cmd/healthcheck`), the
+  image's health check, which asks `GET /health` on `PORT` and gives up
+  after 3 seconds. Docker runs it every 2 seconds while the container
+  starts, then every 30.
+- About 25 MB compressed (what a pull downloads: the CONTENT SIZE of
+  `docker images`), 73 MB unpacked. It is built on distroless static: no
+  shell and no package manager, only CA certificates (for HTTPS to Gemini,
+  Brevo, Sentry and Google), time zones and the user `nonroot`. The
+  programs are static (`CGO_ENABLED=0`), without symbols and debug
+  information (`-s -w`), and the API is without gin's MessagePack code
+  (`-tags nomsgpack`): it reads only JSON and query strings.
+- Everything the programs need is inside them: the migrations (package
+  `migrations`, `go:embed`), the PDF fonts and the email templates. The
+  image needs no file of the repository.
+- It runs as user 65532 (`nonroot`), never as root. The programs and `/app`
+  belong to root, so that user cannot change them; only `/data` is its own.
+- No setting and no secret is in it: `docker build` only sees `go.mod`,
+  `go.sum`, `cmd/`, `internal/` and `migrations/` (`.dockerignore`). Its
+  labels name the repository, the version and the commit
+  (`org.opencontainers.image.source`, `.version`, `.revision`).
+
+The settings come from the environment (`.env.example` says what each one
+is). The image's `APP_ENV` is `production`, so the server does not start
+without these:
+
+- `DATABASE_URL` and `REDIS_URL`;
+- `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`: two different random
+  strings of at least 32 characters;
+- `ALLOWED_ORIGINS`: where the frontend runs, each one `https://…`;
+- `BREVO_API_KEY`, `MAIL_FROM_EMAIL` and `CONTACT_TO_EMAIL`;
+- `GOOGLE_CLIENT_ID` and `GEMINI_API_KEY`.
+
+Set `FRONTEND_URL` too (the links in the emails point there), and, as they
+fit, `TRUSTED_PROXIES` (behind a proxy: or every user gets the proxy's IP),
+`SENTRY_DSN` and `COOKIE_DOMAIN`. `UPLOAD_DIR` is `/data/uploads`: mount a
+volume there, or the files go with the container.
+
+Run the migrations first, then the API:
+
+```bash
+docker run --rm -e DATABASE_URL="postgres://…" --entrypoint /app/migrate ghcr.io/aytan04/studya:latest up
+docker run -d --name studya -p 3000:3000 --env-file production.env --read-only \
+  -v studya-uploads:/data/uploads ghcr.io/aytan04/studya:latest
+```
+
+To build the image yourself, and to see its size:
+
+```bash
+make docker-build
+make docker-size
+# without make:
+docker build --build-arg VERSION=$(git describe --tags --always) --build-arg REVISION=$(git rev-parse HEAD) -t studya:local .
+docker image ls studya:local
+```
 
 ## API docs (Swagger)
 
@@ -357,7 +526,7 @@ runs too, and extracts the text of the files; the AI routes then answer 503
 
 Each check has a make target, and the command to run without make (in Git
 Bash, from the repo folder). The ones that need the database need steps 2
-and 3 of [Run it locally](#run-it-locally) first; for their commands without
+and 3 of [Run for development](#run-for-development) first; for their commands without
 make, load `.env` into the shell once: `set -a; . ./.env; set +a`.
 
 make reads `.env`, and a variable set there wins over one that you type
@@ -367,18 +536,25 @@ of `.env`. Write the variable after the target instead:
 
 ### Tests
 
-`make test` runs every test; the ones that need the database skip. `make
-test-db` runs them all, on the database. Both empty `GEMINI_API_KEY` and
+`make test` runs every test; the ones that need the database or the real
+Redis skip. `make test-db` runs them all, on the database
+(`TEST_DATABASE_URL`, which it sets to `DATABASE_URL`) and on Redis
+(`TEST_REDIS_URL`, set to `REDIS_URL`). Both empty `GEMINI_API_KEY` and
 `SENTRY_DSN`, so no test calls the real Gemini API or can send to your Sentry
-project. The tests roll back or delete the rows they make, so they leave your
-data alone.
+project. The tests roll back or delete the rows they make, and delete the
+Redis keys they make, so they leave your data alone.
+
+Most tests use miniredis, a Redis inside the test. Five use the real one, for
+what only it can show, its commands and Lua scripts as Redis runs them: the
+rate limiter, the token blocklist, the reset links, the AI lock and the
+WebSocket tickets (`go test -run OnRealRedis ./...`).
 
 ```bash
 make test
 make test-db
 # without make:
 GEMINI_API_KEY= SENTRY_DSN= go test ./...
-TEST_DATABASE_URL="$DATABASE_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 ./...
+TEST_DATABASE_URL="$DATABASE_URL" TEST_REDIS_URL="$REDIS_URL" GEMINI_API_KEY= SENTRY_DSN= go test -count=1 ./...
 ```
 
 Four tests do call the real Gemini API, when you start them on purpose
@@ -398,7 +574,7 @@ RUN_GEMINI_TESTS=1 go test -count=1 -run Live ./internal/ai/ ./internal/question
 
 `go test -race` needs cgo and a C compiler, which Windows often lacks. So
 `make test-race` runs the tests in the `golang` Docker image, on the compose
-network, against the compose Postgres. The first run downloads the modules
+network, against the compose Postgres and Redis. The first run downloads the modules
 and takes a few minutes; the volumes `studya-gomod` and `studya-gobuild`
 keep them for the next runs (`docker volume rm studya-gomod studya-gobuild`
 deletes them).
@@ -408,7 +584,8 @@ make test-race
 # without make:
 MSYS_NO_PATHCONV=1 docker run --rm --network studya_default -v "$(pwd -W):/src" -w /src \
   -v studya-gomod:/go/pkg/mod -v studya-gobuild:/root/.cache/go-build \
-  -e TEST_DATABASE_URL="postgres://study:study@postgres:5432/study?sslmode=disable" -e GEMINI_API_KEY= \
+  -e TEST_DATABASE_URL="postgres://study:study@postgres:5432/study?sslmode=disable" \
+  -e TEST_REDIS_URL="redis://:devpassword@redis:6379/0" -e GEMINI_API_KEY= \
   golang:1.27.5 go test -race -count=1 ./...
 ```
 
@@ -466,21 +643,41 @@ make lint
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 ```
 
+### Vulnerabilities
+
+`make vuln` runs govulncheck. It knows the published vulnerabilities of Go
+and of every module, and fails when this code calls, or may call, a
+vulnerable function: the fix is usually a newer version of the module it
+names (`go get <module>@<version>`, then `go mod tidy`). A new vulnerability
+can make it fail one day without any change of ours.
+
+```bash
+make vuln
+# without make:
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+```
+
 ### Migrations up and down
 
-`make migrate-cycle` runs the migrations up, down to 0 and up again, on a
-throwaway database that it makes in the compose Postgres and drops at the
-end: each migration's Down must undo its Up. Never do this on
-`DATABASE_URL`: down to 0 drops every table.
+The tests of `cmd/migrate` (`make test-db`) run every migration up, down to
+0 and up again, on a throwaway database that they make beside
+`TEST_DATABASE_URL` and drop at the end: each migration's Down must undo its
+Up. They also start two migrates at once on an empty database, and check
+that the advisory lock makes them take turns: one runs every migration, the
+other finds nothing left to do.
+
+`make migrate-cycle` does the same up, down and up with the goose tool, on
+a throwaway database that it makes in the compose Postgres and drops at the
+end. Never do this on `DATABASE_URL`: down to 0 drops every table.
 
 ```bash
 make migrate-cycle
 # without make:
 docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE IF EXISTS studya_migrate_cycle" -c "CREATE DATABASE studya_migrate_cycle"
 CYCLE_URL="postgres://study:study@localhost:5432/studya_migrate_cycle?sslmode=disable"
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" down-to 0
-go run github.com/pressly/goose/v3/cmd/goose@latest -dir migrations postgres "$CYCLE_URL" up
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" up
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" down-to 0
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir migrations postgres "$CYCLE_URL" up
 docker compose exec -T postgres psql -U study -d study -c "DROP DATABASE studya_migrate_cycle"
 ```
 
@@ -507,6 +704,56 @@ go run github.com/swaggo/swag/cmd/swag@v1.16.6 init -g cmd/api/main.go -d ./ -o 
 git diff --exit-code -- internal/docs
 git status --short -- internal/docs   # must print nothing
 ```
+
+## What CI checks
+
+GitHub Actions runs `.github/workflows/ci.yml` on every push to `main`, on
+every pull request, and by hand (Actions → CI → Run workflow). A branch
+that is only pushed is not checked: open its pull request. A new push stops
+the older run of the same pull request, but never a run of `main`, so that
+every commit of `main` gets its image. The badge at the top shows the last
+run of `main`.
+
+| Job | What it checks | The same on your machine |
+|---|---|---|
+| lint | golangci-lint (`.golangci.yml`), gofmt, and that `go.mod` and `go.sum` are tidy | `make lint`; `gofmt -l .` prints nothing; `go mod tidy -diff` |
+| test | on a Postgres 17 and a Redis 8 of its own: `cmd/migrate up`, `go vet`, then every test, with the race detector and coverage; `coverage.out` is kept as an artifact for 14 days | `make migrate-up`, `make test-race` |
+| generated | `internal/db` and `internal/docs` are what sqlc and swag make: it fails when a query or a handler's comment changed without `make sqlc` or `make swagger` | `make sqlc-check`, `make swagger-check` |
+| security | govulncheck | `make vuln` |
+| docker | once the four others pass: builds the image; fails when it is over 40 MB compressed or does not run as `nonroot`; scans it with Trivy, which fails on a CRITICAL or HIGH vulnerability that has a fix; starts the whole stack and runs `.github/scripts/check-stack.sh`. On `main` only, it then pushes the image to `ghcr.io/aytan04/studya` | `make stack-up`, `make docker-size` |
+
+- The jobs' token can only read the repository. Only the docker job may
+  write packages, for the push; on a pull request it only builds and
+  checks.
+- CI needs no secret of yours: the docker job makes its own JWT secrets
+  and uses `AI_PROVIDER=fake`, and the push uses the job's own
+  `GITHUB_TOKEN`. No test calls Gemini there: there is no `GEMINI_API_KEY`.
+- `check-stack.sh` uses the API as a user would: `GET /health` (with the
+  build's version), sign up, a new workspace, a text file upload, and then
+  its text, once extracted. It needs curl and jq.
+- Trivy runs from its Docker image, pinned by digest, on a saved copy of
+  the image: it gets neither the Docker socket nor a token. The tags of
+  `aquasecurity/trivy-action` were moved to code that stole secrets in
+  March 2026, so that action is not used.
+- The actions are pinned to their major versions (`actions/checkout@v7`,
+  `actions/setup-go@v7`, `golangci/golangci-lint-action@v10`,
+  `actions/upload-artifact@v7`, `docker/setup-buildx-action@v4`,
+  `docker/build-push-action@v7`, `docker/login-action@v4`); for the most
+  safety, pin each one to a full commit SHA. The tools are pinned to exact
+  versions. A new Go version goes in three places: the `go` line of
+  `go.mod`, the `FROM golang:` line of the `Dockerfile`, and `GO_IMAGE` in
+  the `Makefile`.
+
+`.github/workflows/fuzz.yml` gives every fuzz test 30 seconds of random
+input every Monday, and by hand (Actions → Fuzz → Run workflow). A failing
+input is kept as the artifact `fuzz-inputs`: put its folders in the
+repository, fix the bug, and commit them (see [Fuzz tests](#fuzz-tests)).
+
+`.github/dependabot.yml` has Dependabot open pull requests every week for
+newer Go modules, actions and Docker images, grouped so that a week brings
+only a few. A new Go minor version and a new Postgres major version are
+left for you to do by hand: Go goes in three places, and Postgres needs a
+dump and a restore of the `pgdata` volume.
 
 ## Writing tests
 

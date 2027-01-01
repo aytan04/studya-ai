@@ -1,3 +1,17 @@
+# For LOCAL use: development on your machine, and CI. Production does not
+# use this file: it gets managed Postgres and Redis, or a compose file of its
+# own.
+#
+#   docker compose up -d               Postgres and Redis, for the API that
+#                                      you start with go run ./cmd/api (make up)
+#   docker compose --profile app up    the whole stack in containers: Postgres,
+#                                      Redis, the migrations (they run once,
+#                                      then stop) and the API at
+#                                      http://localhost:3000 (make stack-up)
+#
+# Stop the whole stack with docker compose --profile app down (make
+# stack-down): a plain docker compose down leaves the app's containers
+# running. See "Run everything with Docker" in the README.
 services:
   postgres:
     image: postgres:17-alpine
@@ -15,15 +29,103 @@ services:
       timeout: 3s
       retries: 10
 
+  # Redis asks for a password, even on your machine: its port is open there.
+  # REDIS_PASSWORD comes from your shell or .env, and is devpassword when
+  # neither sets it. Use letters and digits only: it goes into REDIS_URL.
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-devpassword}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-devpassword} # the password of redis-cli, for the health check
     ports:
       - "6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
 
+  # The migrations, once: they wait for Postgres, run what the database does
+  # not have yet, and stop. The API waits for them to end well. The same
+  # image as the API's, with /app/migrate instead of /app/studya.
+  migrate:
+    profiles: [app]
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        REVISION: ${REVISION:-unknown}
+    image: studya:local
+    pull_policy: build
+    entrypoint: ["/app/migrate", "up"]
+    environment:
+      DATABASE_URL: postgres://study:study@postgres:5432/study?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    # The image's health check asks the API, which this container does not run.
+    healthcheck:
+      disable: true
+
+  api:
+    profiles: [app]
+    build:
+      context: .
+      args:
+        # GET /health shows VERSION. Set it (and REVISION, the commit of the
+        # image's label) before docker compose to name the build: make
+        # stack-up does.
+        VERSION: ${VERSION:-dev}
+        REVISION: ${REVISION:-unknown}
+    image: studya:local
+    pull_policy: build
+    # Your settings, as go run reads them: the JWT secrets, the Gemini key
+    # and the rest. Without .env, only the lines below and the defaults.
+    env_file:
+      - path: .env
+        required: false
+    # These win over .env. Inside a container, localhost is the container
+    # itself: the API reaches Postgres and Redis by their service names.
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "3000"
+      DATABASE_URL: postgres://study:study@postgres:5432/study?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD:-devpassword}@redis:6379/0
+      UPLOAD_DIR: /data/uploads
+    ports:
+      - "3000:3000"
+    # The uploaded files, kept from one start to the next. A volume of its
+    # own: go run's ./uploads is not in it.
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 2s
+      retries: 3
+    # Safety: the container's files cannot change (the API writes only in
+    # /data/uploads, and /tmp is in memory), it has no Linux capabilities,
+    # and it cannot gain more rights than its user has.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # When it stops, the API waits for the AI answers, the sockets, the
+    # requests, the emails and the file processor: about 45 seconds at most.
+    # Docker's default of 10 seconds would kill it halfway.
+    stop_grace_period: 60s
+
 volumes:
   pgdata:
+  uploads:
